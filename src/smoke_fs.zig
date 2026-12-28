@@ -860,6 +860,54 @@ fn writePattern(path: []const u8, len: usize, seed: u8) void {
     }
 }
 
+/// Set once `collectJob` has seen the end of the job that a thread interferes with.
+var job_over: std.atomic.Value(bool) = .init(false);
+
+/// Run `act(ctx)` beside the job that is collected next: it looks for its moment while `watching`.
+fn watch(comptime act: anytype, ctx: anytype) std.Thread.SpawnError!std.Thread {
+    job_over.store(false, .release);
+    return std.Thread.spawn(.{}, act, .{ctx});
+}
+
+fn watching() bool {
+    _ = c.usleep(1_000);
+    return !job_over.load(.acquire);
+}
+
+var hold_buf: [128:0]u8 = undefined;
+
+/// The next job stands still at its test delay `name` until `letGo`, so that nobody has to be quick (`delayForTest`).
+fn holdAt(name: [*:0]const u8) void {
+    const path = std.fmt.bufPrintSentinel(&hold_buf, "/tmp/sketerm-smoke-fs-hold-{d}", .{c.getpid()}, 0) catch unreachable;
+    const f = c.fopen(path.ptr, "wb") orelse fail("the file that holds a job");
+    _ = c.fclose(f);
+    _ = c.setenv(name, path.ptr, 1);
+}
+
+/// Whether the job is there.
+fn held() bool {
+    return fileSize(std.mem.sliceTo(&hold_buf, 0)) > 0;
+}
+
+fn letGo() void {
+    _ = c.unlink(&hold_buf);
+}
+
+fn holdOver(name: [*:0]const u8) void {
+    letGo();
+    _ = unsetEnv(name);
+}
+
+/// The helper takes the fence of a cancellation away right after it told how the job ended.
+fn fenceGoes(journal_dir: []const u8, job: u64) bool {
+    const start = clock.nowMs();
+    while (fsjournal.cancelRequested(journal_dir, job)) {
+        if (clock.nowMs() - start > 20_000) return false;
+        _ = c.usleep(5_000);
+    }
+    return true;
+}
+
 const MoveMutation = struct {
     part: []const u8,
     source_dir: []const u8,
@@ -867,8 +915,7 @@ const MoveMutation = struct {
 };
 
 fn mutateMoveAfterCopyStarts(ctx: *MoveMutation) void {
-    var waited: usize = 0;
-    while (waited < 20_000) : (waited += 2) {
+    while (watching()) {
         var z: [4096]u8 = undefined;
         var st: c.struct_stat = undefined;
         if (c.stat(pathz.pathZ(&z, ctx.part) catch return, &st) == 0 and st.st_size >= (1 << 20)) {
@@ -877,7 +924,6 @@ fn mutateMoveAfterCopyStarts(ctx: *MoveMutation) void {
             ctx.mutated = true;
             return;
         }
-        _ = c.usleep(2_000);
     }
 }
 
@@ -887,14 +933,12 @@ const MoveReplacement = struct {
 };
 
 fn replaceMoveSourceAfterQuarantine(ctx: *MoveReplacement) void {
-    var waited: usize = 0;
-    while (waited < 20_000) : (waited += 1) {
+    while (watching()) {
         if (!exists(ctx.source)) {
             writePattern(ctx.source, 4096, 0xa7);
             ctx.replaced = true;
-            return;
+            return letGo();
         }
-        _ = c.usleep(1_000);
     }
 }
 
@@ -909,8 +953,7 @@ const QuarantineBlock = struct {
 /// fails deterministically — the "copy complete, source retained"
 /// failure class.
 fn blockQuarantineDuringCopy(ctx: *QuarantineBlock) void {
-    var waited: usize = 0;
-    while (waited < 20_000) : (waited += 1) {
+    while (watching()) {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         if (fsjournal.load(arena.allocator(), ctx.journal)) |parsed_value| {
@@ -927,7 +970,6 @@ fn blockQuarantineDuringCopy(ctx: *QuarantineBlock) void {
                 }
             }
         } else |_| {}
-        _ = c.usleep(1_000);
     }
 }
 
@@ -975,8 +1017,7 @@ const InstallElectionCancel = struct {
 };
 
 fn cancelAtInstallElection(ctx: *InstallElectionCancel) void {
-    var waited: usize = 0;
-    while (waited < 20_000) : (waited += 1) {
+    while (watching()) {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         if (fsjournal.load(arena.allocator(), ctx.journal)) |parsed_value| {
@@ -1009,17 +1050,15 @@ fn cancelAtInstallElection(ctx: *InstallElectionCancel) void {
                     if (ctx.after_install and parsed.value.pid > 0 and
                         c.kill(-@as(c.pid_t, @intCast(parsed.value.pid)), c.SIGKILL) == 0)
                         ctx.killed = true;
-                    return;
+                    return letGo();
                 }
             }
         } else |_| {}
-        _ = c.usleep(1_000);
     }
 }
 
 fn cancelMoveInDestinationStage(ctx: *MoveStageCancel) void {
-    var waited: usize = 0;
-    while (waited < 20_000) : (waited += 1) {
+    while (watching()) {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         if (fsjournal.load(arena.allocator(), ctx.journal)) |parsed_value| {
@@ -1043,16 +1082,11 @@ fn cancelMoveInDestinationStage(ctx: *MoveStageCancel) void {
                 }
             }
         } else |_| {}
-        _ = c.usleep(1_000);
     }
 }
 
 fn cancelMoveAfterQuarantine(ctx: *MoveCancel) void {
-    // Budget matches collectJob's: on a loaded host the phases BEFORE
-    // the window can alone take longer than the old 20s. A genuinely
-    // missed window exits early below instead of burning the budget.
-    var waited: usize = 0;
-    while (waited < 180_000) : (waited += 1) {
+    while (watching()) {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         if (fsjournal.load(arena.allocator(), ctx.journal)) |parsed_value| {
@@ -1077,16 +1111,14 @@ fn cancelMoveAfterQuarantine(ctx: *MoveCancel) void {
                 {
                     ctx.killed = true;
                 }
-                return;
+                return letGo();
             }
         } else |_| {}
-        _ = c.usleep(1_000);
     }
 }
 
 fn killMoveHelperAfterCopy(ctx: *MoveHelperKill) void {
-    var waited: usize = 0;
-    while (waited < 20_000) : (waited += 1) {
+    while (watching()) {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         if (fsjournal.load(arena.allocator(), ctx.journal)) |parsed_value| {
@@ -1098,21 +1130,15 @@ fn killMoveHelperAfterCopy(ctx: *MoveHelperKill) void {
             {
                 if (c.kill(-@as(c.pid_t, @intCast(parsed.value.pid)), c.SIGKILL) == 0) {
                     ctx.killed = true;
-                    if (ctx.remove_after_kill.len > 0) {
-                        var z: [4096]u8 = undefined;
-                        _ = c.unlink(pathz.pathZ(&z, ctx.remove_after_kill) catch return);
-                    }
                 }
-                return;
+                return letGo();
             }
         } else |_| {}
-        _ = c.usleep(1_000);
     }
 }
 
 fn killMoveHelperInDestinationStage(ctx: *MoveHelperKill) void {
-    var waited: usize = 0;
-    while (waited < 20_000) : (waited += 1) {
+    while (watching()) {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         if (fsjournal.load(arena.allocator(), ctx.journal)) |parsed_value| {
@@ -1153,7 +1179,6 @@ fn killMoveHelperInDestinationStage(ctx: *MoveHelperKill) void {
                 return;
             }
         } else |_| {}
-        _ = c.usleep(1_000);
     }
 }
 
@@ -1215,6 +1240,7 @@ const JobOutcome = struct {
 };
 
 fn collectJob(fs: *fsdrive.Fs, job: u64, timeout_ms: i64) JobOutcome {
+    defer job_over.store(true, .release);
     var out = JobOutcome{};
     var waited: i64 = 0;
     while (waited < timeout_ms) {
@@ -2151,18 +2177,19 @@ fn policyStage(allocator: std.mem.Allocator, sock_path: []const u8, comptime tag
     {
         // Killed before the two swap names: the old one still stands, and
         // the daemon deletes the new one.
-        _ = c.setenv("SKETERM_FSJOB_PRE_INSTALL_DELAY_MS", "10000", 1);
+        holdAt("SKETERM_FSJOB_PRE_INSTALL_DELAY_MS");
         const job = fs.startCopy(src, dst, .{ .dir_mode = "replace" }) catch failErr("replace to cancel", fs.lastErr());
-        _ = unsetEnv("SKETERM_FSJOB_PRE_INSTALL_DELAY_MS");
         var pb2: [4096]u8 = undefined;
         const parent = std.fmt.bufPrint(&pb2, "{s}/dest", .{dir}) catch unreachable;
         const start = clock.nowMs();
-        while (!hasCopyStage(parent, null)) {
-            if (clock.nowMs() - start > 20_000) fail("replace built nothing beside the old folder");
+        while (!held()) {
+            if (clock.nowMs() - start > 20_000) fail("replace never came to the two swap names");
             _ = c.usleep(1_000);
         }
+        if (!hasCopyStage(parent, null)) fail("replace built nothing beside the old folder");
         fs.jobCancel(job) catch failErr("replace cancel", fs.lastErr());
         if (!collectJob(&fs, job, 20_000).is("canceled")) fail("canceled replace outcome");
+        holdOver("SKETERM_FSJOB_PRE_INSTALL_DELAY_MS");
         expectText(dst_shared, "OLD", "canceled replace touched the old folder");
         expectText(dst_only, "KEEP", "canceled replace emptied the old folder");
         while (!holdsOnly(&fs, parent, "tree")) {
@@ -2171,16 +2198,16 @@ fn policyStage(allocator: std.mem.Allocator, sock_path: []const u8, comptime tag
         }
 
         // Killed after it: the folder is replaced, so that is the answer.
-        _ = c.setenv("SKETERM_FSJOB_POST_INSTALL_DELAY_MS", "10000", 1);
+        holdAt("SKETERM_FSJOB_POST_INSTALL_DELAY_MS");
         const late = fs.startCopy(src, dst, .{ .dir_mode = "replace" }) catch failErr("replace to cancel late", fs.lastErr());
-        _ = unsetEnv("SKETERM_FSJOB_POST_INSTALL_DELAY_MS");
         const late_start = clock.nowMs();
-        while (exists(dst_only)) {
+        while (!held() or exists(dst_only)) {
             if (clock.nowMs() - late_start > 20_000) fail("replace never swapped the folders");
             _ = c.usleep(1_000);
         }
         fs.jobCancel(late) catch failErr("late replace cancel", fs.lastErr());
         if (!collectJob(&fs, late, 20_000).is("done")) fail("a cancel after the swap denied that the folder was replaced");
+        holdOver("SKETERM_FSJOB_POST_INSTALL_DELAY_MS");
         expectText(dst_shared, "NEW", "the replaced folder is not the new one");
         while (!holdsOnly(&fs, parent, "tree")) {
             if (clock.nowMs() - late_start > 40_000) fail("the replaced folder stayed under a hidden name");
@@ -3426,7 +3453,7 @@ fn crossStage(
             var xjournal_buf: [4096]u8 = undefined;
             const xjournal = journalPathOf(allocator, &xjournal_buf, sock_dst, job);
             var xkiller_ctx = MoveHelperKill{ .journal = xjournal };
-            const xkiller = std.Thread.spawn(.{}, killMoveHelperInDestinationStage, .{&xkiller_ctx}) catch
+            const xkiller = watch(killMoveHelperInDestinationStage, &xkiller_ctx) catch
                 fail("cross: XDEV file helper killer");
             const interrupted = collectJob(&fs, job, 120_000);
             xkiller.join();
@@ -3472,7 +3499,7 @@ fn crossStage(
             var journal_buf: [4096]u8 = undefined;
             const journal = journalPathOf(allocator, &journal_buf, sock_dst, tree_job);
             var killer_ctx = MoveHelperKill{ .journal = journal, .stage_child = "payload.bin" };
-            const killer = std.Thread.spawn(.{}, killMoveHelperInDestinationStage, .{&killer_ctx}) catch
+            const killer = watch(killMoveHelperInDestinationStage, &killer_ctx) catch
                 fail("cross: XDEV tree helper killer");
             const tree_interrupted = collectJob(&fs, tree_job, 180_000);
             killer.join();
@@ -3520,7 +3547,7 @@ fn crossStage(
                 .remove_after_kill = stale_file,
                 .stage_child = "removed.bin",
             };
-            const stale_killer = std.Thread.spawn(.{}, killMoveHelperInDestinationStage, .{&stale_killer_ctx}) catch
+            const stale_killer = watch(killMoveHelperInDestinationStage, &stale_killer_ctx) catch
                 fail("cross: stale-stage helper killer");
             const stale_interrupted = collectJob(&fs, stale_job, 180_000);
             stale_killer.join();
@@ -3843,7 +3870,7 @@ fn crossStage(
         var journal_buf: [4096]u8 = undefined;
         const journal = journalPathOf(allocator, &journal_buf, sock_dst, job);
         var cancel = MoveStageCancel{ .journal = journal, .coordinator_sock = sock_dst, .job = job };
-        const canceler = std.Thread.spawn(.{}, cancelMoveInDestinationStage, .{&cancel}) catch
+        const canceler = watch(cancelMoveInDestinationStage, &cancel) catch
             fail("cross: staged cancellation watcher");
         const outcome = collectJob(&fs, job, 180_000);
         canceler.join();
@@ -3872,7 +3899,7 @@ fn crossStage(
         var journal_buf: [4096]u8 = undefined;
         const journal = journalPathOf(allocator, &journal_buf, sock_dst, job);
         var cancel = MoveStageCancel{ .journal = journal, .coordinator_sock = sock_dst, .job = job };
-        const canceler = std.Thread.spawn(.{}, cancelMoveInDestinationStage, .{&cancel}) catch
+        const canceler = watch(cancelMoveInDestinationStage, &cancel) catch
             fail("cross: staged copy cancellation watcher");
         const outcome = collectJob(&fs, job, 180_000);
         canceler.join();
@@ -3893,7 +3920,7 @@ fn crossStage(
         const src = std.fmt.bufPrint(&paths[0], "{s}/cancel-before-install.bin", .{src_dir}) catch unreachable;
         const dst = std.fmt.bufPrint(&paths[1], "{s}/cancel-before-install.bin", .{dst_dir}) catch unreachable;
         writePattern(src, 4 << 20, 0x74);
-        _ = c.setenv("SKETERM_FSJOB_PRE_INSTALL_DELAY_MS", "1000", 1);
+        holdAt("SKETERM_FSJOB_PRE_INSTALL_DELAY_MS");
         const job = fs.startCrossCopy("ssh:127.0.0.1", src, "", dst, .{
             .resumable = true,
             .no_replace = true,
@@ -3908,10 +3935,10 @@ fn crossStage(
             .after_install = false,
             .seed_link_temps = true,
         };
-        const canceler = std.Thread.spawn(.{}, cancelAtInstallElection, .{&cancel}) catch
+        const canceler = watch(cancelAtInstallElection, &cancel) catch
             fail("cross: pre-install cancellation watcher");
         const outcome = collectJob(&fs, job, 180_000);
-        _ = unsetEnv("SKETERM_FSJOB_PRE_INSTALL_DELAY_MS");
+        holdOver("SKETERM_FSJOB_PRE_INSTALL_DELAY_MS");
         canceler.join();
         if (!cancel.requested) fail("cross: cancellation missed the final install election");
         if (!outcome.is("canceled")) failErr("cross: pre-install election did not cancel", outcome.messageText());
@@ -3933,7 +3960,7 @@ fn crossStage(
         const dst = std.fmt.bufPrint(&paths[1], "{s}/cancel-after-install.bin", .{dst_dir}) catch unreachable;
         writePattern(src, 4 << 20, 0x73);
         const post_install_want = fileSha(src) orelse fail("cross: post-install source hash");
-        _ = c.setenv("SKETERM_FSJOB_POST_INSTALL_DELAY_MS", "1000", 1);
+        holdAt("SKETERM_FSJOB_POST_INSTALL_DELAY_MS");
         const job = fs.startCrossCopy("ssh:127.0.0.1", src, "", dst, .{
             .resumable = true,
             .no_replace = true,
@@ -3947,10 +3974,10 @@ fn crossStage(
             .dst = dst,
             .after_install = true,
         };
-        const canceler = std.Thread.spawn(.{}, cancelAtInstallElection, .{&cancel}) catch
+        const canceler = watch(cancelAtInstallElection, &cancel) catch
             fail("cross: post-install cancellation watcher");
         const outcome = collectJob(&fs, job, 180_000);
-        _ = unsetEnv("SKETERM_FSJOB_POST_INSTALL_DELAY_MS");
+        holdOver("SKETERM_FSJOB_POST_INSTALL_DELAY_MS");
         canceler.join();
         if (!cancel.requested) fail("cross: cancellation missed the post-install window");
         if (!cancel.killed) fail("cross: post-install helper was not interrupted");
@@ -3961,7 +3988,7 @@ fn crossStage(
         const stage = cancel.stage[0..cancel.stage_len];
         if (stage.len == 0 or exists(stage)) fail("cross: post-install recovery retained its private root");
         const journal_dir = std.fs.path.dirname(journal) orelse fail("cross: post-install journal directory missing");
-        if (fsjournal.cancelRequested(journal_dir, job)) fail("cross: completed post-install recovery left its cancel fence armed");
+        if (!fenceGoes(journal_dir, job)) fail("cross: completed post-install recovery left its cancel fence armed");
     }
     {
         // Cancellation is fenced before the helper is touched. Even if
@@ -3976,10 +4003,7 @@ fn crossStage(
             touch(src, std.fmt.bufPrint(&name, "item-{d}.txt", .{i}) catch unreachable, "cancel recovery");
         }
         const dst = std.fmt.bufPrint(&paths[1], "{s}/cancel-after-quarantine", .{dst_dir}) catch unreachable;
-        // Deterministic window: without the hook the watcher must catch
-        // the verify-then-persist gap, which is scheduler luck on a
-        // loaded host (this stage failed 3/3 under parallel builds).
-        _ = c.setenv("SKETERM_FSJOB_QUARANTINE_DELAY_MS", "1000", 1);
+        holdAt("SKETERM_FSJOB_QUARANTINE_DELAY_MS");
         const job = fs.startCrossCopy("ssh:127.0.0.1", src, "", dst, .{
             .resumable = true,
             .delete_src = true,
@@ -3988,10 +4012,10 @@ fn crossStage(
         var journal_buf: [4096]u8 = undefined;
         const journal = journalPathOf(allocator, &journal_buf, sock_dst, job);
         var cancel = MoveCancel{ .journal = journal, .coordinator_sock = sock_dst, .job = job };
-        const canceler = std.Thread.spawn(.{}, cancelMoveAfterQuarantine, .{&cancel}) catch
+        const canceler = watch(cancelMoveAfterQuarantine, &cancel) catch
             fail("cross: cancel-safe move watcher");
         const outcome = collectJob(&fs, job, 180_000);
-        _ = unsetEnv("SKETERM_FSJOB_QUARANTINE_DELAY_MS");
+        holdOver("SKETERM_FSJOB_QUARANTINE_DELAY_MS");
         canceler.join();
         if (!cancel.requested) fail("cross: cancel request missed the quarantine window");
         if (!cancel.killed) fail("cross: cancel recovery helper was not interrupted after the durable request");
@@ -3999,7 +4023,7 @@ fn crossStage(
         if (!exists(src)) fail("cross: canceled move left its source hidden in quarantine");
         if (!exists(dst)) fail("cross: canceled move lost its completed destination");
         const journal_dir = std.fs.path.dirname(journal) orelse fail("cross: canceled move journal directory missing");
-        if (fsjournal.cancelRequested(journal_dir, job))
+        if (!fenceGoes(journal_dir, job))
             fail("cross: canceled move left its durable cancel fence armed");
     }
     {
@@ -4016,7 +4040,7 @@ fn crossStage(
             touch(src, std.fmt.bufPrint(&name, "item-{d}.txt", .{i}) catch unreachable, "deferred cancel");
         }
         const dst = std.fmt.bufPrint(&paths[1], "{s}/cancel-during-delete", .{dst_dir}) catch unreachable;
-        _ = c.setenv("SKETERM_FSJOB_DELETE_DELAY_MS", "1000", 1);
+        holdAt("SKETERM_FSJOB_DELETE_DELAY_MS");
         const job = fs.startCrossCopy("ssh:127.0.0.1", src, "", dst, .{
             .resumable = true,
             .delete_src = true,
@@ -4031,10 +4055,10 @@ fn crossStage(
             .phase = "deleting",
             .kill_before_request = true,
         };
-        const canceler = std.Thread.spawn(.{}, cancelMoveAfterQuarantine, .{&cancel}) catch
+        const canceler = watch(cancelMoveAfterQuarantine, &cancel) catch
             fail("cross: deferred-cancel move watcher");
         const outcome = collectJob(&fs, job, 180_000);
-        _ = unsetEnv("SKETERM_FSJOB_DELETE_DELAY_MS");
+        holdOver("SKETERM_FSJOB_DELETE_DELAY_MS");
         canceler.join();
         if (!cancel.requested) fail("cross: cancel request missed the deletion window");
         if (!cancel.killed) fail("cross: deleting move helper was not interrupted before cancellation");
@@ -4044,7 +4068,7 @@ fn crossStage(
         const child = std.fmt.bufPrint(&child_buf, "{s}/item-0.txt", .{dst}) catch unreachable;
         if (!exists(child)) fail("cross: deferred-cancel move lost destination content");
         const journal_dir = std.fs.path.dirname(journal) orelse fail("cross: deferred-cancel journal directory missing");
-        if (fsjournal.cancelRequested(journal_dir, job))
+        if (!fenceGoes(journal_dir, job))
             fail("cross: completed deferred cancellation left its fence armed");
     }
     {
@@ -4057,11 +4081,13 @@ fn crossStage(
         var dst_buf: [256]u8 = undefined;
         const dst = std.fmt.bufPrint(&dst_buf, "{s}/replace-after-quarantine.bin", .{dst_dir}) catch unreachable;
         var replacement = MoveReplacement{ .source = src };
+        holdAt("SKETERM_FSJOB_QUARANTINE_DELAY_MS");
         const job = fs.startCrossCopy("ssh:127.0.0.1", src, "", dst, .{ .resumable = true, .delete_src = true }) catch
             failErr("cross: start replacement-safe move", fs.lastErr());
-        const replacer = std.Thread.spawn(.{}, replaceMoveSourceAfterQuarantine, .{&replacement}) catch
+        const replacer = watch(replaceMoveSourceAfterQuarantine, &replacement) catch
             fail("cross: replacement thread");
         const res = collectJob(&fs, job, 120_000);
+        holdOver("SKETERM_FSJOB_QUARANTINE_DELAY_MS");
         replacer.join();
         if (!res.is("done")) failErr("cross: replacement-safe move did not finish", res.messageText());
         if (!replacement.replaced) fail("cross: source replacement did not overlap quarantine cleanup");
@@ -4080,9 +4106,6 @@ fn crossStage(
         // The copy boundary and quarantine identity are helper-owned
         // journal state. Killing that exact helper must respawn cleanup
         // without falling back to deleting the original pathname.
-        // A tree source keeps the post-quarantine window wide enough to
-        // land the kill: verified digests are cached per run, so a
-        // single file's cleanup tail became nearly instant.
         var src_buf: [256]u8 = undefined;
         const src = std.fmt.bufPrint(&src_buf, "{s}/crash-recovery", .{src_dir}) catch unreachable;
         mkdirAt(src);
@@ -4100,14 +4123,16 @@ fn crossStage(
         const want_crash = fileSha(big_crash) orelse fail("cross: crash recovery source hash");
         var dst_buf: [256]u8 = undefined;
         const dst = std.fmt.bufPrint(&dst_buf, "{s}/crash-recovery", .{dst_dir}) catch unreachable;
+        holdAt("SKETERM_FSJOB_QUARANTINE_DELAY_MS");
         const job = fs.startCrossCopy("ssh:127.0.0.1", src, "", dst, .{ .resumable = true, .delete_src = true }) catch
             failErr("cross: start crash-recovery move", fs.lastErr());
         var journal_buf: [4096]u8 = undefined;
         const journal = journalPathOf(allocator, &journal_buf, sock_dst, job);
         var killer_ctx = MoveHelperKill{ .journal = journal };
-        const killer = std.Thread.spawn(.{}, killMoveHelperAfterCopy, .{&killer_ctx}) catch
+        const killer = watch(killMoveHelperAfterCopy, &killer_ctx) catch
             fail("cross: helper killer thread");
         const res = collectJob(&fs, job, 180_000);
+        holdOver("SKETERM_FSJOB_QUARANTINE_DELAY_MS");
         killer.join();
         if (!killer_ctx.killed) fail("cross: move helper was not killed after its copy boundary");
         if (!res.is("done")) failErr("cross: killed move helper did not recover", res.messageText());
@@ -4183,7 +4208,7 @@ fn crossStage(
         var mutation = MoveMutation{ .part = part, .source_dir = mut_src };
         const job = fs.startCrossCopy("ssh:127.0.0.1", mut_src, "", mut_dst, .{ .resumable = true, .delete_src = true }) catch
             failErr("cross: start concurrently-mutated move", fs.lastErr());
-        const mutator = std.Thread.spawn(.{}, mutateMoveAfterCopyStarts, .{&mutation}) catch fail("cross: mutation thread");
+        const mutator = watch(mutateMoveAfterCopyStarts, &mutation) catch fail("cross: mutation thread");
         const res = collectJob(&fs, job, 180_000);
         mutator.join();
         if (!mutation.mutated) fail("cross: mutation did not overlap the copy");
@@ -4226,7 +4251,7 @@ fn crossStage(
         var journal_buf: [4096]u8 = undefined;
         const journal = journalPathOf(allocator, &journal_buf, sock_dst, job);
         var killer_ctx = MoveHelperKill{ .journal = journal, .min_bytes = 8 << 20 };
-        const killer = std.Thread.spawn(.{}, killMoveHelperInDestinationStage, .{&killer_ctx}) catch
+        const killer = watch(killMoveHelperInDestinationStage, &killer_ctx) catch
             fail("cross: retry-resume killer thread");
         const first = collectJob(&fs, job, 120_000);
         killer.join();
@@ -4282,7 +4307,7 @@ fn crossStage(
         var journal_buf: [4096]u8 = undefined;
         const journal = journalPathOf(allocator, &journal_buf, sock_dst, job);
         var blocker_ctx = QuarantineBlock{ .journal = journal, .parent = qdir };
-        const blocker = std.Thread.spawn(.{}, blockQuarantineDuringCopy, .{&blocker_ctx}) catch
+        const blocker = watch(blockQuarantineDuringCopy, &blocker_ctx) catch
             fail("cross: quarantine blocker thread");
         const first = collectJob(&fs, job, 120_000);
         blocker.join();
