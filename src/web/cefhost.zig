@@ -3188,7 +3188,8 @@ pub const Host = struct {
         v.login.clear(self.gpa);
         for (&v.perms) |*p| resolvePerm(p, false);
         self.dropDownloadsOf(v.id);
-        // Before the browser goes, as in `flushNetPolicy`.
+        // Before the browser goes, as in `stopLoads`. One that still comes in
+        // between is let go by CEF itself, which has dropped its request by then.
         host_icpt.cancelWaitingLoads(v.cef_id);
         if (close and !browser_closed) {
             if (browserHost(v)) |host| {
@@ -3871,7 +3872,7 @@ pub const Host = struct {
             },
             .stop => {
                 v.sem_nav.requestStop();
-                if (b.stop_load) |f| f(b);
+                host_icpt.stopLoads(v);
                 // A user stop can produce only ERR_ABORTED. If CEF did
                 // not report it synchronously, clear the semantic load
                 // state here rather than waiting forever for load-end.
@@ -6826,6 +6827,86 @@ test "native navigation budget cancellation preserves the document and rearms ex
                 try std.testing.expectEqual(@as(c_int, 0), onBeforeBrowse(null, &unrelated_browser, &CallbackArgTest.frame, &request, 0, 0));
             }
         }
+    }
+}
+
+test "waiting loads are let go before the browser is told to stop or close" {
+    const t = std.testing;
+    try t.expect(apiHash());
+    const Order = struct {
+        var buf: [64]u8 = undefined;
+        var len: usize = 0;
+        fn say(what: []const u8) void {
+            @memcpy(buf[len..][0..what.len], what);
+            len += what.len;
+        }
+        fn cancel(cef_id: c_int) callconv(.c) void {
+            if (cef_id == 71) say("cancel ");
+        }
+        fn stop(_: [*c]cef.cef_browser_t) callconv(.c) void {
+            say("stop ");
+        }
+        fn close(_: [*c]cef.cef_browser_host_t, _: c_int) callconv(.c) void {
+            say("close ");
+        }
+    };
+    const restricted = untrusted.enabled;
+    const loader = host_icpt.cancel_waiting;
+    defer {
+        untrusted.enabled = restricted;
+        host_icpt.cancel_waiting = loader;
+    }
+    untrusted.enabled = true;
+    host_icpt.cancel_waiting = Order.cancel;
+    for ([_]struct { end: enum { stop, refused_policy, deadline, discard, destroy }, order: []const u8 }{
+        .{ .end = .stop, .order = "cancel stop " },
+        .{ .end = .refused_policy, .order = "cancel stop " },
+        .{ .end = .deadline, .order = "cancel stop " },
+        .{ .end = .discard, .order = "cancel close " },
+        .{ .end = .destroy, .order = "cancel close " },
+    }) |case| {
+        MediaTest.reset();
+        MediaTest.browser.stop_load = Order.stop;
+        MediaTest.browser_host.close_browser = Order.close;
+        Order.len = 0;
+        var out = proto.Outbox.init(t.allocator);
+        defer out.deinit();
+        var host = Host.init(t.allocator, &out);
+        defer host.deinit();
+        const v = try host.registerView(ViewConstructionTest.req(97, 0));
+        v.browser = &MediaTest.browser;
+        v.cef_id = 71;
+        const policy: proto.NetPolicySet = .{
+            .view = v.id,
+            .serial = 1,
+            .flags = proto.NetPolicySet.flag_untrusted,
+            .block_types = 0,
+            .allow_schemes = netpolicy.default_schemes,
+            .max_requests = 100,
+            .max_bytes = 0,
+            .max_navigations = 0,
+            .deadline_ms = 100_000,
+            .allow_top = &.{"site.example"},
+            .allow_sub = &.{},
+        };
+        host.netPolicySet(policy);
+        try t.expect(host_icpt.untrustedPolicyPresent(v.id));
+        switch (case.end) {
+            .stop => host.navAction(.{ .view = v.id, .action = @intFromEnum(proto.NavAct.stop) }),
+            .refused_policy => {
+                var wider = policy;
+                wider.serial = 2;
+                wider.max_requests = 200;
+                host.netPolicySet(wider);
+            },
+            .deadline => {
+                host_icpt.interceptSlotFor(host.gpa, v.id).?.pc.started_ms -= 100_000;
+                host.flushNetPolicy();
+            },
+            .discard => host.discardView(v.id),
+            .destroy => host.destroyView(v.id),
+        }
+        try t.expectEqualStrings(case.order, Order.buf[0..Order.len]);
     }
 }
 

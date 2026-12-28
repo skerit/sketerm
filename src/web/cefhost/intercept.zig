@@ -509,7 +509,7 @@ fn rejectPolicy(self: *Host, s: *ISlot, serial: u32) void {
     s.pol_dirty = true;
     g_int.release();
     self.post(netPolicyFrame(s.view_id));
-    if (self.find(s.view_id)) |v| if (v.browser) |b| if (b.stop_load) |stop| stop(b);
+    if (self.find(s.view_id)) |v| stopLoads(v);
 }
 
 pub fn untrustedPolicyPresent(view: u32) bool {
@@ -541,7 +541,18 @@ pub fn untrustedLoad(cef_id: c_int) ?UntrustedLoad {
 /// A browser that closes or ran out of time takes its waiting loads out at
 /// once: CEF cancels them too, but only when the renderer gets round to it.
 pub fn cancelWaitingLoads(cef_id: c_int) void {
-    if (host_mod.untrusted.enabled) cef.sk_web_untrusted_cancel_waiting(cef_id);
+    if (host_mod.untrusted.enabled) cancel_waiting(cef_id);
+}
+
+/// The loader's own, except in a test that looks at the order.
+pub var cancel_waiting: *const fn (c_int) callconv(.c) void = cef.sk_web_untrusted_cancel_waiting;
+
+/// End all a view's browser is loading. Nothing else may call `stop_load`: a
+/// waiting load let go after its request is gone makes CEF abort the whole helper.
+pub fn stopLoads(v: *View) void {
+    const b = v.browser orelse return;
+    cancelWaitingLoads(v.cef_id);
+    if (b.stop_load) |stop| stop(b);
 }
 
 test "an untrusted view's queue holds what its budget allows and waits no longer than its deadline" {
@@ -997,11 +1008,7 @@ pub fn flushNetPolicy(self: *Host) void {
     }
     for (stops[0..nstops]) |view_id| {
         const v = self.find(view_id) orelse continue;
-        const b = v.browser orelse continue;
-        // The waiting loads first: `stop_load` takes their requests away, and
-        // CEF aborts when a load fails to open after its request is gone.
-        cancelWaitingLoads(v.cef_id);
-        if (b.stop_load) |f| f(b);
+        stopLoads(v);
     }
     for (pending[0..n]) |ev| self.post(ev);
 }

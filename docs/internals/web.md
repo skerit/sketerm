@@ -2325,12 +2325,16 @@ hardly touched, and a longer queue alone would have turned them into
   its job ends, which is within 15 s, and answers those that waited too long first.
   Such a load was never sent, so its denial says `unsent` and its row is blocked.
 - **`cancelWaitingLoads`** empties the queue of a view that closes
-  (`dropBrowser`) or runs out of time (`flushNetPolicy`). CEF cancels those loads
-  as well, but by way of the renderer, which may be busy. It runs BEFORE
-  `stop_load` or `close_browser`: a released callback tells CEF that the load
-  failed to open, and CEF aborts the whole helper when the request is gone by
-  then (1 run in 50 of `test_35`). Callbacks are released one at a time and
-  outside the lock, since that may re-enter CEF.
+  (`dropBrowser`) or whose loads end (`stopLoads`: its time ran out, its policy
+  was refused, the client asked). CEF cancels those loads as well, but by way of
+  the renderer, which may be busy. It runs BEFORE `stop_load` or `close_browser`:
+  a released callback tells CEF that the load failed to open, and CEF aborts the
+  whole helper (SIGTRAP) when the renderer has given the request up but not yet
+  its loader (1 run in 50 of `test_35`, 2 in 30 for a refused policy, whose view
+  the client closes at once). So `stop_load` is called by `stopLoads` alone. A
+  load that queues after it is let go by CEF (`sk_cancel`), which listens to its
+  callback no more by then. Callbacks are released one at a time and outside the
+  lock, since that may re-enter CEF.
 - The table of announced navigations (`sk_navigations`, 8 KB each) has a size
   of its own.
 
