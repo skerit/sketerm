@@ -563,6 +563,9 @@ pub fn motionCancel(self: *Host, v: *View, why: []const u8) void {
 
 // -- idle drift (capability "motion-drift") ---------------------------
 
+/// `DriftClock.rest_ms` of every view; `host_mod.waitsReadEnv` changes it.
+pub var drift_rest_ms = (replay.DriftClock{}).rest_ms;
+
 /// One view's idle drift: the connection whose pack it replays, when it
 /// may move next, and the segment being replayed (empty while resting).
 pub const Drift = struct {
@@ -616,7 +619,7 @@ pub fn motionDriftSet(self: *Host, conn: u32, req: proto.MotionDrift) void {
         return answer(self, v.id, req.req, 0, "idle drift was asked for but the motion pack holds no idle segment in which the pointer moved; the pointer stays still");
     const d = v.motion_drift orelse blk: {
         const fresh = self.gpa.create(Drift) catch return answer(self, v.id, req.req, 0, "out of memory starting idle drift");
-        fresh.* = .{ .conn = conn, .rng = seededRng() };
+        fresh.* = .{ .conn = conn, .rng = seededRng(), .clock = .{ .rest_ms = drift_rest_ms } };
         v.motion_drift = fresh;
         break :blk fresh;
     };

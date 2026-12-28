@@ -1026,7 +1026,7 @@ pub const Server = struct {
             if (opening) try cn.waiting.append(self.gpa, .{
                 .view = req.view,
                 .context = req.context,
-                .deadline_ms = clock.nowMs() + cefhost.PROFILE_OPEN_WAIT_MS,
+                .deadline_ms = clock.nowMs() + cefhost.profile_open_wait_ms,
             });
             return opening;
         }

@@ -280,23 +280,25 @@ pub fn driftUsable(pack: Pack) bool {
 /// action, live input, a hidden page) restarts that rest.
 pub const DriftClock = struct {
     rest_until: f64 = 0,
+    /// The shortest and the longest rest, ms; only rigs change them.
+    rest_ms: [2]f64 = .{ DRIFT_REST_MIN_MS, DRIFT_REST_MAX_MS },
 
     /// The view was busy at `now`: no drift before a fresh rest has passed.
     pub fn yield(self: *DriftClock, now: f64, rng: std.Random) void {
-        self.rest_until = @max(self.rest_until, now + restMs(rng));
+        self.rest_until = @max(self.rest_until, now + self.restMs(rng));
     }
 
     /// A drift segment ended at `now`.
     pub fn rest(self: *DriftClock, now: f64, rng: std.Random) void {
-        self.rest_until = now + restMs(rng);
+        self.rest_until = now + self.restMs(rng);
     }
 
     pub fn due(self: DriftClock, now: f64) bool {
         return now >= self.rest_until;
     }
 
-    fn restMs(rng: std.Random) f64 {
-        return DRIFT_REST_MIN_MS + (DRIFT_REST_MAX_MS - DRIFT_REST_MIN_MS) * rng.float(f64);
+    fn restMs(self: DriftClock, rng: std.Random) f64 {
+        return self.rest_ms[0] + (self.rest_ms[1] - self.rest_ms[0]) * rng.float(f64);
     }
 };
 

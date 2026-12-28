@@ -17,7 +17,9 @@ const Host = host_mod.Host;
 const View = host_mod.View;
 
 /// Firefox speaks up after as long; a page that is only slow is done by then.
-const HUNG_MS: i64 = 10_000;
+pub const HUNG_MS: i64 = 10_000;
+/// `host_mod.waitsReadEnv` changes it.
+pub var hung_ms: i64 = HUNG_MS;
 /// What the page has to answer in once its script was ended.
 const STOP_MS: i64 = 3_000;
 /// At most one question per this long.
@@ -74,7 +76,7 @@ pub fn pump(self: *Host, now: i64) void {
             answered(self, v);
         } else if (v.hung.crash_ms != 0) {
             if (now >= v.hung.crash_ms) end(v);
-        } else if (!v.hung.told and now - v.hung.asked_ms >= HUNG_MS) {
+        } else if (!v.hung.told and now - v.hung.asked_ms >= hung_ms) {
             v.hung.told = true;
             self.post(proto.EvPageHung{ .view = v.id, .hung = 1 });
         }

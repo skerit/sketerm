@@ -42,7 +42,9 @@ const View = host_mod.View;
 const method_timeout_ms: i64 = 10_000;
 /// How long a closed sign-in popup may precede the engine's account list before it counts as abandoned: the
 /// provider's page often closes itself the moment it reports the sign-in, a fetch ahead of the list.
-const abandon_grace_ms: i64 = 3_000;
+pub const ABANDON_GRACE_MS: i64 = 3_000;
+/// `host_mod.waitsReadEnv` changes it.
+pub var abandon_grace_ms: i64 = ABANDON_GRACE_MS;
 /// The provider sign-in popup's logical size, Chrome's own for this dialog.
 const login_w: u16 = 500;
 const login_h: u16 = 600;

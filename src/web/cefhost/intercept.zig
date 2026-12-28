@@ -2131,6 +2131,7 @@ pub fn interceptInit(gpa: std.mem.Allocator) void {
     wreqInitPipe();
     wreqReadTimeoutEnv();
     dlReadHoldEnv();
+    host_mod.waitsReadEnv();
 }
 
 /// Free the engine and any leftover rings (client gone, views already

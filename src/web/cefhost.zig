@@ -202,6 +202,8 @@ const system_context_create_ops: ContextCreateOps = .{};
 /// How long a view waits for the saved profile it was asked for in
 /// (`Host.profileOpening`) before it is refused.
 pub const PROFILE_OPEN_WAIT_MS: i64 = 10_000;
+/// `waitsReadEnv` changes it.
+pub var profile_open_wait_ms: i64 = PROFILE_OPEN_WAIT_MS;
 const profile_opening_msg = std.fmt.comptimePrint("the saved profile was still opening after {d} s", .{@divExact(PROFILE_OPEN_WAIT_MS, 1000)});
 
 /// Cap on damage rects forwarded per paint; beyond it a single
@@ -920,6 +922,41 @@ pub fn dlReadHoldEnv() void {
     const v = c.getenv("SKETERM_WEB_DOWNLOAD_HOLD_MS") orelse return;
     const n = std.fmt.parseInt(i64, std.mem.span(v), 10) catch return;
     if (n > 0) download_hold_ms = n;
+}
+
+/// The waits a rig shortens to see them end; nobody else sets these.
+pub fn waitsReadEnv() void {
+    profile_open_wait_ms = envMs("SKETERM_WEB_PROFILE_WAIT_MS", PROFILE_OPEN_WAIT_MS);
+    host_hung.hung_ms = envMs("SKETERM_WEB_HUNG_MS", host_hung.HUNG_MS);
+    host_fedcm.abandon_grace_ms = envMs("SKETERM_WEB_FEDCM_GRACE_MS", host_fedcm.ABANDON_GRACE_MS);
+    const rest = (@import("../motion/replay.zig").DriftClock{}).rest_ms;
+    const most: f64 = @floatFromInt(envMs("SKETERM_WEB_DRIFT_REST_MS", @intFromFloat(rest[1])));
+    host_motion.drift_rest_ms = .{ @min(rest[0], most), most };
+}
+
+fn envMs(name: [*:0]const u8, default: i64) i64 {
+    const v = c.getenv(name) orelse return default;
+    const n = std.fmt.parseInt(i64, std.mem.span(v), 10) catch return default;
+    return if (n > 0) n else default;
+}
+
+test "only a rig's environment changes how long a hanging page, a slow profile and a resting pointer wait" {
+    waitsReadEnv();
+    try std.testing.expectEqual(10_000, profile_open_wait_ms);
+    try std.testing.expectEqual(10_000, host_hung.hung_ms);
+    try std.testing.expectEqual(3_000, host_fedcm.abandon_grace_ms);
+    try std.testing.expectEqual([2]f64{ 900, 4000 }, host_motion.drift_rest_ms);
+    _ = c.setenv("SKETERM_WEB_HUNG_MS", "2000", 1);
+    _ = c.setenv("SKETERM_WEB_PROFILE_WAIT_MS", "soon", 1);
+    _ = c.setenv("SKETERM_WEB_DRIFT_REST_MS", "400", 1);
+    defer {
+        for ([_][*:0]const u8{ "SKETERM_WEB_HUNG_MS", "SKETERM_WEB_PROFILE_WAIT_MS", "SKETERM_WEB_DRIFT_REST_MS" }) |name| _ = @import("../util/env.zig").unset(name);
+        waitsReadEnv();
+    }
+    waitsReadEnv();
+    try std.testing.expectEqual(10_000, profile_open_wait_ms);
+    try std.testing.expectEqual(2_000, host_hung.hung_ms);
+    try std.testing.expectEqual([2]f64{ 400, 400 }, host_motion.drift_rest_ms);
 }
 
 /// How long a `download_start` waits for the engine to offer ITS

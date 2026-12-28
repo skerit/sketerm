@@ -1934,7 +1934,7 @@ The shape, and why each part is what it is:
   the capability, and a client that never asks, keep `frame_inline`
   exactly as before. smoke-web stage enc measures a click through a
   throttled 2 MiB/s relay on a noise page: encoded+video ~150 ms,
-  encoded lossless ~1.2 s, legacy `frame_inline` ~3.6 s.
+  encoded lossless ~1.2 s (legacy `frame_inline` took ~3.6 s).
 - **Which events fan out is `observedEvent`**: page state (title, nav
   state, load, load error, cursor, favicon, scroll, crash) to every
   subscriber; input answers (context menu, find results) to
@@ -2470,7 +2470,7 @@ The refusal is a trailing field of the `sem_result` envelope and no text to
 be recognised: replies of the older kinds carry page text in the same field
 as our sentences. A client without request ids gets the sentence only.
 
-smoke-web stage 22n (`SKETERM_SMOKE_WEB_SCRIPTLESS_ONLY`) and smoke-mcp's
+smoke-web stage 22n (part VIEWS) and smoke-mcp's
 stage wn (`SKETERM_SMOKE_MCP_WEBSCRIPTLESS_ONLY`) prove it with the header
 of the first report, share `src/smoke/scriptless.zig`, and fail when a
 renderer dies.
@@ -2822,3 +2822,10 @@ asked: opening one for this would show in what the page can see of the engine.
 The GUI shows a strip with Wait and Stop (`webface/hung.zig`). Pages of one
 site can share a process, so another tab of it can end with it. Tests:
 smoke-web `HUNG`, smoke-e2e `WEB_HUNG`.
+
+A rig that has to see a wait of the helper end shortens it in the helper's
+environment (`cefhost.waitsReadEnv`, whose unit test holds the shipped values):
+`SKETERM_WEB_HUNG_MS` (10 s), `SKETERM_WEB_PROFILE_WAIT_MS` (10 s, a saved
+profile that does not open), `SKETERM_WEB_FEDCM_GRACE_MS` (3 s, a sign-in
+popup that closed) and `SKETERM_WEB_DRIFT_REST_MS` (4 s, a page that moves
+under a resting pointer).
