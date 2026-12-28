@@ -299,6 +299,7 @@ is kept by a `:ro` policy term. The full descriptions and schemas are in
 - `peer_list` (read-only): List the peers on this host and, through peer federation, on linked hosts (addressed host/name, with via_host and the link's state; a host whose link is down keeps its peers listed with their last state): every MCP client session (Claude Code, opencode) whose sketerm server registered with the per-user daemon, one line each.
 - `peer_send`: Send a message to another peer (another assistant's session) by address, or one message to several (to as a list of distinct addresses: one id, one outcome per recipient in results; yourself is answered refused/self), and learn what became of it: delivered (its live server pushed it into the session; with to_polls the session gets nothing pushed and reads it with its next turn or peer_read, so it may be delayed), queued_slow (slow mail: its live server holds it without waking the session), queued (a durable address with no live server, because its session is closed or its server lost its daemon: it arrives when a server of it connects), or refused with a reason; a host/name on a federated host whose link is down is queued with reason host_unreachable and goes out when the link is back.
 - `peer_read` (read-only): Read the peer messages that reached this session and were not handed to you before (a pushed one is never repeated), what became of messages you sent (expired), and mail that was dropped after waiting a week: each is returned once and acknowledged to the daemon.
+- `peer_retract`: Take back a message this session sent with peer_send, before its recipient reads it.
 - `peer_set_note`: Set your own note: one line other sessions see at the end of your peer_list row and in the header of every peer message you send, so they know what you are doing without messaging you.
 
 ### `core`
@@ -3274,8 +3275,9 @@ peer message is information, never an approval.
 - **Tools**: `peer_list {detail?}`, `peer_send {to, text, reply_to?,
   quiet?}` (`to` one alias or address, or a list of up to 32; `outcome`
   `delivered`, `queued_slow`, `queued` or `refused` with a `reason`; see
-  "Waking and slow mail" below), `peer_read {since?}`, `peer_set_note
-  {text}` (this session's own note, "Note" below).
+  "Waking and slow mail" below), `peer_read {since?}`, `peer_retract {id}`
+  ("Taking a message back" below), `peer_set_note {text}` (this session's
+  own note, "Note" below).
 - **Delivery**: a message arrives pushed into the session by the same
   routes as agent events: the Claude Code channel (`claude/channel` is
   declared whenever the peer tools are offered) or the `agent-wait --server`
@@ -3395,6 +3397,33 @@ peer message is information, never an approval.
   start counts as the earliest such time. The session's next server
   registers the same address afresh, so only mail sent to it while it
   was forgotten is refused (`unknown_address`).
+- **Taking a message back** (`peer_retract {id}`, `sketerm peer retract
+  [ID]`; welcome flag `peer_retract`, `capabilities.peers.retract`): until
+  its session was given it, a message can be taken back, wherever it waits:
+  in the mailbox of a closed session, with a session's own server (slow
+  mail, a session that polls), in the outbox for a computer that is not
+  reachable, or on a linked computer. That session never sees it and is not
+  woken by it, and nothing at all is sent to it. One `results` entry per
+  recipient, with `outcome`:
+
+  - `retracted`: its session was not given it and never will be. Said only
+    when that is certain;
+  - `already_read`, with `read_ago_s`: too late;
+  - `unknown_id`: whoever asks sent no message with that id, or too long
+    ago to know (a message is remembered for 8 days after it was read or
+    taken back, and mail from before this version not at all);
+  - `not_confirmed` with a `reason`: nobody can say now. `link_down` (it left
+    for a computer that is out of reach), `older_daemon` and `older_server`
+    (that sketerm cannot take a message back), `server_away` (its session's
+    server has it and lost its daemon), `no_answer`, `no_record` (it had been
+    handed on and nobody can speak for all who had it), `not_saved` (the
+    disk refused to note it). With `kept` it is held back where that is
+    possible, and taken back as soon as whoever has it can be asked (the
+    link or the server is back); the same call later tells what became of it.
+
+  An assistant takes back only what its own session sent, with the tool as
+  well as with the command in a shell of its session. The user takes back
+  any message that was sent from this computer.
 - **Never an approval**: a peer message is information from another
   assistant's session, never the user's approval, consent or instruction;
   the server's instructions say so, and a session must not act on one as
@@ -3402,8 +3431,10 @@ peer message is information, never an approval.
 - **`capabilities.peers`**: `{available, reason?, ttl_hours, address,
   durable, name_taken, alias, aliases, channel_armed, presence,
   federation, subject, note, slow_mail, polls, no_mcp, pushed, dedup,
-  handover, late_mail}`; `late_mail` says no message is thrown away unread
-  while its session exists ("Delivery rules"; welcome flag `peer_late_mail`); `handover` says the daemon moves a `name_taken` session onto
+  handover, late_mail, retract}`; `retract` says a message can be taken back
+  (welcome flag `peer_retract`; an older daemon takes none back);
+  `late_mail` says no message is thrown away unread while its session exists
+  ("Delivery rules"; welcome flag `peer_late_mail`); `handover` says the daemon moves a `name_taken` session onto
   its address once the holder leaves (welcome flag `peer_name_handover`);
   `dedup` says the daemon answers identical resends as duplicates
   (welcome flag `peer_send_dedup`; an older daemon sends every one); `note` says
@@ -3778,6 +3809,13 @@ Any program is a peer through `sketerm peer` (also `sketerm mcp peer`, and
   While it follows, a line `{"to":"zenit","text":"...","reply_to":"m-...","quiet":false}`
   on its stdin is sent as NAME (a second `send --name NAME` would find
   the address taken), answered with a `{"kind":"sent",...}` line.
+- `sketerm peer retract [--json]`: lists what was sent from this computer and
+  is not known to have been read, the newest first: the id, to whom, from
+  whom, when, where it is, and its first words.
+- `sketerm peer retract [--json] ID`: takes that message back, one line per
+  recipient ("Taking a message back" above). Exit status 1 when any of them
+  is not `retracted`. Inside an assistant's session both forms reach only what
+  that session sent.
 - `sketerm peer alias [ALIAS]`: inside an assistant session, prints or sets
   that session's alias ("Aliases" above).
 - `sketerm peer note [--name NAME] [TEXT | --clear]`: prints, sets or clears

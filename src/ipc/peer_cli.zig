@@ -398,6 +398,137 @@ const DUPLICATE_NOTE = std.fmt.comptimePrint(" (duplicate: an identical send to 
 /// link, so the line names what it knows and what happens next.
 const QUEUED_GONE_NOTE = ", no sketerm server of that session is connected to its daemon now (the session is closed, or open with its server disconnected); this waits in its mailbox and is delivered when a server of it connects; you are told when nobody read it within the mail TTL";
 
+// ── what a retraction prints as ─────────────────────────────────
+
+/// One recipient of a retraction: a `peer_retract` result, and beside
+/// `kind` and `id` a `sketerm peer retract --json` line.
+pub const RetractLine = struct {
+    /// Absent when no message of that id was found.
+    to: ?[]const u8 = null,
+    to_alias: ?[]const u8 = null,
+    outcome: []const u8,
+    reason: ?[]const u8 = null,
+    reason_text: ?[]const u8 = null,
+    /// `already_read`: how long ago; absent when not known.
+    read_ago_s: ?i64 = null,
+    /// It is held back, and taken back once whoever has it can be asked.
+    kept: ?bool = null,
+};
+
+pub fn retractFacts(x: peermail.RetractResult) RetractLine {
+    return .{
+        .to = nonEmpty(x.to),
+        .to_alias = nonEmpty(x.to_alias),
+        .outcome = @tagName(x.outcome),
+        .reason = if (x.reason) |r| @tagName(r) else null,
+        .reason_text = if (x.reason) |r| r.describe() else null,
+        .read_ago_s = if (x.outcome == .already_read and x.ago_ms >= 0) @divTrunc(x.ago_ms, 1000) else null,
+        .kept = if (x.kept) true else null,
+    };
+}
+
+/// Who reads what became of a retraction.
+pub const RetractReader = enum {
+    /// An assistant, through its tool.
+    assistant,
+    /// `sketerm peer retract` inside an assistant's session.
+    session,
+    /// The same command anywhere else.
+    user,
+};
+
+/// What `peer_retract` and `sketerm peer retract` say of one recipient.
+pub fn retractText(arena: std.mem.Allocator, id: []const u8, x: peermail.RetractResult, reader: RetractReader) ![]const u8 {
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    const w = &aw.writer;
+    try w.writeAll(id);
+    if (x.to.len > 0) try w.print(" to {s}", .{if (x.to_alias.len > 0) x.to_alias else x.to});
+    switch (x.outcome) {
+        .retracted => return try std.fmt.allocPrint(arena, "{s}: retracted. Its session was not given it and never will be.", .{aw.written()}),
+        .already_read => {
+            try w.writeAll(": ALREADY READ");
+            if (x.ago_ms >= 0) {
+                var buf: [48]u8 = undefined;
+                try w.print(" {s} ago", .{clock.span(&buf, x.ago_ms, .long)});
+            }
+            try w.writeAll(". Its session was given it, so it cannot be taken back. Nothing was sent to it about this.");
+        },
+        .unknown_id => try w.writeAll(switch (reader) {
+            .assistant, .session => ": UNKNOWN ID, nothing was taken back. This session sent no message with that id, or too long ago to know. What another session sent, only that session or the user can take back.",
+            .user => ": UNKNOWN ID, nothing was taken back. No message with that id was sent from this computer, or too long ago to know.",
+        }),
+        .not_confirmed => {
+            try w.writeAll(": NOT CONFIRMED");
+            if (x.reason) |r| try w.print(": {s}", .{r.describe()});
+            try w.writeAll(if (x.reason == .not_saved) ". Ask again with the same id once the disk has room." else ". It may have been read, or may still be.");
+            if (x.kept) try w.writeAll(" It is held back where that is possible, and taken back as soon as whoever has it can be asked: ask again with the same id to learn what became of it.");
+        },
+    }
+    // The one advice that is not the reader's to weigh.
+    if (reader == .assistant and x.outcome != .retracted) try w.writeAll(" Tell your user, and send no second message about it without their word.");
+    return aw.written();
+}
+
+/// One line of `sketerm peer retract` without an id.
+pub fn waitingText(arena: std.mem.Allocator, x: peermail.RetractWaiting, now_ms: i64) ![]const u8 {
+    var buf: [48]u8 = undefined;
+    const from = if (x.from_alias.len > 0) x.from_alias else x.from;
+    const to = if (x.to_alias.len > 0) x.to_alias else x.to;
+    return std.fmt.allocPrint(arena, "{s}  to {s}  from {s}  {s}  {s}{s}: \"{s}\"", .{ x.id, to, from, clock.ago(&buf, now_ms, x.sent_ms, .long), x.at.describe(), if (x.wanted) " (asked back already)" else "", x.words });
+}
+
+const WaitingLine = struct {
+    kind: []const u8 = "waiting",
+    id: []const u8,
+    from: []const u8,
+    from_alias: ?[]const u8 = null,
+    to: []const u8,
+    to_alias: ?[]const u8 = null,
+    sent_ms: i64,
+    /// `vocab.WaitsAt`.
+    at: []const u8,
+    words: []const u8,
+    /// It was asked back and nobody has confirmed that yet.
+    wanted: ?bool = null,
+};
+
+/// What `sketerm peer retract` prints of a reply.
+fn retractOutput(arena: std.mem.Allocator, r: peermail.RetractReply, json: bool, now_ms: i64) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    if (r.id.len > 0) {
+        for (r.results) |x| {
+            const f = retractFacts(x);
+            try out.appendSlice(arena, if (json)
+                try jsonLine(arena, .{ .kind = "retract", .id = r.id, .to = f.to, .to_alias = f.to_alias, .outcome = f.outcome, .reason = f.reason, .reason_text = f.reason_text, .read_ago_s = f.read_ago_s, .kept = f.kept })
+            else
+                try std.fmt.allocPrint(arena, "{s}\n", .{try retractText(arena, r.id, x, if (r.of.len > 0) .session else .user)}));
+        }
+        return out.items;
+    }
+    for (r.waiting) |x| {
+        try out.appendSlice(arena, if (json)
+            try jsonLine(arena, WaitingLine{ .id = x.id, .from = x.from, .from_alias = nonEmpty(x.from_alias), .to = x.to, .to_alias = nonEmpty(x.to_alias), .sent_ms = x.sent_ms, .at = @tagName(x.at), .words = x.words, .wanted = if (x.wanted) true else null })
+        else
+            try std.fmt.allocPrint(arena, "{s}\n", .{try waitingText(arena, x, now_ms)}));
+    }
+    if (json) return out.items;
+    const whose = if (r.of.len > 0) try std.fmt.allocPrint(arena, "this session ({s})", .{r.of}) else "this computer";
+    if (r.waiting.len == 0) return std.fmt.allocPrint(arena, "nothing that {s} sent is waiting\n", .{whose});
+    try out.appendSlice(arena, try std.fmt.allocPrint(arena, "{d} sent from {s}; take one back with: sketerm peer retract ID\n", .{ r.waiting.len, whose }));
+    return out.items;
+}
+
+/// `sketerm peer retract [ID]`.
+fn retractCmd(allocator: std.mem.Allocator, arena: std.mem.Allocator, o: Cli) u8 {
+    var link = Link.open(allocator) catch |e| return fail("{s}", .{linkError(e)});
+    defer link.close();
+    if (!link.peer.retracts()) return fail("nothing was taken back: the per-user sketerm daemon predates that (restart it idle)", .{});
+    const r = link.peer.retract(arena, o.to orelse "", REPLY_MS) catch return fail("the daemon did not answer; it is not known whether the message was taken back: ask again", .{});
+    say(1, retractOutput(arena, r.value, o.json, clock.wallMs()) catch return 1);
+    for (r.value.results) |x| if (x.outcome != .retracted) return 1;
+    return 0;
+}
+
 // ── what a received item prints as ──────────────────────────────
 
 const MessageLine = struct {
@@ -525,7 +656,7 @@ fn sendReq(arena: std.mem.Allocator, to: []const u8, text: []const u8, reply_to:
 
 // ── arguments ────────────────────────────────────────────────────
 
-pub const Verb = enum { list, send, read, subject, note, alias };
+pub const Verb = enum { list, send, read, retract, subject, note, alias };
 
 pub const Cli = struct {
     verb: ?Verb = null,
@@ -540,7 +671,8 @@ pub const Cli = struct {
     /// `send --quiet`: slow mail, never waking the recipient.
     quiet: bool = false,
     /// `send`: the address (or a comma-separated list), then the text
-    /// (null: read from stdin). `subject`, `note`, `alias`: the text
+    /// (null: read from stdin). `retract`: the message id (null: list what
+    /// waits). `subject`, `note`, `alias`: the text
     /// (null: print the current one; a note is already trimmed).
     to: ?[]const u8 = null,
     text: ?[]const u8 = null,
@@ -591,11 +723,16 @@ pub const Cli = struct {
         }
         if (o.help) return o;
         const verb = o.verb orelse return error.UnknownVerb;
-        if (o.name == null and verb != .subject and verb != .note and verb != .alias) o.name = env_name;
+        if (o.name == null and verb != .subject and verb != .note and verb != .alias and verb != .retract) o.name = env_name;
         switch (verb) {
             .list => if (o.to != null) return error.ExtraArgument,
             .read => if (o.to != null) return error.ExtraArgument,
             .send => if (o.to == null) return error.NoAddress,
+            // Whose messages it reaches follows from where it runs.
+            .retract => {
+                if (o.text != null) return error.ExtraArgument;
+                if (o.name != null) return error.NotForVerb;
+            },
             .subject, .note => {
                 if (o.text != null) return error.ExtraArgument;
                 o.text = o.to;
@@ -617,7 +754,7 @@ pub const Cli = struct {
         if ((o.reply_to != null or o.quiet) and verb != .send) return error.NotForVerb;
         if (verb == .send and std.mem.count(u8, o.to.?, ",") >= peermail.PEER_TO_MAX) return error.TooManyAddresses;
         if (o.clear and verb != .subject and verb != .note) return error.NotForVerb;
-        if (verb != .list and verb != .alias) {
+        if (verb != .list and verb != .alias and verb != .retract) {
             const n = o.name orelse if (verb == .subject or verb == .note) return o else return error.NoName;
             const addr = peeraddr.Address.parse(n) catch return error.BadName;
             if (addr.host != null) return error.BadName;
@@ -630,6 +767,7 @@ pub const HELP =
     \\Usage: sketerm peer list [--json] [--detail]
     \\       sketerm peer send --name NAME [--json] [--quiet] [--reply-to ID] TO[,TO...] [TEXT]
     \\       sketerm peer read --name NAME [--json] [--follow]
+    \\       sketerm peer retract [--json] [ID]
     \\       sketerm peer subject [--name NAME] [TEXT | --clear]
     \\       sketerm peer note [--name NAME] [TEXT | --clear]
     \\       sketerm peer alias [ALIAS]
@@ -657,6 +795,15 @@ pub const HELP =
     \\messages {"kind":"message","id","from","from_alias"?,"sent_ms","age_ms",
     \\"queued","sender_live","sender_state","sender_subject"?,"sender_note"?,"text",
     \\"reply_to"?,"slow"?}, and "event" / "expired_away" for what became of mail.
+    \\
+    \\retract takes the message ID back, one line per recipient: retracted (its
+    \\session was not given it and never will be), ALREADY READ, UNKNOWN ID or
+    \\NOT CONFIRMED (nobody could say: its computer is not reachable, or runs an
+    \\older sketerm). Nothing is sent to anybody about it. Without ID it lists
+    \\what was sent from this computer and is not known to have been read, the
+    \\newest first: the id, to whom, from whom, when, where it is and its first
+    \\words. Run inside an assistant session it reaches only what that session
+    \\sent.
     \\
     \\subject sets what a session works on, shown by peer_list, in its peer
     \\messages and on its sketerm tab: at most 200 bytes of text without
@@ -697,7 +844,8 @@ pub const HELP =
     \\role, its federated domains and, from the daemon, each link's state.
     \\
     \\Exit status: 0 done, 1 the daemon could not be reached, the name is held
-    \\by another live peer, a send was refused, no server or peer was found
+    \\by another live peer, a send was refused, a message was not taken back
+    \\for every recipient, no server or peer was found
     \\for subject, note or alias, an alias is held by a live session, a note
     \\names no live peer, or a federation edit was refused (hub and member at
     \\once, no such domain); 2 bad usage (a refused subject, note, alias,
@@ -774,6 +922,7 @@ pub fn cli(allocator: std.mem.Allocator, args: []const []const u8) u8 {
     if (o.verb.? == .subject) return subject(allocator, arena, o);
     if (o.verb.? == .note) return noteCmd(allocator, arena, o);
     if (o.verb.? == .alias) return aliasCmd(allocator, arena, o);
+    if (o.verb.? == .retract) return retractCmd(allocator, arena, o);
 
     var link = Link.open(allocator) catch |e| return fail("{s}", .{linkError(e)});
     defer link.close();
@@ -814,7 +963,7 @@ pub fn cli(allocator: std.mem.Allocator, args: []const []const u8) u8 {
             link.peer.ack(ids.items) catch {};
             return 0;
         },
-        .subject, .note, .alias => unreachable,
+        .subject, .note, .alias, .retract => unreachable,
     }
 }
 
@@ -1442,4 +1591,45 @@ test "the list: you once, one state word, rounded facts, gone peers counted, lin
     aw.clearRetainingCapacity();
     try writeList(&aw.writer, &.{}, &.{}, .{ .address = "", .durable = false, .name_taken = false }, now, false);
     try t.expectEqualStrings("you: (not registered yet)\nno other peers\n", aw.written());
+}
+
+test "retract: the id or nothing, whoever it runs as; the list and each outcome in plain words" {
+    const one = try Cli.parse(&.{ "retract", "m-1", "--json" }, "env-name");
+    try t.expectEqual(Verb.retract, one.verb.?);
+    try t.expectEqualStrings("m-1", one.to.?);
+    // SKETERM_PEER_NAME names no sender here, and --name cannot.
+    try t.expect(one.json and one.name == null);
+    try t.expect((try Cli.parse(&.{"retract"}, null)).to == null);
+    try t.expectError(error.NotForVerb, Cli.parse(&.{ "retract", "--name", "x", "m-1" }, null));
+    try t.expectError(error.ExtraArgument, Cli.parse(&.{ "retract", "m-1", "m-2" }, null));
+
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const now: i64 = 1_000_000_000_000;
+    const waits = [_]peermail.RetractWaiting{
+        .{ .id = "m-1", .from = "p-a", .from_alias = "arcana", .to = "p-b", .to_alias = "zenit", .sent_ms = now - 240_000, .words = "please push", .at = .mailbox },
+        .{ .id = "m-2", .from = "p-a", .to = "box/p-c", .sent_ms = now, .words = "hello", .at = .away, .wanted = true },
+    };
+    try t.expectEqualStrings(
+        \\m-1  to zenit  from arcana  4 minutes ago  waits in its mailbox: "please push"
+        \\m-2  to box/p-c  from p-a  just now  on that computer; not known to have been read (asked back already): "hello"
+        \\2 sent from this computer; take one back with: sketerm peer retract ID
+        \\
+    , try retractOutput(a, .{ .waiting = &waits }, false, now));
+    try t.expectEqualStrings("nothing that this session (arcana) sent is waiting\n", try retractOutput(a, .{ .of = "arcana" }, false, now));
+    const json = try retractOutput(a, .{ .waiting = waits[0..1] }, true, now);
+    try t.expect(std.mem.startsWith(u8, json, "{\"kind\":\"waiting\",\"id\":\"m-1\","));
+
+    try t.expectEqualStrings("m-1: UNKNOWN ID, nothing was taken back. No message with that id was sent from this computer, or too long ago to know.\n", try retractOutput(a, .{ .id = "m-1", .results = &.{.{ .outcome = .unknown_id }} }, false, now));
+    const read = try retractText(a, "m-1", .{ .to = "p-b", .outcome = .already_read }, .user);
+    try t.expectEqualStrings("m-1 to p-b: ALREADY READ. Its session was given it, so it cannot be taken back. Nothing was sent to it about this.", read);
+    // Whatever nobody could say reads as that, and never as taken back.
+    for (std.enums.values(vocab.RetractReason)) |why| {
+        const x = try retractText(a, "m-1", .{ .to = "p-b", .reason = why }, .user);
+        try t.expect(std.mem.startsWith(u8, x, "m-1 to p-b: NOT CONFIRMED: "));
+        try t.expect(std.mem.indexOf(u8, x, "retracted") == null);
+        const line = try retractOutput(a, .{ .id = "m-1", .results = &.{.{ .to = "p-b", .reason = why, .kept = true }} }, true, now);
+        try t.expect(std.mem.indexOf(u8, line, "\"outcome\":\"not_confirmed\"") != null and std.mem.indexOf(u8, line, "\"kept\":true") != null);
+    }
 }
