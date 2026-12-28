@@ -1124,7 +1124,9 @@ end-to-end proof; see `docs/internals/web.md` for the engine facts.
 
 `sketerm mcp` runs its app tools against a PRIVATE daemon instance
 (`$XDG_RUNTIME_DIR/sketerm/mcp-tmp-<pid>/mux.sock`, torn down on exit incl. SIGTERM; orphans
-from a SIGKILL are swept at the next mcp startup). `--durable` / `--name <n>` = named persistent
+from a SIGKILL are swept by each later server at its start and at its end, which never waits
+for one: a folder that could not be removed once held up `initialize` for 2 s at every start).
+`--durable` / `--name <n>` = named persistent
 instance (`mcp-<n>/`; bare `--durable` IS `--name default`, resolved in `Opts.parse` — a
 nameless durable instance would live in the pid-based `mcp-tmp-<pid>` dir, which no later run
 can name and which the startup orphan sweep reaps, i.e. the opposite of durable) — the daemon

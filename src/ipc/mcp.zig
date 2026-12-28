@@ -584,14 +584,18 @@ fn setupIsolation(allocator: std.mem.Allocator, name: ?[]const u8, durable: bool
     return .{ .dir = dir, .sock = sock, .durable = durable };
 }
 
-/// Ask the daemon at `sock` to shut down and wait (briefly) for it to
-/// stop accepting connections. Best-effort.
+/// Ask the daemon at `sock` to shut down; false when none answers there.
+fn askShutdown(allocator: std.mem.Allocator, sock: []const u8) bool {
+    var conn = muxclient.Conn.connect(allocator, sock) catch return false;
+    defer conn.deinit();
+    conn.sendFrame(.shutdown, "") catch {};
+    return true;
+}
+
+/// `askShutdown`, and wait (briefly) for the daemon to stop accepting
+/// connections. Best-effort.
 fn shutdownDaemonAt(allocator: std.mem.Allocator, sock: []const u8) void {
-    if (muxclient.Conn.connect(allocator, sock)) |conn| {
-        var conn2 = conn;
-        defer conn2.deinit();
-        conn2.sendFrame(.shutdown, "") catch {};
-    } else |_| return;
+    if (!askShutdown(allocator, sock)) return;
     var tries: u32 = 0;
     while (tries < 40) : (tries += 1) {
         _ = c.usleep(50_000);
@@ -602,7 +606,7 @@ fn shutdownDaemonAt(allocator: std.mem.Allocator, sock: []const u8) void {
     }
 }
 
-/// The folder of an instance that has ended. What lived in it closes its
+/// The folder of this instance at its end. What lived in it closes its
 /// sockets first and tidies up its own files after, so one pass can list
 /// a file that is gone by itself a moment later, miss one that comes, and
 /// leave the folder: it is taken again until it is gone, for two seconds.
@@ -617,7 +621,10 @@ fn removeInstanceDir(dir: []const u8) void {
 
 /// Reap ephemeral instances (mcp-tmp-<pid>) whose owning MCP process
 /// is gone — a SIGKILLed server can't run its own teardown, so every
-/// startup sweeps for orphans. Named (durable) instances are kept.
+/// server sweeps for orphans at its start and once more at its end.
+/// Nothing is waited for, as a client waits for `initialize` meanwhile:
+/// a folder whose daemon still has to end, or that cannot be removed,
+/// is left for the next sweep. Named (durable) instances are kept.
 fn sweepStaleEphemeral(allocator: std.mem.Allocator) void {
     const rt = platform.runtimeDir();
     var base_buf: [4096]u8 = undefined;
@@ -633,9 +640,9 @@ fn sweepStaleEphemeral(allocator: std.mem.Allocator) void {
         if (rc == 0 or std.posix.errno(rc) != .SRCH) continue;
         var path_buf: [4096]u8 = undefined;
         const sock = std.fmt.bufPrint(&path_buf, "{s}/{s}/mux.sock", .{ base, name }) catch continue;
-        shutdownDaemonAt(allocator, sock);
+        if (askShutdown(allocator, sock)) continue;
         const dir = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ base, name }) catch continue;
-        removeInstanceDir(dir);
+        pathz.removeTree(dir);
     }
 }
 
@@ -1264,6 +1271,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) u8 {
             shutdownDaemonAt(allocator, i.sock);
             removeInstanceDir(i.dir);
         }
+        sweepStaleEphemeral(allocator);
     }
     return 0;
 }
@@ -2679,6 +2687,45 @@ test "mcp isolation dir: durable is named, ephemeral is pid-based" {
     try t.expect(!eph.durable);
     var want: [64]u8 = undefined;
     try t.expect(std.mem.endsWith(u8, eph.dir, try std.fmt.bufPrint(&want, "/mcp-tmp-{d}", .{c.getpid()})));
+}
+
+test "mcp isolation dir: what an ended server left costs the next one no time" {
+    const t = std.testing;
+    var saved: EnvSave = .{};
+    const td = pathz.TempDir.make("mcp-sweep") orelse return error.SkipZigTest;
+    defer td.remove();
+    var buf: [256]u8 = undefined;
+    const base = try std.fmt.bufPrintSentinel(&buf, "{s}/sketerm", .{td.path()}, 0);
+    try t.expectEqual(0, c.mkdir(base.ptr, 0o700));
+
+    // Folders that cannot be removed, one whose daemon answers and never
+    // ends, and one that can go. No process has a pid like these.
+    var paths: [6][256:0]u8 = undefined;
+    for (paths[0..4], 0..) |*path, i| {
+        const dir = try std.fmt.bufPrintSentinel(path, "{s}/mcp-tmp-{d}", .{ base, 2_000_000_000 + i }, 0);
+        try t.expectEqual(0, c.mkdir(dir.ptr, 0o700));
+        const locked = try std.fmt.bufPrintSentinel(path, "{s}/mcp-tmp-{d}/locked", .{ base, 2_000_000_000 + i }, 0);
+        try t.expectEqual(0, c.mkdir(locked.ptr, 0o700));
+        var file: [256:0]u8 = undefined;
+        try t.expectEqual(0, c.mkdir((try std.fmt.bufPrintSentinel(&file, "{s}/inside", .{locked}, 0)).ptr, 0o700));
+        try t.expectEqual(0, c.chmod(locked.ptr, 0o500));
+    }
+    defer for (paths[0..4]) |*path| {
+        _ = c.chmod(path, 0o700);
+    };
+    const live = try std.fmt.bufPrintSentinel(&paths[4], "{s}/mcp-tmp-2000000010", .{base}, 0);
+    const empty = try std.fmt.bufPrintSentinel(&paths[5], "{s}/mcp-tmp-2000000011", .{base}, 0);
+    for ([_][:0]const u8{ live, empty }) |dir| try t.expectEqual(0, c.mkdir(dir.ptr, 0o700));
+    var sock: [256]u8 = undefined;
+    const fd = try mcp_ui.directDropListener(try std.fmt.bufPrintSentinel(&sock, "{s}/mux.sock", .{live}, 0));
+    defer _ = c.close(fd);
+
+    try saved.override("XDG_RUNTIME_DIR", td.pathZ());
+    defer saved.restore();
+    const began = clock.nowMs();
+    sweepStaleEphemeral(t.allocator);
+    try t.expect(clock.nowMs() - began < 1_500);
+    try t.expect(pathz.isDir(live) and !pathz.isDir(empty));
 }
 
 test "mcp log: entries and screenshot files land in the dir" {

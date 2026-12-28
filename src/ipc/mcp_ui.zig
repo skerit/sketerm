@@ -1483,7 +1483,8 @@ const LegacyPanelDaemonScript = struct {
     }
 };
 
-fn directDropListener(path: [:0]const u8) !c_int {
+/// A listening socket at `path`, for a test.
+pub fn directDropListener(path: [:0]const u8) !c_int {
     const listener = platform.socketCloexec(c.AF_UNIX, c.SOCK_STREAM, 0);
     if (listener < 0) return error.SocketFailed;
     errdefer _ = c.close(listener);
