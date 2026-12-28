@@ -61,6 +61,7 @@ pub const DialResult = struct {
     peer_callin: bool = false,
     peer_slow_mail: bool = false,
     peer_link_beat: bool = false,
+    peer_retract: bool = false,
     /// A failed dial: why (`dialWhy`), and what said so.
     why: ?PeerLinkWhy = null,
     detail: []const u8 = "",
@@ -427,10 +428,11 @@ pub const Links = struct {
                 l.conn.?.caps.peer_callin = res.peer_callin;
                 l.conn.?.caps.peer_slow_mail = res.peer_slow_mail;
                 l.conn.?.caps.peer_link_beat = res.peer_link_beat;
+                l.conn.?.caps.peer_retract = res.peer_retract;
                 const hello = if (self.hub)
-                    l.conn.?.queueJson(.peer_hub_hello, peermail.HubHello{ .host = store.host, .as = l.domain, .slow_mail = true, .instance = store.selfInstance(), .beat = true })
+                    l.conn.?.queueJson(.peer_hub_hello, peermail.HubHello{ .host = store.host, .as = l.domain, .slow_mail = true, .instance = store.selfInstance(), .beat = true, .retracts = true })
                 else
-                    l.conn.?.queueJson(.peer_member_hello, peermail.MemberHello{ .host = store.host, .slow_mail = true, .instance = store.selfInstance(), .beat = true });
+                    l.conn.?.queueJson(.peer_member_hello, peermail.MemberHello{ .host = store.host, .slow_mail = true, .instance = store.selfInstance(), .beat = true, .retracts = true });
                 hello catch return self.drop(l, store, now, wall, .dropped, "the hello could not be sent");
                 // A transport welcome is not acceptance of the federation
                 // hello. Keep mail queued and the retry history intact until
@@ -477,7 +479,7 @@ pub const Links = struct {
                     if (self.hub and l.phase == .greeting) {
                         // Members (including older ones) relay queued mail or
                         // presence only after taking peer_hub_hello.
-                        self.up(l, l.conn_id, .{ .beats = conn.caps.peer_link_beat, .slow = conn.caps.peer_slow_mail }, store, wall, now);
+                        self.up(l, l.conn_id, .{ .beats = conn.caps.peer_link_beat, .slow = conn.caps.peer_slow_mail, .retracts = conn.caps.peer_retract }, store, wall, now);
                     }
                     store.relayIn(l.conn_id, parsed.value, wall) catch |e| log.warn("peer federation: a relay from {s} failed: {s}", .{ l.domain, @errorName(e) });
                 },
@@ -587,6 +589,7 @@ fn dialChild(spec: []const u8, out_fd: c_int) noreturn {
             .peer_callin = conn.caps.peer_callin,
             .peer_slow_mail = conn.caps.peer_slow_mail,
             .peer_link_beat = conn.caps.peer_link_beat,
+            .peer_retract = conn.caps.peer_retract,
             .version = conn.serverVersion(),
         };
         conn_fd = conn.fd;

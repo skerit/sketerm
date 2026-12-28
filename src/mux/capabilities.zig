@@ -270,6 +270,12 @@ pub const Flag = enum {
     /// the archive goes into `to` as it is, over what is there: a client that
     /// wants a folder names a new one.
     extract_one_folder,
+    /// The broker takes back a message its sender sent (`peer_retract`,
+    /// answered by `peer_retract_reply`): it asks the server that holds it
+    /// (`peer_recall`, only one that registered `recalls`) and, over a
+    /// link, the far broker (a relay `retract`, answered by `fate`, only to
+    /// one that said this). Absent = nothing can be taken back there.
+    peer_retract,
 };
 
 /// One bool per flag, keyed by wire name; the parsed form on the

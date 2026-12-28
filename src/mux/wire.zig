@@ -346,6 +346,12 @@ pub const FrameType = enum(u8) {
     /// one byte, `Screen.ClearWhat`. No reply; dropped and offered as
     /// `reset_terminal` is.
     clear_text = 49,
+    /// Take a sent message back, or list what still waits
+    /// (`peermail.RetractReq`); answered by `peer_retract_reply`. Only to
+    /// daemons advertising `peer_retract`; NOT attach-scoped, broker only.
+    peer_retract = 50,
+    /// The answer to a `peer_recall` (`peermail.Recalled`); no reply.
+    peer_recalled = 51,
     // daemon → client
     welcome = 64,
     snapshot = 65,
@@ -508,6 +514,12 @@ pub const FrameType = enum(u8) {
     peer_member_relay = 105,
     /// `peermail.SubjectReply`, echoing `peer_subject.req`.
     peer_subject_reply = 106,
+    /// `peermail.RetractReply`, echoing `peer_retract.req`.
+    peer_retract_reply = 107,
+    /// A message this connection was pushed and has not acked is taken back
+    /// (`peermail.Recall`); answered by `peer_recalled`. Only to a server
+    /// that registered `recalls`.
+    peer_recall = 108,
     _,
 };
 
@@ -1289,6 +1301,10 @@ test "wire: append-only frame and event values include panel RPC" {
     try std.testing.expectEqual(@as(u8, 45), @intFromEnum(FrameType.peer_member_hello));
     try std.testing.expectEqual(@as(u8, 46), @intFromEnum(FrameType.peer_hook_presence));
     try std.testing.expectEqual(@as(u8, 47), @intFromEnum(FrameType.peer_link_beat));
+    try std.testing.expectEqual(@as(u8, 50), @intFromEnum(FrameType.peer_retract));
+    try std.testing.expectEqual(@as(u8, 51), @intFromEnum(FrameType.peer_recalled));
+    try std.testing.expectEqual(@as(u8, 107), @intFromEnum(FrameType.peer_retract_reply));
+    try std.testing.expectEqual(@as(u8, 108), @intFromEnum(FrameType.peer_recall));
     try std.testing.expectEqual(@as(u8, 7), @intFromEnum(ChannelKind.web_helper));
     try std.testing.expectEqual(@as(u8, 64), @intFromEnum(FrameType.welcome));
     try std.testing.expectEqual(@as(u8, 94), @intFromEnum(FrameType.play_state));

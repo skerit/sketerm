@@ -229,7 +229,44 @@ pub fn handleAck(d: *Daemon, cl: *Client, payload: []const u8) void {
     var parsed = std.json.parseFromSlice(peermail.AckReq, d.allocator, payload, .{ .ignore_unknown_fields = true }) catch
         return cl.queueErrFor("bad peer_ack request", "peer_ack");
     defer parsed.deinit();
-    _ = s.ack(cl.id, parsed.value.ids);
+    _ = s.ack(cl.id, parsed.value.ids, clock.wallMs());
+}
+
+/// `peer_retract`: take a sent message back, or list what still waits;
+/// answered by `peer_retract_reply`. A connection that registered speaks for
+/// its address. Any other one is the user, who may take back all that was
+/// sent from this computer, unless it runs in an assistant's session: then
+/// it speaks for that one, so no session takes back another's mail.
+pub fn handleRetract(d: *Daemon, cl: *Client, payload: []const u8) void {
+    const frame = "peer_retract";
+    const s = storeFor(d, cl, frame) orelse return;
+    var parsed = std.json.parseFromSlice(peermail.RetractReq, d.allocator, payload, .{ .ignore_unknown_fields = true }) catch
+        return cl.queueErrFor("bad peer_retract request", frame);
+    defer parsed.deinit();
+    var arena: std.heap.ArenaAllocator = .init(d.allocator);
+    defer arena.deinit();
+    const step = s.retract(arena.allocator(), cl.id, sessionOf(s, cl), parsed.value, clock.wallMs()) catch
+        return cl.queueErrFor("peer_retract failed on the broker", frame);
+    switch (step) {
+        .reply => |r| cl.queueJson(.peer_retract_reply, r),
+        .later => {},
+    }
+}
+
+/// The peer in whose session the program behind `cl` runs, null = none.
+fn sessionOf(s: *const peermail.Store, cl: *const Client) ?[]const u8 {
+    const pid = platform.unixPeerPid(cl.fd) orelse return null;
+    var buf: [agentsline.MAX_ANCESTRY]c.pid_t = undefined;
+    return s.sessionOf(agentsline.ancestry(&buf, pid, platform.parentOf));
+}
+
+/// `peer_recalled`: what a server did with the message it was asked back for.
+pub fn handleRecalled(d: *Daemon, cl: *Client, payload: []const u8) void {
+    const s = storeFor(d, cl, "peer_recalled") orelse return;
+    var parsed = std.json.parseFromSlice(peermail.Recalled, d.allocator, payload, .{ .ignore_unknown_fields = true }) catch
+        return cl.queueErrFor("bad peer_recalled request", "peer_recalled");
+    defer parsed.deinit();
+    s.recalled(cl.id, parsed.value, clock.wallMs());
 }
 
 /// `peer_hook_presence`: a session's hook or status line that found no
@@ -287,7 +324,7 @@ pub fn handleMemberHello(d: *Daemon, cl: *Client, payload: []const u8) void {
         .refuse => |r| return refuseHeld(cl, frame, "another daemon of this host holds its link to the hub", l.domain, r, far.instance),
     }
     // The hello goes out before `up` relays the domain's queued mail.
-    cl.queueJson(.peer_hub_hello, peermail.HubHello{ .host = s.host, .as = l.domain, .slow_mail = true, .instance = s.selfInstance(), .beat = true });
+    cl.queueJson(.peer_hub_hello, peermail.HubHello{ .host = s.host, .as = l.domain, .slow_mail = true, .instance = s.selfInstance(), .beat = true, .retracts = true });
     links.acceptCallin(l, cl.id, far, s, clock.wallMs(), clock.nowMs());
 }
 
@@ -710,6 +747,7 @@ fn ensure(d: *Daemon) ?*peermail.Store {
         .wake = wakePolicy(),
         .instance = .{ .id = id, .pid = c.getpid(), .socket = d.sock_path },
         .emit = .{ .ctx = d, .func = emit },
+        .procs = .{ .ctx = d, .of = procOf, .alive = procAlive },
     }) catch {
         log.warn("peermail: out of memory starting the store", .{});
         if (d.peers.links) |*l| l.deinit();
@@ -805,6 +843,16 @@ fn emit(ctx: *anyopaque, conn: u32, out: peermail.Out) bool {
             cl.queueJson(.peer_event, v);
             return true;
         },
+        .recall => |v| {
+            const cl = liveClient(d, conn) orelse return false;
+            cl.queueJson(.peer_recall, v);
+            return true;
+        },
+        .retract_reply => |v| {
+            const cl = liveClient(d, conn) orelse return false;
+            cl.queueJson(.peer_retract_reply, v);
+            return true;
+        },
         .self_changed => {
             const cl = liveClient(d, conn) orelse return false;
             const s = if (d.peers.store) |*st| st else return false;
@@ -842,6 +890,21 @@ fn emit(ctx: *anyopaque, conn: u32, out: peermail.Out) bool {
             return true;
         },
     }
+}
+
+/// The server behind connection `conn`, as this computer's process table
+/// names it (a server in a container knows itself by another pid).
+fn procOf(ctx: *anyopaque, conn: u32) peermail.Proc {
+    const d: *Daemon = @ptrCast(@alignCast(ctx));
+    const cl = liveClient(d, conn) orelse return .{};
+    const pid = platform.unixPeerPid(cl.fd) orelse return .{};
+    return .{ .pid = pid, .start = if (platform.briefOf(pid)) |b| b.started else 0 };
+}
+
+fn procAlive(_: *anyopaque, p: peermail.Proc) bool {
+    // It may only be hidden from us, or /proc out of reach for now.
+    const b = platform.briefOf(p.pid) orelse return std.posix.errno(c.kill(p.pid, 0)) != .SRCH;
+    return !b.ended and (p.start == 0 or b.started == p.start);
 }
 
 fn liveClient(d: *Daemon, id: u32) ?*Client {

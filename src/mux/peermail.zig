@@ -33,6 +33,11 @@
 //! when the far broker answers `stored`, so a link that drops mid-flight
 //! loses nothing; the far side recognises a redelivered id. Addresses are
 //! rewritten only on the hub (`peeraddr.qualify`/`localize`).
+//!
+//! Retraction: `peerledger` keeps who may have shown each message and what
+//! became of it, and is written before the message or its mailbox is;
+//! `peerretract` says who may answer for one that left its mailbox. `settle`
+//! is the one way a message is taken back, `end` the one place where one ends.
 
 const std = @import("std");
 const repeat = @import("../util/repeat.zig").repeat;
@@ -46,7 +51,17 @@ const readfile = @import("../util/readfile.zig");
 
 const peerwake = @import("peerwake.zig");
 const peerhold = @import("peerhold.zig");
+const peerledger = @import("peerledger.zig");
+const peerretract = @import("peerretract.zig");
+const Entry = peerledger.Entry;
 pub const Instance = peerhold.Instance;
+pub const Proc = peerretract.Proc;
+pub const RetractReq = peerretract.RetractReq;
+pub const RetractReply = peerretract.RetractReply;
+pub const RetractResult = peerretract.Result;
+pub const RetractWaiting = peerretract.Waiting;
+pub const Recall = peerretract.Recall;
+pub const Recalled = peerretract.Recalled;
 pub const PeerState = vocab.PeerState;
 pub const PeerOutcome = vocab.PeerOutcome;
 pub const RefuseReason = vocab.RefuseReason;
@@ -104,6 +119,12 @@ pub const NOTE_STALE_MS: i64 = 4 * 3_600_000;
 /// holds `AddressMeta`. It never ends in `FILE_EXT`, so `load` never
 /// reads it as a mailbox, and an older broker ignores it.
 pub const META_EXT = ".meta.json";
+/// Beside a durable mailbox: ids its server showed while it had no daemon to
+/// ack them to, one a line (`SelfInfo.shown_file`). The server writes it, this
+/// broker reads it before it decides anything about that mailbox.
+pub const SHOWN_EXT = ".shown";
+/// The ledger forgets what is too old at most this often (wall ms).
+const PRUNE_EVERY_MS: i64 = 10 * 60_000;
 /// Ids of relayed items recently taken, so a redelivery after a lost
 /// `stored` answer is not taken twice.
 pub const SEEN_RING: usize = 256;
@@ -265,6 +286,9 @@ pub const RegisterReq = struct {
     /// The process that started this server (its MCP client), whose hooks
     /// report the session's presence (`HookPresence`); 0 = not given.
     client_pid: i32 = 0,
+    /// This client answers `peer_recall`: it takes back a message it holds
+    /// and has not handed out, or says when it did (welcome `peer_retract`).
+    recalls: bool = false,
 };
 
 /// `peer_list_req` body.
@@ -301,6 +325,9 @@ pub const SelfInfo = struct {
     alias: []const u8 = "",
     /// An explicit alias request was refused: the live holder's address.
     alias_refused: []const u8 = "",
+    /// Where a server that lost this daemon notes the ids it handed out
+    /// since (`SHOWN_EXT`), "" = nowhere (this daemon keeps nothing on disk).
+    shown_file: []const u8 = "",
 };
 
 pub const PeerInfo = struct {
@@ -519,9 +546,11 @@ pub const HubHello = struct {
     instance: Instance = .{},
     /// The hub beats on this link and takes beats (`peer_link_beat`).
     beat: bool = false,
+    /// The hub takes `retract` relays and answers `fate` (welcome `peer_retract`).
+    retracts: bool = false,
 
     pub fn far(self: HubHello) Far {
-        return .{ .instance = self.instance, .beats = self.beat, .slow = self.slow_mail };
+        return .{ .instance = self.instance, .beats = self.beat, .slow = self.slow_mail, .retracts = self.retracts };
     }
 };
 
@@ -535,9 +564,11 @@ pub const MemberHello = struct {
     instance: Instance = .{},
     /// As `HubHello.beat`, for the member.
     beat: bool = false,
+    /// As `HubHello.retracts`, for the member.
+    retracts: bool = false,
 
     pub fn far(self: MemberHello) Far {
-        return .{ .instance = self.instance, .beats = self.beat, .slow = self.slow_mail };
+        return .{ .instance = self.instance, .beats = self.beat, .slow = self.slow_mail, .retracts = self.retracts };
     }
 };
 
@@ -549,6 +580,9 @@ pub const Far = struct {
     beats: bool = false,
     /// It reads slow mail and keys relays by (id, to).
     slow: bool = false,
+    /// It takes `retract` relays and answers `fate`; an older one could not
+    /// read either.
+    retracts: bool = false,
 };
 
 /// The `.err` body a link end refuses a hello with. `link_held`: another
@@ -638,6 +672,12 @@ pub const RelayKind = enum {
     event,
     /// The far broker took (or refused) item `id` of kind `of`.
     stored,
+    /// The sender of message `id` for `to` wants it back; answered by `fate`.
+    /// Only to a far side that said `retracts`.
+    retract,
+    /// What became of message `id`, to the side it came from: the answer to
+    /// `retract`, and sent unasked once it was read. As `retract`.
+    fate,
 };
 
 /// `peer_hub_relay` / `peer_member_relay` body; which fields are set
@@ -654,7 +694,8 @@ pub const Relay = struct {
     owner: []const u8 = "",
     /// `event`: the recipient's alias (`Event.to_alias`).
     to_alias: []const u8 = "",
-    /// `mail`: ms since it was sent, at the sending broker.
+    /// `mail`: ms since it was sent, at the sending broker. `fate`: since it
+    /// was read, -1 = not known.
     age_ms: i64 = 0,
     text: []const u8 = "",
     reply_to: ?[]const u8 = null,
@@ -680,6 +721,9 @@ pub const Relay = struct {
     /// member's own peers (a newer claim that conflicted), addresses as
     /// the member names them. A member that predates aliases ignores it.
     grants: []const Grant = &.{},
+    /// `fate`: what became of it, and why nobody can say.
+    fate: ?vocab.RetractOutcome = null,
+    fate_why: ?vocab.RetractReason = null,
 };
 
 /// The alias the hub decided for one peer of a member.
@@ -730,6 +774,10 @@ pub const Out = union(enum) {
     /// Federation: the link `conn` is closed (replaced or silent); its
     /// connection carries no route any more. Static text: why.
     hangup: []const u8,
+    /// The live server on `conn` is asked for a message back.
+    recall: Recall,
+    /// The deferred answer to a `peer_retract` of `conn`.
+    retract_reply: RetractReply,
 };
 
 /// The owner's sink. @return whether the item reached a live connection.
@@ -904,6 +952,12 @@ const Box = struct {
         }
     }
 
+    /// Whether the expiry of message `id` is still to be told here.
+    fn lists(self: *const Box, id: []const u8) bool {
+        for (self.expired[0..self.expired_len]) |*e| if (std.mem.eql(u8, e.id_buf[0..e.id_len], id)) return true;
+        return false;
+    }
+
     /// Forget the tombstones of these ids (their notice was handed), keeping the rest in order.
     /// @return how many were forgotten.
     fn dropExpired(self: *Box, acked: []const []const u8) usize {
@@ -961,6 +1015,10 @@ const Peer = struct {
     armed: ?bool = null,
     /// `RegisterReq.client_pid`.
     client_pid: i32 = 0,
+    /// `RegisterReq.recalls`.
+    recalls: bool = false,
+    /// The server's process, as the owner knows it.
+    proc: Proc = .{},
 
     /// A push can wake its session; one that polls takes its mail with its next turn.
     fn pushable(self: *const Peer) bool {
@@ -1046,6 +1104,8 @@ const Route = struct {
     /// The far broker reads slow mail and keys relays by (id, to) (its
     /// welcome or hello said `slow_mail`); learned anew on every link-up.
     far_slow: bool = false,
+    /// The far broker takes messages back (`Far.retracts`), as `far_slow`.
+    far_retracts: bool = false,
     /// Hub: aliases decided for this link's peers (`Grant`, addresses as
     /// the hub names them, owned), sent with each presence until the
     /// member reports them.
@@ -1208,6 +1268,8 @@ pub const Options = struct {
     wake: peerwake.Policy = .{},
     /// This broker's daemon, named in its hellos (`peerhold`).
     instance: Instance = .{},
+    /// Null = a server counts as ended once its connection did.
+    procs: ?peerretract.Procs = null,
     emit: Emit,
 };
 
@@ -1240,6 +1302,8 @@ const Msg = struct {
     text: []const u8,
     reply_to: ?[]const u8 = null,
     quiet: bool = false,
+    /// The recipient as the link that relayed it names it; "" = `to`.
+    asked: []const u8 = "",
 };
 
 pub const Store = struct {
@@ -1281,12 +1345,18 @@ pub const Store = struct {
     moved_head: usize = 0,
     /// This broker's daemon (`Options.instance`).
     instance: peerhold.Held = .{},
+    ledger: peerledger.Ledger,
+    asks: peerretract.Asks = .{},
+    procs: ?peerretract.Procs = null,
+    /// Wall ms of the ledger's last `prune`.
+    pruned_ms: i64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, opts: Options) error{OutOfMemory}!Store {
         const dir = if (opts.dir) |d| try allocator.dupe(u8, d) else null;
         errdefer if (dir) |d| allocator.free(d);
         const host = try allocator.dupe(u8, opts.host);
         errdefer allocator.free(host);
+        const ledger = try peerledger.Ledger.init(allocator, opts.dir);
         var s: Store = .{
             .allocator = allocator,
             .dir = dir,
@@ -1295,6 +1365,8 @@ pub const Store = struct {
             .emit = opts.emit,
             .hub = opts.hub,
             .wake = opts.wake,
+            .ledger = ledger,
+            .procs = opts.procs,
         };
         if (opts.hub) for (opts.domains) |name| {
             const r = s.addRoute(name) catch |e| {
@@ -1343,6 +1415,8 @@ pub const Store = struct {
         self.pending.deinit(self.allocator);
         for (self.multis.items) |m| freeMulti(self.allocator, m);
         self.multis.deinit(self.allocator);
+        self.asks.deinit(self.allocator);
+        self.ledger.deinit();
         self.limiter.deinit(self.allocator);
         if (self.dir) |d| self.allocator.free(d);
         self.allocator.free(self.host);
@@ -1424,6 +1498,8 @@ pub const Store = struct {
             .context_tokens = null,
             .armed = req.armed,
             .client_pid = req.client_pid,
+            .recalls = req.recalls,
+            .proc = if (self.procs) |x| x.of(x.ctx, conn) else .{ .pid = req.pid },
         };
         errdefer self.allocator.free(p.address);
         p.requested = try self.allocator.dupe(u8, req.address);
@@ -1483,15 +1559,19 @@ pub const Store = struct {
         defer self.freeBox(box);
         self.goneAdd(p.address);
         for (box.items.items) |s| switch (s.item.kind) {
-            // A sender already told is not told twice.
-            .message => if (s.item.expired_ms == 0) self.notifySender(&s.item, .{
-                .id = s.item.sentId(),
-                .outcome = .expired,
-                .reason = .not_durable_gone,
-                .to = p.address,
-                .to_alias = box.alias,
-                .queued_ms = now - s.item.sent_ms,
-            }, now),
+            // A sender already told is not told twice, one that took it back
+            // not at all.
+            .message => {
+                const told = s.item.expired_ms > 0 or self.wanted(&s.item);
+                if (!self.dropped(&s.item, now) and !told) self.notifySender(&s.item, .{
+                    .id = s.item.sentId(),
+                    .outcome = .expired,
+                    .reason = .not_durable_gone,
+                    .to = p.address,
+                    .to_alias = box.alias,
+                    .queued_ms = now - s.item.sent_ms,
+                }, now);
+            },
             .event => self.warnf("peer event {s} for gone {s} dropped", .{ s.item.id, p.address }),
         };
     }
@@ -1541,12 +1621,16 @@ pub const Store = struct {
         self.flush(p.conn, now);
     }
 
-    /// Push everything in `conn`'s mailbox not yet pushed to `conn`, in order.
+    /// Push everything in `conn`'s mailbox not yet pushed to `conn`, in
+    /// order, but what its sender wants back.
     pub fn flush(self: *Store, conn: u32, now: i64) void {
         const p = self.peerOf(conn) orelse return;
         const box = self.boxOf(p.address) orelse return;
+        self.takeShown(p.address, now);
+        self.settleWanted(now);
         for (box.items.items) |s| {
-            if (s.delivered_to == conn) continue;
+            if (s.delivered_to == conn or self.wanted(&s.item)) continue;
+            self.give(p, &s.item);
             if (self.push(conn, s, now)) s.delivered_to = conn;
         }
     }
@@ -1712,6 +1796,11 @@ pub const Store = struct {
             // Mail waiting for a server keeps the sender's word.
             .quiet = if (live != null) slow else msg.quiet,
         });
+        const sole = if (live) |l| speaks(l) else false;
+        self.record(&s.item, msg.asked, .waiting, if (live == null) .nobody else if (sole) .one else .unclear, if (sole) live.?.proc else .{}) catch |e| {
+            freeStored(self.allocator, s);
+            return e;
+        };
         try self.appendItem(box, s);
         if (live) |l| {
             const polls = l.armed == false;
@@ -1750,6 +1839,10 @@ pub const Store = struct {
             .reply_to = msg.reply_to,
             .quiet = msg.quiet,
         });
+        self.record(&s.item, msg.asked, .outbound, if (r.conn != 0) .one else .nobody, .{}) catch |e| {
+            freeStored(self.allocator, s);
+            return e;
+        };
         try self.appendItem(r.box, s);
         if (r.conn != 0 and self.relayItem(r, s, now)) {
             // Forwarded mail has nobody waiting: a far refusal becomes an
@@ -1766,27 +1859,53 @@ pub const Store = struct {
     /// carries the rest, so a restarted server would be told again).
     /// Unknown ids are ignored (an ack is idempotent).
     /// @return how many items and tombstones were removed.
-    pub fn ack(self: *Store, conn: u32, acked: []const []const u8) usize {
+    pub fn ack(self: *Store, conn: u32, acked: []const []const u8, now: i64) usize {
         const p = self.peerOf(conn) orelse return 0;
-        const box = self.boxOf(p.address) orelse return 0;
+        const n = self.shown(p.address, acked, now, now);
+        const box = self.boxOf(p.address);
+        for (acked) |id| {
+            // The notice that a message expired is acked under its id.
+            if (box) |b| if (b.lists(id)) continue;
+            // Its mailbox let it go, or it came under an address `conn` lost.
+            for (0..self.ledger.len()) |i| {
+                const e = self.ledger.at(i);
+                if (std.mem.eql(u8, e.id, id) and has(p, e)) self.end(e, .read, now, now);
+            }
+        }
+        return n + if (box) |b| b.dropExpired(acked) else 0;
+    }
+
+    /// The session at `address` was given these messages (or told these
+    /// events) at wall ms `at`.
+    /// @return how many items left its mailbox.
+    fn shown(self: *Store, address: []const u8, ids_shown: []const []const u8, at: i64, now: i64) usize {
+        const box = self.boxOf(address) orelse return 0;
         var removed: usize = 0;
         var i: usize = 0;
         while (i < box.items.items.len) {
             const s = box.items.items[i];
-            if (contains(acked, s.item.id) or contains(acked, s.item.sentId())) {
-                _ = box.items.orderedRemove(i);
-                freeStored(self.allocator, s);
-                removed += 1;
-            } else i += 1;
+            if (!contains(ids_shown, s.item.id) and !contains(ids_shown, s.item.sentId())) {
+                i += 1;
+                continue;
+            }
+            if (self.entryOf(&s.item)) |e| self.end(e, .read, at, now);
+            _ = box.items.orderedRemove(i);
+            freeStored(self.allocator, s);
+            removed += 1;
         }
         if (removed > 0) self.compact(box);
-        return removed + box.dropExpired(acked);
+        return removed;
     }
 
     /// Act on every item whose time is up (`dueOf`). No message goes without
     /// its text having been handed over or its sender told.
     pub fn sweep(self: *Store, now: i64) void {
         self.pruneGone(now);
+        self.settleWanted(now);
+        if (now - self.pruned_ms >= PRUNE_EVERY_MS) {
+            self.pruned_ms = now;
+            self.ledger.prune(now);
+        }
         if (self.ttl_ms <= 0) return;
         var bi: usize = 0;
         while (bi < self.boxes.items.len) : (bi += 1) {
@@ -1796,7 +1915,10 @@ pub const Store = struct {
             var i: usize = 0;
             while (i < box.items.items.len) {
                 const s = box.items.items[i];
-                const due = self.dueOf(box, &s.item, live, now);
+                // What its sender wants back wakes nobody and tells nobody.
+                const back = self.wanted(&s.item);
+                const asked_for = self.dueOf(box, &s.item, live, now);
+                const due: Due = if (back and asked_for != .drop) .wait else asked_for;
                 switch (due) {
                     .wait => {},
                     .wake => self.wakeWith(live.?, s, now),
@@ -1810,7 +1932,7 @@ pub const Store = struct {
                         defer freeStored(self.allocator, s);
                         if (s.item.kind == .event) {
                             self.warnf("peer event {s} for {s} expired unread, dropped", .{ s.item.id, box.address });
-                        } else if (box.isRoute()) {
+                        } else if (self.dropped(&s.item, now) or back) {} else if (box.isRoute()) {
                             self.tellUnread(box, &s.item, false, now);
                         } else box.addExpired(&s.item, now);
                     },
@@ -1863,6 +1985,7 @@ pub const Store = struct {
             }
         }
         s.item.quiet = false;
+        self.give(p, &s.item);
         if (self.push(p.conn, s, now)) s.delivered_to = p.conn;
     }
 
@@ -1888,7 +2011,8 @@ pub const Store = struct {
                 continue;
             }
             _ = box.items.orderedRemove(i);
-            box.addExpired(&s.item, now);
+            const back = self.wanted(&s.item);
+            if (!self.dropped(&s.item, now) and !back) box.addExpired(&s.item, now);
             freeStored(self.allocator, s);
             changed = true;
         }
@@ -2038,6 +2162,7 @@ pub const Store = struct {
             .expired_while_away = expired.items,
             .alias = self.aliasOf(p.address),
             .alias_refused = p.alias_refused,
+            .shown_file = if (self.dir != null) try std.fmt.allocPrint(arena, "{s}/{s}" ++ SHOWN_EXT, .{ self.dir.?, p.address }) else "",
         };
     }
 
@@ -2312,6 +2437,7 @@ pub const Store = struct {
         @memcpy(tb[0..n], to_in[0..n]);
         const to = tb[0..n];
         self.movedAdd(old.address, follow);
+        self.takeShown(old.address, now);
         const local: ?*Box = blk: {
             const a = peeraddr.Address.parse(to) catch break :blk null;
             if (a.host) |h| if (!self.isSelfHost(h)) break :blk null;
@@ -2322,8 +2448,12 @@ pub const Store = struct {
         defer items.deinit(self.allocator);
         if (local) |nb| {
             if (nb.subject.len == 0 and old.subject.len > 0) self.subjectFromRegistration(nb.address, old.subject);
+            self.ledger.reown(old.address, nb.address) catch self.warnf("peermail: out of memory; {s} cannot take back what it sent as {s}", .{ nb.address, old.address });
             for (items.items) |s| {
-                if (s.item.kind == .message) s.item.to = s.arena.allocator().dupe(u8, nb.address) catch s.item.to;
+                if (s.item.kind == .message) {
+                    if (self.entryOf(&s.item)) |e| self.rehome(e, nb.address, .waiting);
+                    s.item.to = s.arena.allocator().dupe(u8, nb.address) catch s.item.to;
+                }
                 s.delivered_to = 0;
                 self.appendItem(nb, s) catch {
                     self.warnf("peermail: {s} lost moving from {s}: out of memory", .{ s.item.id, old.address });
@@ -2335,12 +2465,22 @@ pub const Store = struct {
             defer freeStored(self.allocator, s);
             switch (s.item.kind) {
                 .message => {
+                    // Its sender wants it back: it goes nowhere else.
+                    if (self.wanted(&s.item)) {
+                        _ = self.dropped(&s.item, now);
+                        continue;
+                    }
+                    const entry = self.entryOf(&s.item);
+                    if (entry) |e| self.rehome(e, to, .outbound);
                     var idb: [ID_LEN]u8 = undefined;
                     const res = self.route(.{ .id = s.item.sentId(), .from = s.item.from, .to = to, .sent_ms = s.item.sent_ms, .text = s.item.text, .reply_to = s.item.reply_to, .quiet = s.item.quiet }, .none, now, &idb) catch |e| {
                         self.warnf("peermail: {s} lost forwarding from {s}: {s}", .{ s.item.id, old.address, @errorName(e) });
                         continue;
                     };
-                    if (res.outcome == .refused) self.notifySender(&s.item, .{ .id = s.item.sentId(), .outcome = .refused, .reason = res.reason, .to = to, .to_alias = old.alias, .queued_ms = now - s.item.sent_ms }, now);
+                    if (res.outcome == .refused) {
+                        if (entry) |e| if (e.had != .unclear) self.end(e, .gone, now, now);
+                        self.notifySender(&s.item, .{ .id = s.item.sentId(), .outcome = .refused, .reason = res.reason, .to = to, .to_alias = old.alias, .queued_ms = now - s.item.sent_ms }, now);
+                    }
                 },
                 .event => self.deliverEvent(to, .{ .id = s.item.id, .outcome = s.item.outcome, .reason = s.item.reason, .to = s.item.to, .to_alias = s.item.to_alias, .queued_ms = s.item.queued_ms, .kept = s.item.kept }, now),
             }
@@ -2372,6 +2512,7 @@ pub const Store = struct {
             var pbuf: [4096]u8 = undefined;
             if (self.filePath(&pbuf, box.address)) |path| self.unlinkPath(path);
             if (self.metaPath(&pbuf, box.address)) |path| self.unlinkPath(path);
+            if (self.shownPath(&pbuf, box.address)) |path| self.unlinkPath(path);
         }
         self.presence_dirty = true;
         self.roster_gen +%= 1;
@@ -2557,6 +2698,7 @@ pub const Store = struct {
     pub fn linkUp(self: *Store, domain: []const u8, conn: u32, far: Far, now: i64, mono: i64) void {
         const r = self.routeNamed(domain) orelse return;
         r.far_slow = far.slow;
+        r.far_retracts = far.retracts;
         self.hold(r, conn, far, now, mono);
     }
 
@@ -2588,6 +2730,7 @@ pub const Store = struct {
         self.touchFile(r.box);
         r.direction = direction;
         r.far_slow = hello.slow_mail;
+        r.far_retracts = hello.retracts;
         self.hold(r, conn, hello.far(), now, mono);
     }
 
@@ -2669,6 +2812,8 @@ pub const Store = struct {
             .mail => try self.takeMail(r, rl, now),
             .event => self.takeEvent(r, rl, now),
             .stored => self.takeStored(r, rl, now),
+            .retract => try self.takeRetract(r, rl, now),
+            .fate => self.takeFate(r, rl, now),
         }
     }
 
@@ -2677,6 +2822,7 @@ pub const Store = struct {
     /// gets the presence snapshot it is owed.
     pub fn tick(self: *Store, now: i64) void {
         self.answerPending(.{ .overdue = now });
+        self.answerDue(null, now);
         for (self.boxes.items) |b| if (b.hook_ms > 0 and !b.noMcp(now)) {
             b.hook_ms = 0;
             self.presence_dirty = true;
@@ -2697,8 +2843,11 @@ pub const Store = struct {
         r.last_seen_ms = now;
         self.presence_dirty = true;
         for (r.box.items.items) |s| {
-            if (s.delivered_to != conn) _ = self.relayItem(r, s, now);
+            if (s.delivered_to == conn or self.wanted(&s.item)) continue;
+            if (self.entryOf(&s.item)) |e| if (e.had == .nobody) self.noted(e, self.ledger.hold(e, .one, .{}));
+            _ = self.relayItem(r, s, now);
         }
+        self.settleWanted(now);
     }
 
     fn detach(self: *Store, r: *Route, now: i64) void {
@@ -2714,6 +2863,7 @@ pub const Store = struct {
         r.last_seen_ms = now;
         self.presence_dirty = true;
         self.answerPending(.{ .route_conn = old });
+        self.answerDue(old, now);
     }
 
     fn takePresence(self: *Store, r: *Route, rl: Relay, now: i64) error{OutOfMemory}!void {
@@ -2778,6 +2928,8 @@ pub const Store = struct {
             self.pending.items[i].waiter = .{ .link = r.conn };
             return;
         }
+        // Taken before, by a daemon that did not remember it until now.
+        if (self.ledger.findAsked(rl.id, to)) |e| return self.answerStored(r, rl.id, .message, to, .{ .outcome = if (e.state == .read) .delivered else .queued });
         // A member speaks only for its own peers, and is handed only mail for them.
         const foreign = if (self.hub)
             std.mem.indexOfScalar(u8, rl.from.address, '/') != null
@@ -2797,6 +2949,7 @@ pub const Store = struct {
             .text = rl.text,
             .reply_to = rl.reply_to,
             .quiet = rl.quiet,
+            .asked = to,
         }, .{ .link = r.conn }, now, &idb);
         if (!res.deferred) self.answerStored(r, rl.id, .message, to, .{ .outcome = res.outcome, .reason = res.reason, .to_state = res.to_state, .to_polls = res.to_polls, .to_no_mcp = res.to_no_mcp });
     }
@@ -2823,6 +2976,7 @@ pub const Store = struct {
         // The far answer settles what a resend is told; a refusal is
         // forgotten, so a resend of it is a real retry.
         if (rl.of == .message) self.sentSettle(rl.id, to, rl.outcome, rl.reason);
+        if (rl.of == .message and rl.outcome == .refused) self.farRefused(r, rl.id, to, now);
         const i = r.box.findTo(rl.id, rl.of, to) orelse {
             // A duplicate answer, or one for an item that expired meanwhile.
             if (rl.of == .message) if (self.takePending(rl.id, to)) |p| self.answer(p, ans);
@@ -3139,6 +3293,563 @@ pub const Store = struct {
         self.allocator.destroy(r);
     }
 
+    // ------------------------------------------------------ retraction
+
+    pub const RetractStep = union(enum) {
+        reply: RetractReply,
+        /// Somebody else is asked: the answer comes as `Out.retract_reply`.
+        later,
+    };
+
+    /// Take message `req.id` back for every recipient, or list what still
+    /// waits when it names none. A registered `conn` reaches what its own
+    /// address sent, any other what `as` sent (null: every message sent from
+    /// this computer). Strings borrow the store or `arena`.
+    pub fn retract(self: *Store, arena: std.mem.Allocator, conn: u32, as: ?[]const u8, req: RetractReq, now: i64) error{OutOfMemory}!RetractStep {
+        const own: ?[]const u8 = if (self.peerOf(conn)) |p| p.address else as;
+        const of: []const u8 = if (own) |a| (if (self.aliasOf(a).len > 0) self.aliasOf(a) else a) else "";
+        if (req.id.len == 0) return .{ .reply = .{ .req = req.req, .waiting = try self.waitingOf(arena, own, now), .of = of } };
+        // Nothing below adds to the ledger or prunes it, so these stay.
+        var mine: std.ArrayList(*Entry) = .empty;
+        for (0..self.ledger.len()) |i| {
+            const e = self.ledger.at(i);
+            if (!std.mem.eql(u8, e.id, req.id) or !e.local()) continue;
+            if (own) |a| if (!std.mem.eql(u8, e.from, a)) continue;
+            try mine.append(arena, e);
+        }
+        if (mine.items.len == 0) {
+            const none = try arena.dupe(RetractResult, &.{.{ .outcome = .unknown_id }});
+            return .{ .reply = .{ .req = req.req, .id = req.id, .results = none, .of = of } };
+        }
+        const r = try self.asks.newRequest(self.allocator, conn);
+        errdefer self.asks.dropRequest(self.allocator, r);
+        const a = r.arena.allocator();
+        r.results = try a.alloc(RetractResult, mine.items.len);
+        r.reply = .{ .req = req.req, .id = try a.dupe(u8, req.id), .results = r.results, .of = try a.dupe(u8, of) };
+        for (mine.items, r.results) |e, *o| o.* = .{ .to = try a.dupe(u8, e.to), .to_alias = try a.dupe(u8, self.aliasAnywhere(e.to)) };
+        for (mine.items, 0..) |e, i| {
+            r.open += 1;
+            const res = (try self.takeBack(e, .{ .request = .{ .serial = r.serial, .index = @intCast(i) } }, now)) orelse continue;
+            fillResult(&r.results[i], res);
+            r.open -= 1;
+        }
+        if (r.open > 0) return .later;
+        defer self.asks.dropRequest(self.allocator, r);
+        const results = try arena.dupe(RetractResult, r.results);
+        for (results) |*o| {
+            o.to = try arena.dupe(u8, o.to);
+            o.to_alias = try arena.dupe(u8, o.to_alias);
+        }
+        return .{ .reply = .{ .req = req.req, .id = req.id, .results = results, .of = of } };
+    }
+
+    /// What `own` (null: any session of this computer) sent that did not end
+    /// yet, newest first.
+    fn waitingOf(self: *Store, arena: std.mem.Allocator, own: ?[]const u8, now: i64) error{OutOfMemory}![]const RetractWaiting {
+        var out: std.ArrayList(RetractWaiting) = .empty;
+        var i = self.ledger.len();
+        while (i > 0) {
+            i -= 1;
+            const e = self.ledger.at(i);
+            if (!e.local() or e.state.ended()) continue;
+            if (own) |a| if (!std.mem.eql(u8, e.from, a)) continue;
+            const unseen_here = self.unseen(e, now);
+            if (e.state.ended()) continue;
+            const kept = self.itemOf(e) != null;
+            const at: peerretract.WaitsAt = if (e.state == .outbound) blk: {
+                if (kept and unseen_here) break :blk .outbox;
+                // What an older daemon took cannot be taken back, nor does it
+                // ever say that it was read.
+                if (!kept) if (self.routeOf(e.to)) |r| if (r.conn != 0 and !r.far_retracts) continue;
+                break :blk .away;
+            } else blk: {
+                // Nobody has it any more.
+                if (!kept and (unseen_here or e.had == .unclear)) continue;
+                break :blk if (unseen_here) .mailbox else .server;
+            };
+            try out.append(arena, .{ .id = e.id, .from = e.from, .from_alias = self.aliasOf(e.from), .to = e.to, .to_alias = self.aliasAnywhere(e.to), .sent_ms = e.sent_ms, .words = e.words, .at = at, .wanted = e.wanted() });
+        }
+        return out.items;
+    }
+
+    /// The session a process runs in, by the nearest of its `ancestry` that
+    /// started a peer's server; null = in none.
+    pub fn sessionOf(self: *const Store, ancestry: []const c.pid_t) ?[]const u8 {
+        for (ancestry) |pid| {
+            if (pid <= 1) continue;
+            for (self.peers.items) |p| if (p.client_pid == pid) return p.address;
+            for (self.boxes.items) |b| if (b.client_pid == pid and !b.isRoute() and self.livePeer(b.address) == null) return b.address;
+        }
+        return null;
+    }
+
+    /// The sender of `e` wants it back, for `asker`. The wish is on disk
+    /// before anybody is asked.
+    /// @return what became of it, null = `asker` gets the answer later.
+    fn takeBack(self: *Store, e: *Entry, asker: peerretract.Asker, now: i64) error{OutOfMemory}!?RetractResult {
+        if (!e.state.ended()) {
+            self.noted(e, self.ledger.want(e, now));
+            const conn = self.settle(e, true, now);
+            if (conn != null and !e.state.ended()) {
+                const wait = if (e.state == .waiting) peerretract.SERVER_MS else if (asker == .link) peerretract.RELAY_MS else peerretract.LINK_MS;
+                try self.asks.add(self.allocator, e.id, e.asked, asker, conn.?, now + wait);
+                return null;
+            }
+        } else if (e.state == .gone) self.forget(e);
+        return self.fateOf(e, now);
+    }
+
+    /// Do what is possible now for `e`, which its sender wants back: it ends,
+    /// or whoever has it is asked, once per connection unless `again`.
+    /// @return the connection the answer comes from, 0 = its server may be
+    /// back soon; null = it ended, or nobody can be asked.
+    fn settle(self: *Store, e: *Entry, again: bool, now: i64) ?u32 {
+        if (self.unseen(e, now)) {
+            self.takeOut(e, now);
+            return null;
+        }
+        switch (e.state) {
+            .read, .gone => return null,
+            .waiting => {
+                const p = self.serverOf(e) orelse return if (e.had == .one) 0 else null;
+                if (!p.recalls) return null;
+                const id = if (self.itemOf(e)) |x| x.box.items.items[x.index].item.id else e.id;
+                return self.ask(e, p.conn, again, .{ .recall = .{ .id = id } });
+            },
+            // The far broker may have it. It is not sent there again (`attach`).
+            .outbound => {
+                const r = self.routeOf(e.to) orelse return null;
+                if (r.conn == 0 or !r.far_retracts) return null;
+                var tb: [peeraddr.ADDRESS_MAX]u8 = undefined;
+                return self.ask(e, r.conn, again, .{ .relay = .{ .kind = .retract, .id = e.id, .to = self.outAddr(&tb, r, e.to) } });
+            },
+        }
+    }
+
+    fn ask(self: *Store, e: *Entry, conn: u32, again: bool, out: Out) ?u32 {
+        if (!again and peerledger.Ledger.asking(e) == conn) return conn;
+        if (!self.emit.call(conn, out)) return null;
+        peerledger.Ledger.noteAsking(e, conn);
+        return conn;
+    }
+
+    /// Carry out what was wanted back while nobody could be asked: whoever
+    /// had it ended without showing it, or is here again.
+    fn settleWanted(self: *Store, now: i64) void {
+        if (self.ledger.wanting == 0) return;
+        for (0..self.ledger.len()) |i| {
+            const e = self.ledger.at(i);
+            if (e.wanted()) _ = self.settle(e, false, now);
+        }
+    }
+
+    /// Nobody can show `e` any more, nor has: it never left its mailbox here,
+    /// or the only server that had it ended and noted nowhere that it did.
+    fn unseen(self: *Store, e: *Entry, now: i64) bool {
+        if (e.state.ended()) return false;
+        switch (e.had) {
+            .nobody => return true,
+            .unclear => return false,
+            .one => {},
+        }
+        // In this order: what has ended notes nothing any more.
+        if (e.state != .waiting or self.alive(e.holder())) return false;
+        self.takeShown(e.to, now);
+        return !e.state.ended() and !self.noteLeft(e.to);
+    }
+
+    /// Nobody was given `e`, and now nobody will be.
+    fn takeOut(self: *Store, e: *Entry, now: i64) void {
+        self.end(e, .gone, now, now);
+        self.removeItem(e);
+    }
+
+    /// `e` ended as `state` at wall ms `at`: the one place where one does.
+    /// Whoever asked is told, and so is the computer it came from.
+    fn end(self: *Store, e: *Entry, state: peerledger.State, at: i64, now: i64) void {
+        if (e.state.ended()) return;
+        const back = e.wanted();
+        self.noted(e, self.ledger.end(e, state, at));
+        if (back and state == .gone) self.forget(e);
+        self.answerAsks(e, self.fateOf(e, now));
+    }
+
+    fn noted(self: *Store, e: *const Entry, on_disk: bool) void {
+        if (!on_disk) self.warnf("peermail: cannot write {s}; what becomes of {s} is kept in memory only", .{ self.ledger.path, e.id });
+    }
+
+    /// What `e` is answered with. `retracted` needs the disk: a daemon that
+    /// starts again would hand the message out otherwise.
+    fn fateOf(self: *Store, e: *const Entry, now: i64) RetractResult {
+        return switch (e.state) {
+            .read => .{ .outcome = .already_read, .ago_ms = if (e.at_ms > 0) @max(0, now - e.at_ms) else -1 },
+            .gone => if (self.ledger.saved()) .{ .outcome = .retracted } else .{ .reason = .not_saved },
+            .waiting, .outbound => .{ .reason = self.whyNot(e), .kept = e.wanted() },
+        };
+    }
+
+    /// Why nobody can say now what became of `e`.
+    fn whyNot(self: *const Store, e: *const Entry) vocab.RetractReason {
+        if (e.state == .outbound) {
+            const r = self.routeOf(e.to) orelse return .no_record;
+            return if (r.conn == 0) .link_down else if (!r.far_retracts) .older_daemon else .no_answer;
+        }
+        const p = self.serverOf(e) orelse return if (e.had == .one) .server_away else .no_record;
+        return if (p.recalls) .no_answer else .older_server;
+    }
+
+    /// Record a message the moment it is taken, before it goes anywhere. One
+    /// that moved here is known already.
+    fn record(self: *Store, it: *const Item, asked: []const u8, state: peerledger.State, had: peerledger.Had, p: Proc) error{OutOfMemory}!void {
+        if (self.ledger.find(it.sentId(), it.to)) |e| {
+            if (e.had == .nobody) self.noted(e, self.ledger.hold(e, had, p));
+            return;
+        }
+        var wb: [peerledger.WORDS_MAX]u8 = undefined;
+        // The words are for the list of what was sent from here.
+        const words = if (std.mem.indexOfScalar(u8, it.from.address, '/') == null) peerledger.firstWords(&wb, it.text) else "";
+        const entry: Entry = .{
+            .id = it.sentId(),
+            .from = it.from.address,
+            .asked = if (asked.len > 0) asked else it.to,
+            .to = it.to,
+            .sent_ms = it.sent_ms,
+            .words = words,
+            .state = state,
+            .had = had,
+            .pid = p.pid,
+            .start = p.start,
+        };
+        self.noted(&entry, try self.ledger.add(entry));
+    }
+
+    /// The server `p` is given message `it`: from now on it says whether that
+    /// was shown, or nobody does when another one that runs has it too.
+    fn give(self: *Store, p: *const Peer, it: *const Item) void {
+        const e = self.entryOf(it) orelse return;
+        if (e.had == .one and p.proc.eql(e.holder())) return;
+        const free = e.had == .nobody or (e.had == .one and self.over(e));
+        const sole = free and speaks(p);
+        self.noted(e, self.ledger.hold(e, if (sole) .one else .unclear, if (sole) p.proc else .{}));
+    }
+
+    /// The server that had `e` ended, and what it noted was read before
+    /// (`takeShown`).
+    fn over(self: *const Store, e: *const Entry) bool {
+        return !self.alive(e.holder()) and !self.noteLeft(e.to);
+    }
+
+    /// `e` goes on in the mailbox `to`. A server that still runs notes what it
+    /// shows of the old one where nobody looks.
+    fn rehome(self: *Store, e: *Entry, to: []const u8, state: peerledger.State) void {
+        if (e.had == .one) {
+            const same = if (self.livePeer(to)) |p| p.proc.eql(e.holder()) else false;
+            if (!same) self.noted(e, self.ledger.hold(e, if (self.over(e)) .nobody else .unclear, .{}));
+        }
+        if (self.ledger.move(e, to, state)) |on_disk| self.noted(e, on_disk) else |_| self.warnf("peermail: out of memory noting that {s} moved to {s}", .{ e.id, to });
+    }
+
+    /// Message `it` leaves its mailbox unread. Whoever has it may still show
+    /// it: it ends here only when nobody does.
+    /// @return whether its session was given it after all.
+    fn dropped(self: *Store, it: *const Item, now: i64) bool {
+        const e = self.entryOf(it) orelse return false;
+        if (self.unseen(e, now)) self.end(e, .gone, now, now);
+        return e.state == .read;
+    }
+
+    fn entryOf(self: *const Store, it: *const Item) ?*Entry {
+        return if (it.kind == .message) self.ledger.find(it.sentId(), it.to) else null;
+    }
+
+    /// Whether the sender of `it` wants it back.
+    fn wanted(self: *const Store, it: *const Item) bool {
+        if (self.ledger.wanting == 0) return false;
+        return if (self.entryOf(it)) |e| e.wanted() else false;
+    }
+
+    const Found = struct { box: *Box, index: usize };
+
+    /// The item of `e` in its mailbox, a peer's or a link's.
+    fn itemOf(self: *const Store, e: *const Entry) ?Found {
+        const box = (if (std.mem.indexOfScalar(u8, e.to, '/') == null) self.boxOf(e.to) else if (self.routeOf(e.to)) |r| r.box else null) orelse return null;
+        for (box.items.items, 0..) |s, i| {
+            if (s.item.kind == .message and std.mem.eql(u8, s.item.sentId(), e.id) and std.mem.eql(u8, s.item.to, e.to)) return .{ .box = box, .index = i };
+        }
+        return null;
+    }
+
+    fn removeItem(self: *Store, e: *const Entry) void {
+        const x = self.itemOf(e) orelse return;
+        freeStored(self.allocator, x.box.items.orderedRemove(x.index));
+        self.compact(x.box);
+    }
+
+    /// The link a recipient or sender of another computer is behind.
+    fn routeOf(self: *const Store, address: []const u8) ?*Route {
+        const a = peeraddr.Address.parse(address) catch return null;
+        const h = a.host orelse return null;
+        return self.routeTo(h);
+    }
+
+    /// The live server that has `e`, under whatever address it is known now.
+    fn serverOf(self: *const Store, e: *const Entry) ?*Peer {
+        const there = self.livePeer(e.to);
+        if (there) |p| if (p.proc.eql(e.holder())) return p;
+        for (self.peers.items) |p| if (holdsIt(p, e)) return p;
+        return if (e.had == .one) null else there;
+    }
+
+    /// Process `p` runs, as far as the owner can tell.
+    fn alive(self: *const Store, p: Proc) bool {
+        if (self.procs) |x| return x.alive(x.ctx, p);
+        for (self.peers.items) |q| if (q.proc.eql(p)) return true;
+        return false;
+    }
+
+    /// The server on `conn` answered a `recall`.
+    pub fn recalled(self: *Store, conn: u32, r: Recalled, now: i64) void {
+        const p = self.peerOf(conn) orelse return;
+        if (!validId(r.id)) return;
+        // The id its sender knows, copied: the item it is read from may go.
+        var idb: [ID_LEN]u8 = undefined;
+        const id = idb[0..r.id.len];
+        @memcpy(id, r.id);
+        if (self.boxOf(p.address)) |b| for (b.items.items) |s| {
+            if (s.item.kind == .message and std.mem.eql(u8, s.item.id, r.id) and s.item.sent_id.len == id.len) @memcpy(id, s.item.sent_id);
+        };
+        for (0..self.ledger.len()) |i| {
+            const e = self.ledger.at(i);
+            if (!std.mem.eql(u8, e.id, id) or !has(p, e)) continue;
+            switch (r.outcome) {
+                .retracted => if (e.had == .one and p.proc.eql(e.holder())) self.takeOut(e, now) else self.giveUp(e),
+                .already_read => {
+                    self.end(e, .read, now - @max(0, r.ago_ms), now);
+                    self.removeItem(e);
+                },
+                // It never took it, or not that it knows: the wish stays.
+                .unknown_id, .not_confirmed => self.answerAsks(e, .{ .reason = .no_record, .kept = e.wanted() }),
+            }
+        }
+    }
+
+    /// `e` is handed to nobody any more, and nobody will ever be able to say
+    /// that it was not shown.
+    fn giveUp(self: *Store, e: *Entry) void {
+        self.noted(e, self.ledger.giveUp(e));
+        self.removeItem(e);
+        self.answerAsks(e, .{ .reason = .no_record });
+    }
+
+    /// Link `r`'s far side wants a message back that came over this link.
+    fn takeRetract(self: *Store, r: *Route, rl: Relay, now: i64) Error!void {
+        var tb: [peeraddr.ADDRESS_MAX]u8 = undefined;
+        const asked = self.inAddr(&tb, r, rl.to);
+        const e = self.ledger.findAsked(rl.id, asked) orelse return self.sendFate(r, rl.id, asked, .{ .outcome = .unknown_id });
+        // It speaks only for what it sent here.
+        if (e.local() or self.routeOf(e.from) != r) return self.sendFate(r, rl.id, asked, .{ .outcome = .unknown_id });
+        const before = e.state.ended();
+        const res = (try self.takeBack(e, .link, now)) orelse return;
+        // One that ended just now is told by `end`.
+        if (before or !e.state.ended()) self.sendFate(r, rl.id, asked, res);
+    }
+
+    /// Link `r`'s far side says what became of a message sent over it.
+    fn takeFate(self: *Store, r: *Route, rl: Relay, now: i64) void {
+        var tb: [peeraddr.ADDRESS_MAX]u8 = undefined;
+        const e = self.ledger.find(rl.id, self.inAddr(&tb, r, rl.to)) orelse return;
+        if (e.state != .outbound or self.routeOf(e.to) != r) return;
+        switch (rl.fate orelse return) {
+            .already_read => {
+                self.end(e, .read, now - @max(0, rl.age_ms), now);
+                self.removeItem(e);
+            },
+            .retracted => if (e.had == .one) self.takeOut(e, now) else self.giveUp(e),
+            // Refused there, or taken by a daemon that kept no record yet.
+            .unknown_id => if (e.wanted()) self.giveUp(e),
+            .not_confirmed => self.answerAsks(e, .{ .reason = rl.fate_why orelse .no_answer, .kept = e.wanted() }),
+        }
+    }
+
+    /// The far side of `r` refused message `id` (for `to`; null: an older one
+    /// names nobody).
+    fn farRefused(self: *Store, r: *const Route, id: []const u8, to: ?[]const u8, now: i64) void {
+        const e = (if (to) |x| self.ledger.find(id, x) else for (0..self.ledger.len()) |i| {
+            const x = self.ledger.at(i);
+            if (x.state == .outbound and std.mem.eql(u8, x.id, id) and self.routeOf(x.to) == r) break x;
+        } else null) orelse return;
+        if (e.state == .outbound and e.had == .one) self.end(e, .gone, now, now);
+    }
+
+    fn sendFate(self: *Store, r: *const Route, id: []const u8, asked: []const u8, res: RetractResult) void {
+        if (r.conn == 0 or !r.far_retracts) return;
+        var tb: [peeraddr.ADDRESS_MAX]u8 = undefined;
+        _ = self.emit.call(r.conn, .{ .relay = .{ .kind = .fate, .id = id, .to = self.outAddr(&tb, r, asked), .fate = res.outcome, .fate_why = res.reason, .age_ms = res.ago_ms } });
+    }
+
+    /// Answer everybody who asked about `e`; one that ended is told to the
+    /// computer it came from, asked or not.
+    fn answerAsks(self: *Store, e: *const Entry, res: RetractResult) void {
+        var over_link = e.state.ended();
+        var i: usize = 0;
+        while (i < self.asks.list.items.len) {
+            const k = &self.asks.list.items[i];
+            if (!e.is(k.id(), k.asked())) {
+                i += 1;
+                continue;
+            }
+            const asker = self.asks.list.orderedRemove(i).asker;
+            switch (asker) {
+                .link => over_link = true,
+                .request => |q| self.answerRequest(q.serial, q.index, res),
+            }
+        }
+        if (over_link and !e.local()) if (self.routeOf(e.from)) |r| self.sendFate(r, e.id, e.asked, res);
+    }
+
+    fn answerRequest(self: *Store, serial: u32, index: u32, res: RetractResult) void {
+        const r = self.asks.request(serial) orelse return;
+        fillResult(&r.results[index], res);
+        r.open -|= 1;
+        if (r.open > 0) return;
+        _ = self.emit.call(r.conn, .{ .retract_reply = r.reply });
+        self.asks.dropRequest(self.allocator, r);
+    }
+
+    /// Answer the asks over connection `lost`, or those due by now, with what
+    /// is known.
+    fn answerDue(self: *Store, lost: ?u32, now: i64) void {
+        var i: usize = 0;
+        while (i < self.asks.list.items.len) {
+            const k = &self.asks.list.items[i];
+            const hit = if (lost) |conn| k.conn == conn else now >= k.deadline_ms;
+            if (!hit) {
+                i += 1;
+                continue;
+            }
+            // Its entry is there: `prune` forgets no message that young.
+            const e = self.ledger.findAsked(k.id(), k.asked()) orelse {
+                _ = self.asks.list.orderedRemove(i);
+                continue;
+            };
+            self.answerAsks(e, self.fateOf(e, now));
+        }
+    }
+
+    /// `e` was taken back: the same text may go out again at once, its sender
+    /// is not told any more that nobody read it, nor its recipient that it
+    /// missed it.
+    fn forget(self: *Store, e: *const Entry) void {
+        if (self.boxOf(e.to)) |b| _ = b.dropExpired(&.{e.id});
+        if (!e.local()) return;
+        const key = toKey(e.asked);
+        for (self.sent[0..self.sent_len]) |*x| if (x.to_key == key and std.mem.eql(u8, x.id(), e.id)) {
+            x.live = false;
+        };
+        const box = self.boxOf(e.from) orelse return;
+        var changed = false;
+        var i: usize = 0;
+        while (i < box.items.items.len) {
+            const it = &box.items.items[i].item;
+            if (it.kind != .event or !std.mem.eql(u8, it.id, e.id) or !(std.mem.eql(u8, it.to, e.to) or std.mem.eql(u8, it.to, e.asked))) {
+                i += 1;
+                continue;
+            }
+            freeStored(self.allocator, box.items.orderedRemove(i));
+            changed = true;
+        }
+        if (changed) self.compact(box);
+    }
+
+    /// Take what the server at `address` noted that it showed while it had no
+    /// daemon to tell (`SelfInfo.shown_file`): `<id> <wall ms>` lines.
+    /// One that cannot be read stays (`noteLeft`).
+    fn takeShown(self: *Store, address: []const u8, now: i64) void {
+        var pbuf: [4096]u8 = undefined;
+        const path = self.shownPath(&pbuf, address) orelse return;
+        var tbuf: [4096]u8 = undefined;
+        const taken = std.fmt.bufPrint(&tbuf, "{s}~", .{path}) catch return;
+        // First one that a daemon died over. The newer one is moved aside to
+        // be read: its server may write the next meanwhile.
+        self.readShown(address, taken, now);
+        if (exists(taken)) return;
+        var z: [4096]u8 = undefined;
+        var tz: [4096]u8 = undefined;
+        if (c.rename(pathz.pathZ(&z, path) catch return, pathz.pathZ(&tz, taken) catch return) == 0) self.readShown(address, taken, now);
+    }
+
+    /// Whether a server noted at `address` what nobody could read yet.
+    fn noteLeft(self: *const Store, address: []const u8) bool {
+        var pbuf: [4096]u8 = undefined;
+        const path = self.shownPath(&pbuf, address) orelse return false;
+        var tbuf: [4096]u8 = undefined;
+        return exists(path) or exists(std.fmt.bufPrint(&tbuf, "{s}~", .{path}) catch return true);
+    }
+
+    fn exists(path: []const u8) bool {
+        var z: [4096]u8 = undefined;
+        return c.access(pathz.pathZ(&z, path) catch return true, c.F_OK) == 0;
+    }
+
+    fn readShown(self: *Store, address: []const u8, taken: []const u8, now: i64) void {
+        const bytes = readfile.cappedAlloc(self.allocator, taken, 1 << 20) catch |e| {
+            if (exists(taken)) self.warnf("peermail: cannot read {s}: {s}", .{ taken, @errorName(e) });
+            return;
+        };
+        defer self.unlinkPath(taken);
+        defer self.allocator.free(bytes);
+        var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
+        while (lines.next()) |line| {
+            var words = std.mem.tokenizeScalar(u8, line, ' ');
+            const id = words.next() orelse continue;
+            if (!validId(id)) continue;
+            const at = std.fmt.parseInt(i64, words.next() orelse "", 10) catch now;
+            _ = self.shown(address, &.{id}, @min(at, now), now);
+            // Its mailbox let it go meanwhile, or is gone itself.
+            if (self.ledger.find(id, address)) |e| self.end(e, .read, @min(at, now), now);
+        }
+    }
+
+    /// Bring what was just loaded together. The ledger was written first, so
+    /// it wins; a message it does not know was taken by an older daemon.
+    fn matchLedger(self: *Store) void {
+        for (self.boxes.items) |box| {
+            var changed = false;
+            var i: usize = 0;
+            while (i < box.items.items.len) {
+                const s = box.items.items[i];
+                const e = self.entryOf(&s.item) orelse {
+                    if (s.item.kind == .message) self.record(&s.item, "", if (box.isRoute()) .outbound else .waiting, .unclear, .{}) catch self.warnf("peermail: out of memory noting {s}", .{s.item.id});
+                    i += 1;
+                    continue;
+                };
+                if (!e.state.ended()) {
+                    i += 1;
+                    continue;
+                }
+                freeStored(self.allocator, box.items.orderedRemove(i));
+                changed = true;
+            }
+            if (changed) self.compact(box);
+        }
+    }
+
+    /// A message that did not end, but is in no mailbox that was just loaded:
+    /// an older daemon ran here meanwhile and noted nothing of what it did.
+    fn doubtMissing(self: *Store) void {
+        for (0..self.ledger.len()) |i| {
+            const e = self.ledger.at(i);
+            if (e.state.ended() or self.itemOf(e) != null) continue;
+            const on_disk = switch (e.state) {
+                .waiting => self.ledger.hold(e, .unclear, e.holder()),
+                // The far broker knows, if it took it.
+                .outbound => e.had != .nobody or self.ledger.hold(e, .one, .{}),
+                .read, .gone => unreachable,
+            };
+            self.noted(e, on_disk);
+        }
+    }
+
     // ------------------------------------------------------ persistence
 
     /// Load every durable mailbox under `dir` at wall ms `now`. A file that
@@ -3151,8 +3862,16 @@ pub const Store = struct {
         const dz = pathz.pathZ(&z, dir) catch return;
         const d = c.opendir(dz) orelse return;
         defer _ = c.closedir(d);
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        var noted_by: std.ArrayList([]const u8) = .empty;
         while (c.readdir(d)) |de| {
             const fname = std.mem.span(@as([*:0]const u8, @ptrCast(&de.*.d_name)));
+            if (std.mem.cutSuffix(u8, std.mem.trimEnd(u8, fname, "~"), SHOWN_EXT)) |address| {
+                const name = arena.allocator().dupe(u8, address) catch continue;
+                noted_by.append(arena.allocator(), name) catch {};
+                continue;
+            }
             if (!std.mem.endsWith(u8, fname, FILE_EXT)) continue;
             const address = fname[0 .. fname.len - FILE_EXT.len];
             if (std.mem.startsWith(u8, address, ROUTE_PREFIX)) {
@@ -3174,6 +3893,18 @@ pub const Store = struct {
             self.loadFile(address);
         }
         self.migrateLegacy();
+        const lost = self.ledger.load();
+        if (lost > 0) self.warnf("peermail: {s}: {d} unreadable line(s) skipped", .{ self.ledger.path, lost });
+        self.matchLedger();
+        for (noted_by.items) |address| self.takeShown(address, now);
+        self.doubtMissing();
+        self.ledger.prune(now);
+        self.pruned_ms = now;
+    }
+
+    fn shownPath(self: *const Store, buf: []u8, address: []const u8) ?[]const u8 {
+        const dir = self.dir orelse return null;
+        return std.fmt.bufPrint(buf, "{s}/{s}" ++ SHOWN_EXT, .{ dir, address }) catch null;
     }
 
     fn metaPath(self: *Store, buf: []u8, address: []const u8) ?[]const u8 {
@@ -3480,6 +4211,7 @@ pub const Store = struct {
         p.slow_mail = req.slow_mail;
         p.wakes_held = req.wakes_held;
         p.armed = req.armed;
+        p.recalls = req.recalls;
         p.client_pid = req.client_pid;
         p.last_seen_ms = now;
         try self.setPresence(p, req);
@@ -3614,6 +4346,32 @@ pub const Store = struct {
         self.allocator.destroy(b);
     }
 };
+
+/// What became of it, beside the recipient that `o` names already.
+fn fillResult(o: *RetractResult, res: RetractResult) void {
+    const to = o.to;
+    const to_alias = o.to_alias;
+    o.* = res;
+    o.to = to;
+    o.to_alias = to_alias;
+}
+
+/// Whether the server `p` can say what it did with a message, and if it
+/// ended, that ended it: an older one shows mail without its daemon and
+/// notes that nowhere (`SelfInfo.shown_file`).
+fn speaks(p: *const Peer) bool {
+    return p.recalls and p.proc.pid > 0;
+}
+
+/// Whether the server `p` may have message `e`: it is for its address, or
+/// was given to it under an address it had before.
+fn has(p: *const Peer, e: *const Entry) bool {
+    return e.state == .waiting and (std.mem.eql(u8, e.to, p.address) or holdsIt(p, e));
+}
+
+fn holdsIt(p: *const Peer, e: *const Entry) bool {
+    return e.pid > 0 and p.proc.eql(e.holder());
+}
 
 fn freeStored(allocator: std.mem.Allocator, s: *Stored) void {
     s.arena.deinit();
@@ -3782,6 +4540,8 @@ const Rec = struct {
             .warn => |w| .{ .conn = conn, .kind = .warn, .text = a.dupe(u8, w) catch "" },
             .self_changed => .{ .conn = conn, .kind = .self_changed },
             .beat => .{ .conn = conn, .kind = .beat },
+            .recall => |r| .{ .conn = conn, .kind = .recall, .id = a.dupe(u8, r.id) catch "" },
+            .retract_reply => |r| .{ .conn = conn, .kind = .retract_reply, .id = a.dupe(u8, r.id) catch "" },
             .hangup => |why| .{ .conn = conn, .kind = .hangup, .text = a.dupe(u8, why) catch "" },
         };
         self.got.append(a, g) catch return false;
@@ -3856,8 +4616,8 @@ test "a live peer gets a message pushed once, then redelivered under the same id
     try t.expectEqualStrings(id, rec.last().id);
     try t.expectEqual(@as(i64, 2000), rec.last().age_ms);
     // 4. Acked (twice: idempotent), it is gone for good.
-    try t.expectEqual(@as(usize, 1), s.ack(3, &.{id}));
-    try t.expectEqual(@as(usize, 0), s.ack(3, &.{id}));
+    try t.expectEqual(@as(usize, 1), s.ack(3, &.{id}, 0));
+    try t.expectEqual(@as(usize, 0), s.ack(3, &.{id}, 0));
     s.deregister(3, 5000);
     try s.register(4, reg("Qq", true), 6000);
     s.flush(4, 6000);
@@ -4087,7 +4847,7 @@ test "a non-durable peer that leaves: its unread mail becomes events, later send
     // 2. A later send is refused.
     try t.expectEqual(@as(?RefuseReason, .not_durable_gone), (try sendText(&s, 1, "anon-k3f9", "x", 500, &idb)).reason);
     // 3. The event sits in the sender's mailbox until acked.
-    try t.expectEqual(@as(usize, 1), s.ack(1, &.{id}));
+    try t.expectEqual(@as(usize, 1), s.ack(1, &.{id}, 0));
 }
 
 test "a minted anon address survives its connection's re-registrations; an address never registered is unknown" {
@@ -4159,7 +4919,7 @@ test "TTL expiry with nobody there: the message waits for its recipient's next l
     try t.expectEqualStrings("late", late.text);
     try t.expect(late.quiet);
     try t.expectEqual(@as(usize, 0), (try s.selfInfo(arena.allocator(), 4)).?.expired_while_away.len);
-    try t.expectEqual(@as(usize, 1), s.ack(4, &.{id}));
+    try t.expectEqual(@as(usize, 1), s.ack(4, &.{id}, 0));
     // 5. The event was never acked: it outlives the TTL too, then goes with a warning.
     s.deregister(3, 1300);
     s.sweep(1100 + LATE_KEEP_MS - 1);
@@ -4210,7 +4970,7 @@ test "a message kept a week and never read leaves a tombstone, which its recipie
     try s.register(3, qq, 1300 + W);
     try t.expectEqual(@as(usize, 2), (try s.selfInfo(a, 3)).?.expired_while_away.len);
     // 2. It hands the first notice and acks it; the second stays, in order.
-    try t.expectEqual(@as(usize, 1), s.ack(3, &.{first}));
+    try t.expectEqual(@as(usize, 1), s.ack(3, &.{first}, 0));
     const left = (try s.selfInfo(a, 3)).?.expired_while_away;
     try t.expectEqual(@as(usize, 1), left.len);
     try t.expectEqualStrings(second, left[0].id);
@@ -4220,7 +4980,7 @@ test "a message kept a week and never read leaves a tombstone, which its recipie
     const now_left = (try s.selfInfo(a, 4)).?.expired_while_away;
     try t.expectEqual(@as(usize, 1), now_left.len);
     try t.expectEqualStrings(second, now_left[0].id);
-    try t.expectEqual(@as(usize, 1), s.ack(4, &.{second}));
+    try t.expectEqual(@as(usize, 1), s.ack(4, &.{second}, 0));
     try t.expectEqual(@as(usize, 0), (try s.selfInfo(a, 4)).?.expired_while_away.len);
 }
 
@@ -4273,7 +5033,7 @@ test "late mail: a message a dormant session never read wakes it when its time i
     // 3. Once: the server hands it, and that is the end of it.
     s.sweep(sent + 6 * H + 1000);
     try t.expectEqual(@as(usize, 2), rec.count(2, .deliver));
-    try t.expectEqual(@as(usize, 1), s.ack(2, &.{r.id}));
+    try t.expectEqual(@as(usize, 1), s.ack(2, &.{r.id}, 0));
     s.sweep(sent + 13 * H);
     try t.expectEqual(@as(usize, 0), rec.count(1, .event));
 }
@@ -4318,7 +5078,7 @@ test "late mail: of two held messages the one that was read is over; a restarted
     try s.register(2, regHeld("qq"), 0);
     var idb: [ID_LEN]u8 = undefined;
     _ = try s.send(1, .{ .to = "qq", .text = "read", .quiet = true }, 100, &idb);
-    try t.expectEqual(@as(usize, 1), s.ack(2, &.{&idb}));
+    try t.expectEqual(@as(usize, 1), s.ack(2, &.{&idb}, 0));
     _ = try s.send(1, .{ .to = "qq", .text = "held", .quiet = true }, 200, &idb);
     // 1. Its server starts again: the held one is there, and still slow mail.
     s.deregister(2, 300);
@@ -4350,13 +5110,13 @@ test "late mail: what the loop cap held, and a list's quiet copies, wake each re
     var pb: [16]u8 = undefined;
     for (0..peerwake.LOOP_WAKES_MAX) |i| {
         _ = try sendText(&s, 1, "dave", try std.fmt.bufPrint(&pb, "ping {d}", .{i}), 1000, &idb);
-        try t.expectEqual(@as(usize, 1), s.ack(2, &.{&idb}));
+        try t.expectEqual(@as(usize, 1), s.ack(2, &.{&idb}, 0));
     }
     try t.expectEqual(@as(?RefuseReason, .loop_limited), (try sendText(&s, 1, "dave", "one too many", 2000, &idb)).reason);
     const m = try s.sendMany(arena.allocator(), 1, .{ .to_list = &.{ "dave", "erin" }, .text = "all", .quiet = true }, 2000, &idb);
     for (m.results) |r| try t.expectEqual(PeerOutcome.queued_slow, r.outcome);
     // Erin reads hers, dave neither: only he is woken.
-    try t.expectEqual(@as(usize, 1), s.ack(3, &.{m.id}));
+    try t.expectEqual(@as(usize, 1), s.ack(3, &.{m.id}, 0));
     s.sweep(2000 + TTL);
     for ([_][]const u8{ "one too many", "all" }) |text| try t.expect(!(handed(&rec, 2, text) orelse return error.TestUnexpectedResult).quiet);
     try t.expectEqual(@as(usize, 1), rec.count(3, .deliver));
@@ -4386,7 +5146,7 @@ test "late mail: with nobody there the sender hears it once, and the text waits 
         try t.expectEqual(PeerOutcome.expired, ev.outcome);
         try t.expectEqualStrings(&idb, ev.id);
         try t.expect(ev.kept);
-        try t.expectEqual(@as(usize, 1), s.ack(1, &.{ev.id}));
+        try t.expectEqual(@as(usize, 1), s.ack(1, &.{ev.id}, 0));
     }
     var s = try Store.init(t.allocator, .{ .dir = td.path(), .ttl_ms = TTL, .emit = rec.emit() });
     defer s.deinit();
@@ -4405,7 +5165,7 @@ test "late mail: with nobody there the sender hears it once, and the text waits 
     s.sweep(2 * DAY + 2 * TTL);
     try t.expectEqual(@as(usize, 2), rec.count(4, .deliver));
     try t.expect(!(handed(&rec, 4, "the disk is full") orelse return error.TestUnexpectedResult).quiet);
-    try t.expectEqual(@as(usize, 1), s.ack(4, &.{&idb}));
+    try t.expectEqual(@as(usize, 1), s.ack(4, &.{&idb}, 0));
     // 3. Zenit's next server heard nothing of all this.
     try t.expectEqual(@as(usize, 0), rec.count(3, .event));
 }
@@ -4426,7 +5186,7 @@ test "late mail: a session nothing is pushed into keeps its mail, and its sender
     s.sweep(5000);
     try t.expectEqual(@as(usize, 1), rec.count(1, .event));
     // Its next turn, whenever it comes, hands what its server holds.
-    try t.expectEqual(@as(usize, 1), s.ack(2, &.{&idb}));
+    try t.expectEqual(@as(usize, 1), s.ack(2, &.{&idb}, 0));
 }
 
 test "late mail: an older server is woken by the message under a new id; its sender knows it by the first" {
@@ -4444,8 +5204,8 @@ test "late mail: an older server is woken by the message under a new id; its sen
         try t.expect(!woke.quiet);
         try t.expect(!std.mem.eql(u8, &idb, woke.id));
         // It is over once either copy is handed: this server holds both.
-        if (std.mem.eql(u8, text, "one")) try t.expectEqual(@as(usize, 1), s.ack(2, &.{woke.id}));
-        if (std.mem.eql(u8, text, "two")) try t.expectEqual(@as(usize, 1), s.ack(2, &.{&idb}));
+        if (std.mem.eql(u8, text, "one")) try t.expectEqual(@as(usize, 1), s.ack(2, &.{woke.id}, 0));
+        if (std.mem.eql(u8, text, "two")) try t.expectEqual(@as(usize, 1), s.ack(2, &.{&idb}, 0));
     }
     // Neither: a server that does not take its mail. The sender hears of it.
     s.sweep(1999);
@@ -4551,7 +5311,7 @@ test "an ack reaches the mailbox its items were pushed from: a claimant under an
     try s.register(3, reg("Qq", true), 200);
     s.flush(3, 200);
     try t.expectEqual(@as(usize, 0), rec.count(3, .deliver));
-    try t.expectEqual(@as(usize, 0), s.ack(3, &.{id}));
+    try t.expectEqual(@as(usize, 0), s.ack(3, &.{id}, 0));
     // 2. The old one leaves without acking: the next server of Qq gets the
     // message again, and its ack (on the address it was pushed from) holds.
     s.deregister(2, 300);
@@ -4559,7 +5319,7 @@ test "an ack reaches the mailbox its items were pushed from: a claimant under an
     try s.register(4, reg("Qq", true), 400);
     s.flush(4, 400);
     try t.expectEqual(@as(usize, 1), rec.count(4, .deliver));
-    try t.expectEqual(@as(usize, 1), s.ack(4, &.{id}));
+    try t.expectEqual(@as(usize, 1), s.ack(4, &.{id}, 0));
     s.deregister(4, 500);
     try s.register(5, reg("Qq", true), 600);
     s.flush(5, 600);
@@ -4659,7 +5419,7 @@ test "durable mailboxes survive a restart: append, compaction on ack, unreadable
         // Ack one: the file is rewritten without it.
         try s.register(3, reg("Qq", true), 40);
         s.flush(3, 40);
-        try t.expectEqual(@as(usize, 1), s.ack(3, &.{&first_id}));
+        try t.expectEqual(@as(usize, 1), s.ack(3, &.{&first_id}, 0));
     }
     // A corrupt line and a foreign file do not stop the load.
     {
@@ -5102,7 +5862,7 @@ test "aliases: a new session resumes a gone holder's alias with its mail and sub
         // 3. Mail still sent to the old address follows the alias.
         try t.expectEqual(PeerOutcome.delivered, (try sendText(&s, 9, "p-00000001", "late", 110, &idb)).outcome);
         try t.expectEqualStrings("p-00000002", rec.last().to);
-        try t.expectEqual(@as(usize, 2), s.ack(2, &.{ (try a.dupe(u8, rec.got.items[rec.got.items.len - 2].id)), try a.dupe(u8, rec.last().id) }));
+        try t.expectEqual(@as(usize, 2), s.ack(2, &.{ (try a.dupe(u8, rec.got.items[rec.got.items.len - 2].id)), try a.dupe(u8, rec.last().id) }, 0));
     }
     // 4. The old address's files are gone; the new one keeps what moved.
     {
@@ -5906,7 +6666,7 @@ test "federation: a dropped link queues host_unreachable and delivers once when 
     // 6. Mail queued on the hub for an offline name expires a TTL after it
     // was sent on the hub's clock, and the event's wait crosses back as is.
     // (Zenit acks first, so only Qq's mail can expire.)
-    try t.expectEqual(@as(usize, 1), net.hub.ack(1, &.{d.id}));
+    try t.expectEqual(@as(usize, 1), net.hub.ack(1, &.{d.id}, 0));
     try net.hub.register(2, reg("Qq", true), 3100);
     net.hub.deregister(2, 3100);
     _ = try net.mem.send(1, .{ .to = "hub/Qq", .text = "later" }, S + 3150, &idb);

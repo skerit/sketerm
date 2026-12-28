@@ -309,6 +309,7 @@ comptime {
     _ = @import("mux/peerhold.zig");
     _ = @import("mux/peerledger.zig");
     _ = @import("mux/peerretract.zig");
+    _ = @import("mux/peerretract_test.zig");
     _ = @import("mux/peerwork.zig");
     _ = @import("mux/peerwake.zig");
     _ = @import("mux/sessname.zig");
