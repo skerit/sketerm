@@ -891,7 +891,7 @@ without it (`on_console_message` unset), and in stock Chromium: table/log
 order of magnitude: `Runtime.enable` through `execute_dev_tools_method`
 made the ratio 193x. So the console mirror stays always on, and nothing is
 to be "fixed" in the product for a flip under load. Stage dt in smoke-web
-(`SKETERM_SMOKE_WEB_DT_ONLY`) asserts the warm ratio (min of five rounds,
+(`SKETERM_SMOKE_WEB_DT_ONLY`) asserts the warm ratio (min of forty rounds,
 bound 4x) and the `debugger` cost (bound 50ms) of the default helper, so a
 change that attaches a DevTools agent or debugger by default fails there;
 the Runtime.enable control fails it, the shipped helper measured 1.12x.

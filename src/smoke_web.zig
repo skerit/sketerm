@@ -1905,9 +1905,9 @@ const Client = struct {
 
     /// Press the middle button at (x, y) until the page hears it: until some
     /// time after its first frame, the engine throws away every input for a
-    /// new page but moves. (x, y) is no link and no field.
+    /// new page but moves. (x, y) is no field; a link there is not followed.
     fn hears(self: *Client, view: u32, x: i32, y: i32) void {
-        _ = self.evalWaitView(view, "addEventListener('pointerdown',()=>{window.sk_heard=1},{once:true});1", false, 15_000);
+        _ = self.evalWaitView(view, "(addEventListener('pointerdown',()=>{window.sk_heard=1},{once:true}),addEventListener('auxclick',e=>e.preventDefault()),1)", false, 15_000);
         const deadline = nowMs() + 20_000;
         while (std.mem.indexOf(u8, self.evalWaitView(view, "'heard'+window.sk_heard", false, 15_000), "heard1") == null) {
             if (nowMs() > deadline) fail("a new page never took any input");
@@ -3025,16 +3025,23 @@ const Client = struct {
         return self.evalWaitView(view_id, code, want_await, timeout_ms);
     }
 
+    /// The answer of `view`'s page. It is asked again until its document has
+    /// loaded: before that the helper refuses, however soon the title came.
     fn evalWaitView(self: *Client, view: u32, code: []const u8, want_await: bool, timeout_ms: i64) []const u8 {
-        const seq = self.eval_seq;
-        self.send(proto.SemEval{
-            .view = view,
-            .flags = if (want_await) proto.eval_flag_await else 0,
-            .timeout_ms = 5000,
-            .code = .{ .s = code },
-        });
-        if (!self.waitSeq(&self.eval_seq, seq, timeout_ms)) fail("no sem_eval_result");
-        return self.evalPayload();
+        const deadline = nowMs() + timeout_ms;
+        while (true) {
+            const seq = self.eval_seq;
+            self.send(proto.SemEval{
+                .view = view,
+                .flags = if (want_await) proto.eval_flag_await else 0,
+                .timeout_ms = 5000,
+                .code = .{ .s = code },
+            });
+            if (!self.waitSeq(&self.eval_seq, seq, timeout_ms)) fail("no sem_eval_result");
+            if (std.mem.indexOf(u8, self.evalPayload(), "while the page is navigating") == null) return self.evalPayload();
+            if (nowMs() > deadline) fail("a page never finished loading");
+            _ = self.drive(20, 0);
+        }
     }
 
     /// Post the whole tab list (`webext_tabs`), the seam that makes
@@ -3869,13 +3876,7 @@ fn iceProbe(cl: *Client, view: u32, comptime what: []const u8) IceCount {
         "await new Promise(r=>{if(pc.iceGatheringState==='complete')return r();" ++
         "pc.onicegatheringstatechange=()=>{if(pc.iceGatheringState==='complete')r()};setTimeout(r,4000)});" ++
         "pc.close();return 'ice:'+c.length+':'+c.filter(x=>/ udp /i.test(x)).length+':';})()";
-    // The title can arrive before the load ends, and until then an eval is refused.
-    const t0 = nowMs();
-    var json = cl.evalWaitView(view, js, true, 30_000);
-    while (std.mem.indexOf(u8, json, "while the page is navigating") != null and nowMs() - t0 < 20_000) {
-        cl.pump(100);
-        json = cl.evalWaitView(view, js, true, 30_000);
-    }
+    const json = cl.evalWaitView(view, js, true, 30_000);
     const at = std.mem.indexOf(u8, json, "ice:") orelse {
         std.debug.print("smoke-web: " ++ what ++ " ICE probe said {s}\n", .{json});
         fail(what ++ ": the ICE probe never answered");
@@ -7512,6 +7513,7 @@ fn globalsDrive(cl: *Client) void {
             fail("stage gl: web_query did not find the button");
         }
     }
+    cl.hears(view_id, 600, 440);
     const acted = cl.act_seq;
     cl.send(proto.SemAction{ .view = view_id, .id = go, .action = @intFromEnum(proto.SemAct.click), .arg = "" });
     if (!cl.waitSeq(&cl.act_seq, acted, 20_000) or cl.act_ok != 1) fail("stage gl: web_act click failed");
@@ -8378,7 +8380,7 @@ fn runPastStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) voi
     go(&cl, .back);
     at(&cl, "/b", "/a */b /c", true, true);
     // A link ends what was ahead, and the engine goes back from it itself.
-    _ = cl.drive(300, 0);
+    cl.hears(view_id, 300, 200);
     cl.clickAt(view_id, 300, 200);
     at(&cl, "/new", "/a /b */new", true, false);
     go(&cl, .back);
@@ -8465,7 +8467,8 @@ fn runGlobalsStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) 
 /// `console.table` of a big array costs over 10x `console.log` of it, or a
 /// `debugger` statement takes over 100ms: both happen only with an inspector
 /// session that previews console arguments or pauses. Warm per-call costs,
-/// min over five rounds of 50 calls so load does not flip it; the title is
+/// min over forty rounds of 50 calls so load does not flip it (five took a
+/// few ms, less than the machine can be busy with others); the title is
 /// `dt:<table/log ratio x100>:<debugger us>`.
 const devtools_page =
     "<!doctype html><html><head><title>dt-loading</title></head><body><script>" ++
@@ -8473,7 +8476,7 @@ const devtools_page =
     "var N=50;function per(f){var s=performance.now();for(var i=0;i<N;i++)f(a);return(performance.now()-s)/N;}" ++
     "function tb(x){console.table(x);}function lg(x){console.log(x);}" ++
     "setTimeout(function(){for(var w=0;w<3;w++){tb(a);lg(a);}" ++
-    "var t=1e9,l=1e9,d=1e9,r;for(r=0;r<5;r++){t=Math.min(t,per(tb));l=Math.min(l,per(lg));console.clear();}" ++
+    "var t=1e9,l=1e9,d=1e9,r;for(r=0;r<40;r++){t=Math.min(t,per(tb));l=Math.min(l,per(lg));console.clear();}" ++
     "for(r=0;r<5;r++){var s=performance.now();try{(function(){}).constructor('debugger')();}catch(e){}" ++
     "d=Math.min(d,performance.now()-s);}l=Math.max(l,0.1/N);" ++
     "document.title='dt:'+Math.round(100*t/l)+':'+Math.round(1000*d);},300);" ++
@@ -8500,19 +8503,12 @@ fn fcWait(cl: *Client, other: ?*Client, seq: *const u32, before: u32, timeout_ms
     return seq.* != before;
 }
 
-/// A trusted click on the sign-in button. A click sent before the document is hit-testable is dropped, so it is
-/// repeated while the page still shows that its handler has not run.
+/// One trusted click on the sign-in button: a second one would be a second
+/// request, which the engine refuses while the first one waits.
 fn fcClick(cl: *Client) void {
     cl.send(proto.InputFocus{ .view = view_id, .focused = 1 });
-    var tries: u8 = 0;
-    while (tries < 10) : (tries += 1) {
-        cl.clickCenter();
-        const deadline = nowMs() + 500;
-        while (nowMs() < deadline) {
-            cl.pump(50);
-            if (!std.mem.startsWith(u8, cl.titleSlice(), "fc:ready")) return;
-        }
-    }
+    cl.hears(view_id, 5, 5);
+    cl.clickCenter();
 }
 
 fn fcDecide(cl: *Client, dialog: u32, action: proto.FedcmAct, account: u32) void {
@@ -9018,6 +9014,8 @@ fn runObserveStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) 
     // the document has run. Wait for the page, or the paste lands in a
     // blank document and the stage measures its own race.
     if (!a.waitTitle("ob:clip", 30_000)) fail("stage ob4b: the clipboard page never loaded for its owner");
+    a.hears(3, 310, 120);
+    _ = a.evalWaitView(3, "i.focus()", false, 15_000);
     const a_view3 = b.obs_target;
     const ost_clip = b.ost_seq;
     b.send(proto.ObserveSubscribe{ .view = 3, .target = a_view3, .control = 1 });
@@ -9815,15 +9813,33 @@ fn runCookieSyncStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u
     const cache_a = std.fmt.bufPrintSentinel(&cache_a_buf, "{s}/cache-cka", .{dir}, 0) catch fail("stage 42 cache path");
     const cache_b = std.fmt.bufPrintSentinel(&cache_b_buf, "{s}/cache-ckb", .{dir}, 0) catch fail("stage 42 cache path");
 
-    // 1500ms rather than the 3s default: fast enough that the whole
-    // stage runs in seconds, slow enough that a Set-Cookie header is
-    // reliably attributed to the HEADER observer instead of racing the
-    // reconcile that would also have found it. `SKETERM_SMOKE_CK_MS`
-    // pushes it out of the way entirely, which is how the coverage
-    // measurement in 42b was taken: with the reconcile at 600s, 42a
-    // still passes and 42b finds NOTHING, which is the proof that
-    // `can_save_cookie` sees response headers and not script writes.
-    _ = c.setenv("SKETERM_WEB_COOKIE_SYNC_MS", c.getenv("SKETERM_SMOKE_CK_MS") orelse "500", 1);
+    var http = HttpProbe{ .cookie_router = true };
+    if (!http.start()) fail("stage 42 cookie sync: could not start the loopback HTTP probe");
+    defer http.shutdown();
+    var url_buf: [96]u8 = undefined;
+    const hdr_url = std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/hdr", .{http.lis.port}) catch unreachable;
+
+    // ── 42a: a Set-Cookie response header, seen as one ────────────
+    // This helper never looks through its jar by itself, which would find the
+    // cookie as well. With that alone gone 42b finds NOTHING: the header
+    // observer (`can_save_cookie`) does not see what a script writes.
+    {
+        _ = c.setenv("SKETERM_WEB_COOKIE_SYNC_MS", "600000", 1);
+        var alone = CkState{};
+        var h = Client.launch(gpa, exe, dir, "ckh", .{ .needs = &.{.cookie_sync} });
+        h.ck = &alone;
+        h.send(proto.CookieSyncEnable{ .enable = 1 });
+        h.send(proto.ViewCreate{ .view = view_id, .w = 320, .h = 240, .scale_x1000 = 1000, .context = 0 });
+        h.send(proto.Navigate{ .view = view_id, .url = hdr_url });
+        const by = nowMs() + 25_000;
+        while (alone.lastChange(sync_hdr_cookie) == null and nowMs() < by) h.pump(50);
+        const seen = alone.lastChange(sync_hdr_cookie) orelse fail("stage 42a: the header observer never saw a Set-Cookie header");
+        if (seen.cause != @intFromEnum(proto.CookieCause.response_header)) fail("stage 42a: a Set-Cookie header was not attributed to the header observer");
+        h.stop("stage 42a");
+    }
+
+    // The jar of these two is looked through often, or the stage takes long.
+    _ = c.setenv("SKETERM_WEB_COOKIE_SYNC_MS", "500", 1);
     const pid_a = spawnHelper(exe, sock_a.ptr, cache_a.ptr, &.{"--ozone-platform=headless"}, true);
     g_pid = pid_a;
     const pid_b = spawnHelper(exe, sock_b.ptr, cache_b.ptr, &.{"--ozone-platform=headless"}, true);
@@ -9852,17 +9868,11 @@ fn runCookieSyncStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u
     if (!a.acks(.cookie_sync) or !b.acks(.cookie_sync))
         fail("stage 42 cookie sync: hello_ack lacks the cookie-sync capability");
 
-    var http = HttpProbe{ .cookie_router = true };
-    if (!http.start()) fail("stage 42 cookie sync: could not start the loopback HTTP probe");
-    defer http.shutdown();
-
     a.send(proto.CookieSyncEnable{ .enable = 1 });
     b.send(proto.CookieSyncEnable{ .enable = 1 });
     a.send(proto.ViewCreate{ .view = sync_view_a, .w = 320, .h = 240, .scale_x1000 = 1000, .context = 0 });
 
-    // ── 41a: a Set-Cookie response header in A ────────────────────
-    var url_buf: [96]u8 = undefined;
-    const hdr_url = std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/hdr", .{http.lis.port}) catch unreachable;
+    // A's own Set-Cookie header, with all it says, reaches B.
     a.send(proto.Navigate{ .view = sync_view_a, .url = hdr_url });
     if (!waitBoth(&a, &b, 25_000, st_a, struct {
         fn f(x: *CkState) bool {
@@ -9870,10 +9880,6 @@ fn runCookieSyncStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u
         }
     }.f)) fail("stage 42a: instance A never observed its own Set-Cookie header");
     const hdr_change = st_a.lastChange(sync_hdr_cookie).?;
-    if (hdr_change.cause != @intFromEnum(proto.CookieCause.response_header)) {
-        std.debug.print("smoke-web: stage 42a cause was {d}\n", .{hdr_change.cause});
-        fail("stage 42a: a Set-Cookie header was not attributed to the header observer");
-    }
     if (!std.mem.eql(u8, hdr_change.valueSlice(), sync_hdr_value))
         fail("stage 42a: the observed value is not what the header set");
     if (hdr_change.flags & proto.cookie_httponly == 0)
@@ -10871,6 +10877,7 @@ fn runInputStages(cl: *Client) void {
         var url_buf: [128]u8 = undefined;
         const url = std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/", .{http.lis.port}) catch fail("stage 3b SPA url");
         cl.navigate(url);
+        cl.hears(view_id, 700, 500);
         cl.resetSem();
         cl.snapshot(@intFromEnum(proto.SnapMode.full), 1);
         const learn_id = cl.idOfLine("link \"Learn SPA Route\"") orelse {
@@ -10929,6 +10936,7 @@ fn runInputStages(cl: *Client) void {
             fail("stage 3c CSP: a statement list did not get the described expression-only refusal");
         }
 
+        cl.hears(view_id, 700, 500);
         const link_id = cl.idOfLine("link \"CSP Link\"") orelse fail("stage 3c CSP: no id for the link");
         {
             const seq = cl.act_seq;
@@ -10970,6 +10978,8 @@ fn runInputStages(cl: *Client) void {
         if (nowMs() > focus_by) fail("stage 4 typing: the field never had the focus");
         _ = cl.drive(20, 0);
     }
+    cl.hears(view_id, 700, 500);
+    _ = cl.evalWait("document.getElementById('i').focus()", false, 15_000);
     cl.typeKey(0x68, "h");
     cl.typeKey(0x69, "i");
     if (!cl.waitTitle("typed:hi", 15_000)) {
@@ -11180,6 +11190,7 @@ fn runSemanticStages(cl: *Client) void {
     // ── Stage 8: semantic snapshot, ids stable across two requests ─
     if (!cl.acks(.semantic)) fail("stage 8 semantic: hello_ack lacks the semantic capability");
     cl.navigate(form_page);
+    cl.hears(view_id, 700, 500);
     cl.resetSem();
     cl.snapshot(1, 1);
     {
@@ -11267,6 +11278,7 @@ fn runSemanticStages(cl: *Client) void {
     {
         cl.resetTitle();
         cl.navigate(sticky_page);
+        cl.hears(view_id, 700, 500);
         cl.resetSem();
         cl.snapshot(@intFromEnum(proto.SnapMode.full), 1);
         if (!cl.waitSem("button \"Far Button\"", 20_000)) {
@@ -11451,6 +11463,7 @@ fn runSemanticStages(cl: *Client) void {
     // blind to the one thing on the page, and the only way to a row's
     // Edit was an nth index over identical buttons.
     cl.navigate(grid_page);
+    cl.hears(view_id, 700, 500);
     cl.resetSem();
     cl.snapshot(@intFromEnum(proto.SnapMode.full), 1);
     if (!cl.waitSem("row \"PC-3 / LAN 3 / 10.47.1.3 / Edit\"", 20_000)) {
@@ -11558,6 +11571,7 @@ fn runSemanticStages(cl: *Client) void {
 
     // ── Stage 41: reader ids activate one exact, fresh entity ──────
     cl.navigate(reader_ids_page);
+    cl.hears(view_id, 700, 500);
     {
         const seq = cl.md_seq;
         cl.sem_result_request = 0;
@@ -12020,6 +12034,7 @@ fn runChurnStage(cl: *Client) void {
     // replay the churn revision by revision.
     {
         cl.navigate(churn_page);
+        cl.hears(view_id, 700, 500);
         cl.resetSem();
         cl.snapshot(@intFromEnum(proto.SnapMode.full), 1); // the consumed baseline
         const row_id = cl.idOfLine("\"Alpha row one\"") orelse fail("stage 13b churn: no id for a list row");
@@ -12825,6 +12840,7 @@ fn runDownloadStages(cl: *Client) void {
 
         // -- accept ----------------------------------------------------
         cl.navigate(download_page);
+        cl.hears(view_id, 400, 300);
         const offer0 = cl.dl_offer_seq;
         cl.clickCenter();
         if (!cl.waitSeq(&cl.dl_offer_seq, offer0, 20_000))
