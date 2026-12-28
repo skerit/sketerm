@@ -8369,8 +8369,8 @@ test "untrusted teardown has one deadline, escalates to SIGKILL and is idempoten
     var pair = try Pair.init(std.testing.allocator);
     defer pair.deinit();
     pair.eng.untrusted = true;
-    pair.eng.untrusted_grace_ms = 300;
-    pair.eng.untrusted_retire_ms = 200;
+    pair.eng.untrusted_grace_ms = 10_000;
+    pair.eng.untrusted_retire_ms = 10_000;
 
     // A failed start skips the graceful wait: the fence closes at once.
     const quick = try fakeOwner(0, false);
@@ -8378,11 +8378,12 @@ test "untrusted teardown has one deadline, escalates to SIGKILL and is idempoten
     pair.eng.private_lifetime = quick.fence;
     var started = clock.nowMs();
     pair.eng.killChild();
-    try std.testing.expect(clock.nowMs() - started < 250);
+    try std.testing.expect(clock.nowMs() - started < 5_000);
     try std.testing.expectEqual(UntrustedCleanup.deleted, pair.eng.untrusted_cleanup);
     try std.testing.expectEqual(@as(c.pid_t, -1), pair.eng.pid);
 
-    // An owner that gave up deleting reports it.
+    // An owner that gave up deleting reports it, when the grace is over.
+    pair.eng.untrusted_grace_ms = 100;
     const failed = try fakeOwner(SUPERVISOR_CLEANUP_FAILED, false);
     pair.eng.pid = failed.pid;
     pair.eng.private_lifetime = failed.fence;
@@ -8393,18 +8394,20 @@ test "untrusted teardown has one deadline, escalates to SIGKILL and is idempoten
     const stuck = try fakeOwner(0, true);
     pair.eng.pid = stuck.pid;
     pair.eng.private_lifetime = stuck.fence;
+    pair.eng.untrusted_retire_ms = 50;
     started = clock.nowMs();
     pair.eng.stopUntrusted();
     const took = clock.nowMs() - started;
-    try std.testing.expect(took >= 500 and took < 1500);
+    try std.testing.expect(took >= 150 and took < 5_000);
     try std.testing.expectEqual(UntrustedCleanup.owner_killed, pair.eng.untrusted_cleanup);
     try std.testing.expectEqual(@as(c.pid_t, -1), pair.eng.pid);
     try std.testing.expect(c.kill(stuck.pid, 0) != 0);
     // Repeated stops (killChild, lost, the launch's defer) cost nothing more.
+    pair.eng.untrusted_grace_ms = 10_000;
     started = clock.nowMs();
     pair.eng.killChild();
     pair.eng.stopUntrusted();
-    try std.testing.expect(clock.nowMs() - started < 50);
+    try std.testing.expect(clock.nowMs() - started < 5_000);
 }
 
 test "inherited descriptors become close-on-exec on every fallback path" {

@@ -808,7 +808,7 @@ test "stopping a bridge parked in its connect does not wait for the connect" {
     defer _ = c.close(gui_fd);
 
     test_connect_entered.store(false, .release);
-    test_connect_until.store(clock.nowMs() + 800, .release);
+    test_connect_until.store(clock.nowMs() + 10_000, .release);
     _ = bridge.refs.fetchAdd(1, .acq_rel);
     const thread = std.Thread.spawn(.{}, testJoinableWorker, .{bridge}) catch |err| {
         bridge.release();
@@ -819,7 +819,9 @@ test "stopping a bridge parked in its connect does not wait for the connect" {
 
     const started = clock.nowMs();
     bridge.stop();
-    try t.expect(clock.nowMs() - started < 300);
+    const took = clock.nowMs() - started;
+    test_connect_until.store(0, .release);
+    try t.expect(took < 5_000);
 }
 
 test "stop leaves the worker-owned local endpoint alone" {

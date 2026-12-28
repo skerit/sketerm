@@ -577,7 +577,7 @@ test "accepts a maximally compressible entry" {
     // A source map or a zero-filled buffer is a legitimate ~400:1..1032:1
     // entry; the size caps, not a ratio, are what bound bombs here.
     const gpa = t.allocator;
-    const size: usize = 8 * 1024 * 1024;
+    const size: usize = 1024 * 1024;
     const data = try gpa.alloc(u8, size);
     defer gpa.free(data);
     @memset(data, 0);

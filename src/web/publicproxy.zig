@@ -41,7 +41,7 @@ const HANDSHAKE_MS = 30_000;
 /// How long a tunnel outlives the browser's end of it, for what is still on
 /// its way out. A server that never closes would otherwise keep the slot, and
 /// a page that gives up on enough of them would leave none for anybody.
-const LINGER_MS = if (@import("builtin").is_test) 300 else 2_000;
+const LINGER_MS = if (@import("builtin").is_test) 100 else 2_000;
 /// Darwin's poll does not notice a hang-up that comes while it waits when
 /// bytes lie unread; the next poll sees it.
 const LOOK_AGAIN_MS = 500;
@@ -608,7 +608,7 @@ test "publicproxy: a tunnel ends with the browser, whatever the server does" {
         try t.expect(!ended.load(.acquire));
         _ = c.close(left[0]);
         const before = clock.nowMs();
-        while (!ended.load(.acquire) and clock.nowMs() - before < LINGER_MS + 5_000) _ = c.usleep(10_000);
+        while (!ended.load(.acquire) and clock.nowMs() - before < LINGER_MS + 5_000) _ = c.usleep(1_000);
         try t.expect(ended.load(.acquire));
         thread.join();
     }

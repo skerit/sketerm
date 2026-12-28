@@ -10,7 +10,7 @@ const std = @import("std");
 const c = @import("../c.zig").c;
 
 /// A worker is still inside its own `g_object_unref` when it hands an icon over; by now it is out of it.
-const AFTER_MS = 1000;
+const AFTER_MS = if (@import("builtin").is_test) 50 else 1000;
 
 const Dispose = @FieldType(c.GObjectClass, "dispose");
 
