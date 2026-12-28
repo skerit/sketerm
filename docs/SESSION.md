@@ -25060,8 +25060,10 @@ is `zig fmt`-clean under 0.16.
 - On exFAT, FAT and NTFS a cut lists the folders of its copy before it deletes anything. A name that
   is missing twice and still opens was lost by the disk, and the job keeps every original it still
   has. One that no longer opens was renamed or deleted by somebody: its source stays and the rest
-  moves. A folder that cannot be listed stops the cut. The listing looks at every file, 74 ms for a
-  folder of 10,000 on exFAT: that look also shows where an old text came back under a replaced name.
+  moves. A folder that cannot be listed stops the cut. Only names are read, since exFAT and FAT
+  search the folder anew for each file that is not in memory: one file into a cold folder of 10,000
+  takes 0.05 s, as before this check. A name whose `.skpart` is still there and leads to the same
+  file has its old text back on the disk, and then the originals stay.
 - The daemon stopped answering at about a thousand kept file jobs: each had a place in `poll`, which
   takes no more than files may be open. A job that ended has none now, the daemon may open as many
   files as the system lets it, and a `poll` that fails is asked in parts.
