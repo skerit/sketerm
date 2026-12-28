@@ -25041,3 +25041,16 @@ is `zig fmt`-clean under 0.16.
   times, a third of its processor time. The rigs' watch over the browser's processes cost a core.
 - On Zig 0.17 a release build after a commit carried the stamp of the commit before: git is asked
   every time now.
+
+## 2026-12-28: a cut deletes nothing once the target's disk refused a write
+
+- A write that a disk refuses is told once, and the good text stays in memory. Retry compared with
+  that, said "done" and deleted sources whose copies were not on the disk: on exFAT, FAT, sshfs, NFS
+  and wherever a program has the copies mapped.
+- The refusal is now in the record of the job before anybody hears of it, and that job deletes no
+  source any more, also after a restart. Retry finishes the copies and says that the originals were
+  kept, and how many files had been moved before (`docs/internals/files.md`).
+- An older daemon refuses such a record instead of going on with the cut; `test-skew` tries it with
+  five of them.
+- A few files are synced through what wrote them, so that another program cannot hear the error
+  first. A new cut onto the same names is a new job, and still trusts what it reads.
