@@ -60,8 +60,11 @@ var local: [:0]const u8 = "";
 var remote: [:0]const u8 = "";
 var staging: [:0]const u8 = "";
 
+const PARTS = rig.Parts("dragout", &.{ .{ "DRAGS", dragPart }, .{ "COPIES", copyPart }, .{ "SHELLS", shellPart }, .{ "WEB", webPart }, .{ "EDITOR", editorPart } });
+pub const SUITE = PARTS.suite;
+
 pub fn main(init: std.process.Init.Minimal) !u8 {
-    return rig.main(init, "dragout", run);
+    return rig.mainOf(init, PARTS);
 }
 
 // ── the receivers ─────────────────────────────────────────────────
@@ -84,11 +87,16 @@ var files_pane: u32 = 1;
 
 /// Row geometry for the entry named `name` in that pane's current tab.
 fn findRow(name: []const u8) !struct { x: f64, y: f64 } {
-    const Listing = struct { listing: struct { rows: []const struct { path: []const u8, y: f64, label_x: f64 } = &.{} } = .{} };
+    const Listing = struct { listing: struct { frame: i64 = 0, rows: []const struct { path: []const u8, y: f64, label_x: f64 } = &.{} } = .{} };
+    // A listing that was not laid out yet says nonsense: the place counts once it is the same a frame later.
+    var before: struct { x: f64 = 0, y: f64 = 0, frame: i64 = std.math.maxInt(i64) } = .{};
     var wait = rig.within(15_000);
     while (wait.more()) {
         const l = rig.ask(Listing, .{ .cmd = "browser-rows", .pane = files_pane }) orelse continue;
-        for (l.listing.rows) |r| if (std.mem.eql(u8, std.fs.path.basename(r.path), name)) return .{ .x = r.label_x + 20, .y = r.y };
+        for (l.listing.rows) |r| if (std.mem.eql(u8, std.fs.path.basename(r.path), name)) {
+            if (l.listing.frame > before.frame and r.label_x == before.x and r.y == before.y) return .{ .x = r.label_x + 20, .y = r.y };
+            before = .{ .x = r.label_x, .y = r.y, .frame = l.listing.frame };
+        };
     }
     return rig.fail("no row named '{s}' in the listing", .{name});
 }
@@ -109,20 +117,13 @@ fn dragRow(name: []const u8, to: u32, fx: f64, fy: f64) !void {
 /// Drag the row named `name` onto a probe zone. @return what the probe then has.
 fn dragTo(name: []const u8, zone: Zone) !Probe {
     try rig.tell(.{ .cmd = "dnd-probe", .data = "reset" });
-    // A gesture the compositor did not turn into a drop (the press
-    // landed mid-rebind of a row the listing just refreshed) is retried
-    // once; the drop itself is what every stage asserts on.
-    for ([_][]const u8{ "", " (again: no drop arrived)" }) |again| {
-        rig.say("dragging '{s}' onto the {s} zone{s}", .{ name, @tagName(zone), again });
-        try dragRow(name, probe_win, if (zone == .external) 0.3 else 0.7, 0.6);
-        const t0 = clock.nowMs();
-        var wait = rig.within(30_000);
-        while (wait.more()) {
-            const p = try probe();
-            const state = if (zone == .external) p.external.state else p.internal.state;
-            if (std.mem.eql(u8, state, "done") or std.mem.eql(u8, state, "failed")) return p;
-            if (p.drops == 0 and clock.nowMs() - t0 > 5_000) break;
-        } else break;
+    rig.say("dragging '{s}' onto the {s} zone", .{ name, @tagName(zone) });
+    try dragRow(name, probe_win, if (zone == .external) 0.3 else 0.7, 0.6);
+    var wait = rig.within(30_000);
+    while (wait.more()) {
+        const p = try probe();
+        const state = if (zone == .external) p.external.state else p.internal.state;
+        if (std.mem.eql(u8, state, "done") or std.mem.eql(u8, state, "failed")) return p;
     }
     return rig.fail("the {s} zone never finished reading the drop of {s}", .{ @tagName(zone), name });
 }
@@ -257,9 +258,8 @@ fn drags() !void {
     try holds(try std.fmt.allocPrintSentinel(rig.arena, "{s}/sub/b.txt", .{tree}, 0), "bbb\n");
     rig.say("PASS a remote directory is staged whole, nested files included", .{});
 
-    // Unreadable on the host: still listed, but its copy fails
+    // Unreadable on the host: listed, but its copy fails
     // (permanently, so no automatic retry stretches the wait).
-    if (c.chmod(rig.path("rfiles/" ++ GONE_NAME, .{}), 0) != 0) return rig.fail("chmod the unreadable file", .{});
     const none = try dragTo(GONE_NAME, .external);
     // DnD has no error channel: a provider that fails its write
     // closes the pipe, and every receiver reads an empty offer.
@@ -277,21 +277,22 @@ fn copies() !void {
     rig.say("local copy text/uri-list: {s}", .{std.mem.trimEnd(u8, own, "\r\n")});
     try inPlace(own);
     try gnomeHas(own);
-    try fetchedSoFar(3, "a local copy");
+    try fetchedSoFar(0, "a local copy");
     rig.say("PASS a local copy pastes elsewhere as its own file (CRLF URI list, GNOME, KDE)", .{});
 
     try browse(HOST ++ ":", remote);
     try copyRow(remote, CLIP_NAME, "ctrl+c");
     // Copying, and reading the path text, fetch nothing.
-    rig.pump(1500);
-    try fetchedSoFar(3, "copying a remote file, before anyone asked for files");
+    rig.pump(300);
+    rig.settle();
+    try fetchedSoFar(0, "copying a remote file, before anyone asked for files");
     const uris = try clip("text/uri-list");
     rig.say("remote copy text/uri-list: {s}", .{std.mem.trimEnd(u8, uris, "\r\n")});
     try holds(try staged(uris, CLIP_NAME), CLIP_BODY);
-    try fetchedSoFar(4, "the first read of the copy");
+    try fetchedSoFar(1, "the first read of the copy");
     // A second reader (GNOME's type) gets the same staged file.
     try gnomeHas(uris);
-    try fetchedSoFar(4, "a second read of the same copy");
+    try fetchedSoFar(1, "a second read of the same copy");
     rig.say("PASS a remote copy is fetched when a receiver reads files, once", .{});
 
     try browse("local:", local);
@@ -305,7 +306,7 @@ fn copies() !void {
     while (wait.more()) {
         if (std.mem.eql(u8, rig.read(pasted) orelse "", CLIP_BODY)) break;
     } else return rig.fail("sketerm's own paste never produced {s}", .{pasted});
-    try fetchedSoFar(4, "sketerm's own paste");
+    try fetchedSoFar(1, "sketerm's own paste");
     if (stagingDirs() != before) return rig.fail("sketerm's own paste created a staging directory", .{});
     rig.say("PASS sketerm's own paste transfers host to host and stages nothing", .{});
 
@@ -319,19 +320,20 @@ fn copies() !void {
     try holds(taken, CUT_BODY);
     // What a file manager does with a cut: take the file it was given.
     if (c.unlink(taken) != 0) return rig.fail("removing the staged copy as a mover would", .{});
-    rig.pump(2000);
-    try holds(rig.path("rfiles/" ++ CUT_NAME, .{}), CUT_BODY);
-    try fetchedSoFar(5, "the cut");
-    rig.say("PASS a remote cut pasted elsewhere hands over a copy and keeps the original", .{});
+    rig.pump(500);
+    try fetchedSoFar(2, "the cut");
 
     try copyRow(remote, BIG_NAME, "ctrl+c");
     for ([_][]const u8{ "text/uri-list", "x-special/gnome-copied-files" }) |mime| {
         const got = try clip(mime);
         if (got.len != 0) return rig.fail("a copy over the cap offered {s}: {s}", .{ mime, got });
     }
-    rig.pump(1000);
-    try fetchedSoFar(5, "a copy over the cap");
+    rig.pump(300);
+    rig.settle();
+    try fetchedSoFar(2, "a copy over the cap");
     rig.say("PASS a remote copy over the cap reaches other apps as its path only", .{});
+    try holds(rig.path("rfiles/" ++ CUT_NAME, .{}), CUT_BODY);
+    rig.say("PASS a remote cut pasted elsewhere hands over a copy and keeps the original", .{});
 }
 
 /// GNOME's type and KDE's flag announce the same files, as a copy.
@@ -480,9 +482,15 @@ fn onEditor() !void {
 /// the GUI: its control socket keeps answering promptly the whole time,
 /// and the file opens once the host answers again.
 fn hung(host: c.pid_t) !void {
+    // A look at the host mounts it.
+    try rig.tell(.{ .cmd = "browser-here", .pane = files_pane, .data = HOST ++ ":" ++ "/" });
     const mount = rig.path("sketerm/mnt/{d}/" ++ HOST, .{rig.pid});
-    if (std.mem.indexOf(u8, rig.read("/proc/mounts") orelse "", mount) == null)
-        return rig.say("SKIP the hung-mount drop stage (no FUSE mount of " ++ HOST ++ " at {s})", .{mount});
+    if (c.access("/dev/fuse", c.R_OK | c.W_OK) != 0) return rig.say("SKIP the hung-mount drop stage (no FUSE here)", .{});
+    var up = rig.within(15_000);
+    while (std.mem.indexOf(u8, rig.read("/proc/mounts") orelse "", mount) == null)
+        if (!up.more()) return rig.fail("no mount of " ++ HOST ++ " at {s}", .{mount});
+    try rig.tell(.{ .cmd = "focus", .pane = editor });
+    rig.settle();
     // A file the kernel has never looked up, so the type query must ask
     // the mount (and so the stopped host) rather than a cached entry.
     const late = try rig.file("rfiles/hung.txt", "late\n");
@@ -512,6 +520,11 @@ fn hung(host: c.pid_t) !void {
 /// A name each shell reads something else into, and one that needs no quotes.
 const ODD = "it's \\\\two $HOME! 5%\\";
 const PLAIN = "plain.txt";
+
+/// What stands in the terminal `pane`.
+fn shown(pane: u32) []const u8 {
+    return (rig.ask(struct { text: []const u8 = "" }, .{ .cmd = "get-text", .pane = pane }) orelse return "").text;
+}
 
 /// Files dropped on a local shell are typed as its own words, from another application's list and from a file view
 /// beside it, and nothing is copied into its folder.
@@ -543,14 +556,22 @@ fn onTerminal(program: []const u8, args: []const u8) !void {
         while (wait.more()) {
             _ = c.unlink(got);
             try rig.tell(.{ .cmd = "send-text", .pane = term, .data = "\x15printf '%s\\n' >got " });
-            rig.pump(300);
+            var look = rig.within(3_000);
+            while (look.more()) if (std.mem.indexOf(u8, shown(term), ">got") != null) break;
+            // fish may still add what it remembers of an earlier try.
+            rig.settle();
+            const before = shown(term);
             if (i == 0) try dropForeign(&.{ plain, odd }, 0.25) else try dragRow(ODD, rig.win, 0.25, 0.6);
-            rig.pump(1_000);
+            look = rig.within(3_000);
+            while (look.more()) if (!std.mem.eql(u8, shown(term), before)) break;
+            try rig.tell(.{ .cmd = "send-text", .pane = term, .data = "\n" });
+            look = rig.within(3_000);
+            while (look.more()) {
+                bytes = rig.read(got) orelse "";
+                if (std.mem.eql(u8, bytes, case[1])) break;
+            }
             if (c.access(try std.mem.concatWithSentinel(rig.arena, u8, &.{ here, "/" ++ PLAIN }, 0), c.F_OK) == 0)
                 return rig.fail("a file dropped on a local {s} was copied into its folder", .{shell});
-            try rig.tell(.{ .cmd = "send-text", .pane = term, .data = "\n" });
-            rig.pump(700);
-            bytes = rig.read(got) orelse "";
             if (std.mem.eql(u8, bytes, case[1])) break;
         } else return rig.fail("dropped from {s} on {s}: \"{s}\"", .{ case[0], shell, bytes });
         rig.say("PASS dropped from {s} on {s}: every byte of the names, and no copy", .{ case[0], shell });
@@ -560,7 +581,9 @@ fn onTerminal(program: []const u8, args: []const u8) !void {
     _ = try rig.tabsReach(1);
 }
 
-fn run() !void {
+/// The files here and on the host, the host's daemon, and the program with the probe's window beside it.
+/// @return the pid of the host's daemon.
+fn world() !c.pid_t {
     staging = rig.path("cache/sketerm/dnd", .{});
     local = try rig.folder("files");
     remote = try rig.folder("rfiles");
@@ -571,13 +594,10 @@ fn run() !void {
     }) |f| _ = try rig.file(try std.mem.concat(rig.arena, u8, &.{ "rfiles/", f[0] }), f[1]);
     // Sparse, just over the clipboard's fetch cap.
     if (c.truncate(rig.path("rfiles/" ++ BIG_NAME, .{}), 65 * 1024 * 1024) != 0) return rig.fail("growing the big file", .{});
+    if (c.chmod(rig.path("rfiles/" ++ GONE_NAME, .{}), 0) != 0) return rig.fail("chmod the unreadable file", .{});
 
     const host = try rig.fakeHost(&.{});
     try rig.open("1600x1000");
-    // Authoritative: the program must run THIS tree's helper, never another.
-    var web_buf: [4096]u8 = undefined;
-    const web = c.realpath(findbin.CHECKOUT_BIN, &web_buf);
-    if (web != null) _ = c.setenv("SKETERM_WEB_BIN", web, 1);
     try rig.start(.{});
     try rig.resize(1000, 700);
     try rig.tell(.{ .cmd = "dnd-probe", .data = "reset" });
@@ -588,18 +608,44 @@ fn run() !void {
     } else return rig.fail("the probe window never appeared", .{});
     rig.say("probe window {d} is up next to window {d}", .{ probe_win, rig.win });
 
-    rig.stage = "drags";
+    return host;
+}
+
+fn dragPart() !void {
+    _ = try world();
     try drags();
-    rig.stage = "copies";
+    rig.say("PASS: dragged files reach other applications as files, local and remote", .{});
+}
+
+fn copyPart() !void {
+    _ = try world();
     try copies();
-    rig.stage = "terminal drop";
+    rig.say("PASS: copied files reach other applications as files, local and remote", .{});
+}
+
+fn shellPart() !void {
+    _ = try world();
     for ([_][2][:0]const u8{ .{ "/usr/bin/bash", " --norc" }, .{ "/usr/bin/fish", " --no-config" } }) |shell|
         if (c.access(shell[0], c.X_OK) == 0) try onTerminal(shell[0], shell[1]) else rig.say("SKIP the drop on {s} (not installed)", .{shell[0]});
-    rig.stage = "web drop";
-    if (web != null) try webPage() else rig.say("SKIP the web page drop stage (" ++ findbin.CHECKOUT_BIN ++ " is not built: zig build web)", .{});
+    rig.say("PASS: files dropped on a shell are typed as its own words", .{});
+}
+
+fn webPart() !void {
+    // Authoritative: the program must run THIS tree's helper, never another.
+    var web_buf: [4096]u8 = undefined;
+    const web = c.realpath(findbin.CHECKOUT_BIN, &web_buf) orelse
+        return rig.skip(findbin.CHECKOUT_BIN ++ " is not built: zig build web");
+    _ = c.setenv("SKETERM_WEB_BIN", web, 1);
+    _ = try world();
+    try webPage();
+    rig.say("PASS: a web page receives dropped files, local and remote", .{});
+}
+
+fn editorPart() !void {
+    const host = try world();
     rig.stage = "editor drop";
     try onEditor();
     rig.stage = "hung drop";
     try hung(host);
-    rig.say("PASS: dragged and copied files reach other applications as files, local and remote", .{});
+    rig.say("PASS: files of another application open in the editor, also when their host hangs", .{});
 }
