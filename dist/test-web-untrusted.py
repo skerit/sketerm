@@ -479,17 +479,24 @@ class ProxyFixture:
 PROXY_SUFFIX = ".sk-proxy.test"
 
 
-def process_info(pid):
+def process_info(pid, argv=True):
     """Read a PID identity including start time so cleanup cannot signal a reused PID."""
     try:
-        directory = Path("/proc") / str(pid)
-        stat = (directory / "stat").read_text()
+        with open("/proc/%d/stat" % pid) as f:
+            stat = f.read()
         fields = stat[stat.rfind(")") + 2:].split()
-        argv = [os.fsdecode(arg) for arg in (directory / "cmdline").read_bytes().split(b"\0") if arg]
-        return dict(pid=pid, state=fields[0], ppid=int(fields[1]), start=fields[19], argv=argv,
+        info = dict(pid=pid, state=fields[0], ppid=int(fields[1]), start=fields[19],
                     comm=stat[stat.find("(") + 1:stat.rfind(")")])
+        if argv:
+            info["argv"] = process_argv(pid)
+        return info
     except (OSError, ValueError, IndexError):
         return None
+
+
+def process_argv(pid):
+    with open("/proc/%d/cmdline" % pid, "rb") as f:
+        return [os.fsdecode(arg) for arg in f.read().split(b"\0") if arg]
 
 
 def private_root(argv):
@@ -585,11 +592,13 @@ class MCP:
         finally:
             self.responses.put(EOFError("MCP stdout closed"))
 
-    def refresh_processes(self, include_zombies=False):
+    def refresh_processes(self, include_zombies=False, foreign=frozenset()):
+        """The processes below the server. `foreign`: PIDs that need no look; the others that are not ours are added.
+        On a machine with a thousand processes reading them all ten times a second took a whole core."""
         table = {}
-        for entry in Path("/proc").iterdir():
-            if entry.name.isdecimal():
-                info = process_info(int(entry.name))
+        for name in os.listdir("/proc"):
+            if name.isdecimal() and int(name) not in foreign:
+                info = process_info(int(name), argv=False)
                 if info:
                     table[info["pid"]] = info
         with self.proc_lock:
@@ -602,6 +611,13 @@ class MCP:
                 if more <= owned:
                     break
                 owned.update(more)
+            for pid in owned & table.keys():
+                try:
+                    table[pid]["argv"] = process_argv(pid)
+                except OSError:
+                    del table[pid]
+            if foreign:
+                foreign.update(table.keys() - owned)
             for pid in owned - {self.process.pid}:
                 if pid in table:
                     self.known[pid] = table[pid]["start"]
@@ -620,8 +636,12 @@ class MCP:
                     and (include_zombies or table[pid]["state"] != "Z")]
 
     def track(self):
+        looks = 0
         while not self.stopping.is_set():
-            self.refresh_processes()
+            if looks % 20 == 0:
+                foreign = {os.getpid()}  # all of them are read again every two seconds: a PID may be used again
+            self.refresh_processes(foreign=foreign)
+            looks += 1
             self.stopping.wait(0.1)
 
     def rpc(self, method, params):
