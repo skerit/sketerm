@@ -25098,7 +25098,8 @@ is `zig fmt`-clean under 0.16.
 
 - How often a busy tab's glow is drawn is a setting now (`tab_glow_fps`, 5 to 60, default 30). The
   glow goes by the clock, so 15 is less smooth but not slower, and a changing title no longer moves
-  it in between. Numbers typed in Preferences count at last.
+  it in between. Numbers typed in Preferences count at last, and a field that is only clicked keeps
+  its exact value.
 - Drawing the glow from pictures kept on the graphics card was tried and left out: it saved 18% of
   the main thread at best, because GTK's own frame is most of the cost. Changing titles, and the
   frame of the user's theme around a window that is not maximised, cost more than the glow.
