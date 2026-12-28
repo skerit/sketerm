@@ -24327,7 +24327,7 @@ is `zig fmt`-clean under 0.16.
   key did anything until a click.
 - Browser in a container: Chromium keeps its shared memory in /dev/shm, which Docker gives 64 MB,
   and a page of large pictures needs up to 595. The helper sees a small one and uses the temporary
-  directory. It reaches containers with the next headless release; until then `--shm-size=1g`.
+  directory. The headless release 0.2.6 has it; an older one needs `--shm-size=1g`.
 - Key labels start with Ctrl everywhere (Ctrl+Shift+T), where GTK writes Shift first.
 - The location bar names another computer once, in colour, and starts the path at "/"; the name used
   to be the path's first segment too, cut off when the path scrolled. The bar, the tabs, the title
