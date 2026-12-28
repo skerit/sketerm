@@ -25054,3 +25054,9 @@ is `zig fmt`-clean under 0.16.
   five of them.
 - A few files are synced through what wrote them, so that another program cannot hear the error
   first. A new cut onto the same names is a new job, and still trusts what it reads.
+- The words say to mount the disk anew before the copies are looked at: until then they come from
+  memory and look right. exFAT can also lose names without telling the job, so the folders of the
+  copy are listed once before anything is deleted there.
+- The daemon stopped answering at about a thousand kept file jobs: each had a place in `poll`, which
+  takes no more than files may be open. A job that ended has none now, the daemon may open as many
+  files as the system lets it, and a `poll` that fails is asked in parts.
