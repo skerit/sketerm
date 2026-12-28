@@ -332,6 +332,7 @@ class Round:
         self.waiting, self.running, self.done = [], [], []
         self.failed, self.notes = {}, []
         self.change, self.untouched = None, 0
+        self.built = {}  # program: after how many seconds
         self.skips = {}
         self.times = json.loads((MEMORY / "times.json").read_text()) if (MEMORY / "times.json").exists() else {}
         self.began = time.monotonic()
@@ -393,6 +394,7 @@ class Round:
     def look_at_build(self):
         fresh = set(os.listdir(OUT / "ready")) - self.ready
         for name in sorted(fresh):
+            self.built[name] = self.clock()
             if name in CHECKS:
                 say(f"ok   {self.clock():5.0f} s  compiles: {name}")
                 self.done.append(name)
@@ -603,7 +605,8 @@ class Round:
             if "build" not in self.failed and not any(n.startswith(asked.removeprefix("smoke-")) for n in [*self.done, *self.failed]):
                 self.failed[asked] = "no part is called so (--list says which there are)"
         slowest = sorted(self.finished, key=lambda p: -p.seconds)
-        say("\nthe slowest parts:  seconds  processor  memory")
+        say("\nbuilt after: " + ", ".join(f"{name} {at:.0f} s" for name, at in sorted(self.built.items(), key=lambda x: x[1])))
+        say("the slowest parts:  seconds  processor  memory")
         for p in slowest[:10]:
             say(f"  {p.name:28}{p.seconds:5.0f} s {p.cpu:7.0f} s {p.peak:6} MB")
         with open(OUT / "times.tsv", "w") as f:
