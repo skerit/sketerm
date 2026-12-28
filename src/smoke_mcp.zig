@@ -9555,6 +9555,19 @@ const FetchHttp = struct {
         return span;
     }
 
+    /// The last page of one of the two concurrent calls (`/slow/m0-3`,
+    /// `/slow/m1-3`) is not answered before a page of the other call was
+    /// asked for: its call cannot end first, however slowly a tab starts.
+    fn otherCallWaits(path: []const u8) bool {
+        const other = if (std.mem.eql(u8, path, "/slow/m0-3"))
+            "/slow/m1-"
+        else if (std.mem.eql(u8, path, "/slow/m1-3"))
+            "/slow/m0-"
+        else
+            return false;
+        return slowSpan(other)[0] == std.math.maxInt(i64);
+    }
+
     fn dumpSlowLog() void {
         const n = @min(slow_log_n.load(.acquire), slow_log.len);
         for (slow_log[0..n]) |e| {
@@ -9611,13 +9624,14 @@ const FetchHttp = struct {
         if (std.mem.startsWith(u8, path, "/slow/")) {
             const slot = slow_log_n.fetchAdd(1, .acq_rel);
             if (slot < slow_log.len) {
+                // The path last: `otherCallWaits` looks for it.
+                slow_log[slot].start = nowMs();
                 const n = @min(path.len, 23);
                 @memcpy(slow_log[slot].path[0..n], path[0..n]);
-                slow_log[slot].start = nowMs();
             }
             _ = c.usleep(300_000);
             const until = nowMs() + 15_000;
-            while (hold.load(.acquire) and nowMs() < until) _ = c.usleep(5_000);
+            while ((hold.load(.acquire) or otherCallWaits(path)) and nowMs() < until) _ = c.usleep(5_000);
             if (slot < slow_log.len) slow_log[slot].end = nowMs();
             var body_buf: [256]u8 = undefined;
             const body = std.fmt.bufPrint(&body_buf, "<!doctype html><html><head><title>slow</title></head><body><p>SLOW-PAGE {s}</p></body></html>", .{path[6..]}) catch return;
@@ -9945,10 +9959,11 @@ fn webFetchStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const
         if (capInt(o, "max_tabs") != 3) fail("wf: a concurrent call does not report the cap");
     }
     // One may find every tab taken and wait for the first that is free, but
-    // not until the other call is done.
+    // not until the other call is done (`otherCallWaits` keeps that one from
+    // ending for 15 s).
     const of0 = FetchHttp.slowSpan("/slow/m0-");
     const of1 = FetchHttp.slowSpan("/slow/m1-");
-    if (of0[0] >= of1[1] or of1[0] >= of0[1]) {
+    if (of0[0] > of1[1] or of1[0] > of0[1]) {
         FetchHttp.dumpSlowLog();
         fail("wf: a concurrent call waited for the other one to finish");
     }
