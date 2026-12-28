@@ -1314,6 +1314,8 @@ fn waitInput(input_fd: c_int, input: *std.ArrayList(u8), allocator: std.mem.Allo
     pfds[0] = .{ .fd = input_fd, .events = c.POLLIN, .revents = 0 };
     var n = 1 + mcp_agent.pollFds(pfds[1..]);
     n += mcp_peer.pollFds(pfds[n..]);
+    // Only while a `service` below reads them all (`pumpEngines`).
+    if (mcp_webfetch.active() or mcp_webjobs.active()) n += @import("mcp_web.zig").pollFds(pfds[n..]);
     const now = clock.nowMs();
     const due = minDue(minDue(minDue(minDue(mcp_agent.dueInMs(now), @import("mcp_web.zig").idleDueInMs(now)), mcp_webfetch.dueInMs(now)), mcp_webjobs.dueInMs(now)), mcp_peer.dueInMs(now));
     const timeout: c_int = if (due) |d| @intCast(std.math.clamp(d, 0, 1000)) else -1;

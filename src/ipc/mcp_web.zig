@@ -35,6 +35,7 @@
 //!   the page ORIGIN and says what the content is.
 
 const std = @import("std");
+const libc = @import("../c.zig").c;
 const repeat = @import("../util/repeat.zig").repeat;
 const reflect = @import("../util/reflect.zig");
 const diagnostic = @import("../web/diagnostic.zig");
@@ -379,6 +380,18 @@ fn idleOfView(e: *webdrive.Engine, v: *const webdrive.View, now: i64) webtabs.Id
 /// server loop calls it before stepping deferred web calls.
 pub fn pumpEngines() void {
     for (g_engines.items) |re| re.engine.pumpOnce(0);
+}
+
+/// The headless helpers' sockets, for the server loop to wake on while a
+/// deferred call waits for one of them.
+pub fn pollFds(out: []libc.struct_pollfd) usize {
+    var n: usize = 0;
+    for (g_engines.items) |re| {
+        if (re.engine.fd < 0 or n >= out.len) continue;
+        out[n] = .{ .fd = re.engine.fd, .events = libc.POLLIN, .revents = 0 };
+        n += 1;
+    }
+    return n;
 }
 
 /// A deferred call is still working on `handle`: its tab is in use, not
@@ -5953,7 +5966,8 @@ pub const Pending = struct {
         return self.drv.headless.tabEnded(tab);
     }
 
-    /// How long until the next step has something to do.
+    /// How long until the next step has something to do. An outstanding
+    /// flight is looked at on every step: the helper's answer ends the wait.
     pub fn pollMs(self: *const Pending) u32 {
         const due = switch (self.run) {
             inline else => |r| r.due,
@@ -6075,7 +6089,7 @@ const OpenRun = struct {
     flight: ?OpFlight = null,
 
     fn step(self: *OpenRun, drv: Driver, arena: std.mem.Allocator) !?[]const u8 {
-        if (drv.now() < self.due) return null;
+        if (self.flight == null and drv.now() < self.due) return null;
         switch (self.phase) {
             .settle => {
                 const look = try self.settleOnce(drv.endingAt(self.deadline), arena);
@@ -6307,7 +6321,7 @@ const NavigateRun = struct {
     flight: ?OpFlight = null,
 
     fn step(self: *NavigateRun, drv: Driver, arena: std.mem.Allocator) !?[]const u8 {
-        if (drv.now() < self.due) return null;
+        if (self.flight == null and drv.now() < self.due) return null;
         switch (self.phase) {
             .settle => {
                 const at = drv.endingAt(self.deadline);
@@ -6510,7 +6524,7 @@ const WaitRun = struct {
     due: i64 = 0,
 
     fn step(self: *WaitRun, drv: Driver, arena: std.mem.Allocator) !?[]const u8 {
-        if (drv.now() < self.due) return null;
+        if (self.probe.flight == null and drv.now() < self.due) return null;
         const o = (try self.probe.step(arena)) orelse blk: {
             if (drv.now() < self.probe.deadline) {
                 self.due = drv.now() + self.probe.pollMs();
@@ -6580,7 +6594,6 @@ const EvalRun = struct {
     due: i64 = 0,
 
     fn step(self: *EvalRun, drv: Driver, arena: std.mem.Allocator) !?[]const u8 {
-        if (drv.now() < self.due) return null;
         const answer = (try self.flight.poll(arena)) orelse {
             self.due = drv.now() + POLL_MS;
             return null;

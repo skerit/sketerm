@@ -275,7 +275,8 @@ pub fn service() void {
     defer scratch_state.deinit();
     const scratch = scratch_state.allocator();
     const e_opt = web.headlessEngine();
-    if (e_opt) |e| e.pumpOnce(0);
+    // Every helper: the server loop wakes on all their sockets meanwhile.
+    web.pumpEngines();
     for (g_jobs.items) |job| {
         for (job.items) |*it| {
             const e = e_opt orelse {
