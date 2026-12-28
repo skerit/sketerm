@@ -12283,21 +12283,23 @@ fn runPaceStages(cl: *Client) void {
     {
         cl.navigate(static_page);
         cl.waitStill(500, "stage 20 idle: a static page never stopped painting");
-        // The engine draws such a page whole once more, about four seconds
-        // after it came, and a full machine lets the rig ask less often. A
-        // page that paints for the asking has no stretch without a paint.
-        const give_up = nowMs() + patience.wait(20_000);
-        while (true) {
-            const quiet = cl.drive(1500, 120);
-            std.debug.print(
-                "smoke-web: MEASURED static page: {d} old-client frame_requests, {d} paints over {d} ms\n",
-                .{ quiet.requests, quiet.paints, quiet.ms },
-            );
-            if (quiet.requests >= 100 and quiet.paints == 0) break;
-            if (nowMs() < give_up) continue;
-            if (quiet.paints != 0) fail("stage 20 idle: a static page painted while nothing changed");
-            fail("stage 20 idle: the rig did not actually send the old client's requests");
+        // Paints are counted, not the silence between them: a full machine
+        // makes both the asking and the paints slower, never more. The engine
+        // draws such a page whole once more, about four seconds after it came.
+        const began = nowMs();
+        var requests: u32 = 0;
+        var paints: u32 = 0;
+        while (requests < 300 or nowMs() - began < 5_000) {
+            const some = cl.drive(500, 120);
+            requests += some.requests;
+            paints += some.paints;
+            if (nowMs() - began > patience.wait(10_000)) fail("stage 20 idle: the rig did not actually send the old client's requests");
         }
+        std.debug.print(
+            "smoke-web: MEASURED static page: {d} old-client frame_requests, {d} paints over {d} ms\n",
+            .{ requests, paints, nowMs() - began },
+        );
+        if (paints > 1) fail("stage 20 idle: a static page painted while nothing changed");
         if (cl.fd < 0) fail("stage 20 idle: an old client's frame_request cost it the connection");
         // Left alone, the helper's own loop sleeps until the engine or a
         // client has something for it, instead of looking 200 times a second.
@@ -12323,6 +12325,8 @@ fn runPaceStages(cl: *Client) void {
         cl.send(proto.InputFocus{ .view = view_id, .focused = 1 });
         // Three clicks in a row: on a full machine one of them may be late,
         // and one paint that a slow timer brought may be early by chance.
+        // Nothing here can be counted instead of timed, so a paint that is
+        // late now and then still passes; one that is always late does not.
         const give_up = nowMs() + patience.wait(20_000);
         var quick: u32 = 0;
         while (quick < 3) {
