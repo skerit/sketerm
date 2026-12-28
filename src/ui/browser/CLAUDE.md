@@ -469,7 +469,10 @@ Gotchas that bite:
 - **One press drags files or draws the rubber band, never both** (`selection.onBandBegin`). GTK's
   band begins with the first motion and its drag source after a tenth of a second, so on a file the
   band is refused, and the refused gesture is reset when the drag begins (`dropBand`), or it
-  swallows the next press.
+  swallows the next press. A tile is as high as what it shows, so that the space below it is blank;
+  only while a band is drawn it fills its row (`onGridBandUpdate`), as GtkFlowBox selects no tile
+  that the pointer goes past below. The part `FILES_ICONS` tests bands too, but no whole run has it:
+  `SKETERM_SMOKE_E2E_FILES_ICONS_ONLY=1`.
 - **A folder of the address bar has the menu of a listed folder** (`menu.showBarMenu`,
   `MenuCtx.bar`), but it is no row and never selected: a verb takes its path from the context, puts
   things into `ctx.into()`, and asks the computer (`props.askFolder`) for what a listing would know.

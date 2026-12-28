@@ -185,6 +185,35 @@ fn onBandBegin(gesture: *c.GtkGestureDrag, x: f64, y: f64, user: ?*anyopaque) ca
     if (on_file) _ = c.gtk_gesture_set_state(@ptrCast(gesture), c.GTK_EVENT_SEQUENCE_DENIED);
 }
 
+/// The band of a grid selects from the first tile the pointer came over to the
+/// last. In a few files with blank space below them it can go past most of them
+/// without touching one, so while it is drawn each tile is as high as its row.
+fn onGridBandUpdate(gesture: *c.GtkGestureDrag, _: f64, _: f64, _: ?*anyopaque) callconv(.c) void {
+    const sequence = c.gtk_gesture_get_last_updated_sequence(@ptrCast(gesture));
+    if (c.gtk_gesture_get_sequence_state(@ptrCast(gesture), sequence) != c.GTK_EVENT_SEQUENCE_CLAIMED) return;
+    const grid = c.gtk_event_controller_get_widget(@ptrCast(gesture)) orelse return;
+    if (tilesFill(grid)) return;
+    var natural: c_int = 0;
+    c.gtk_widget_measure(grid, c.GTK_ORIENTATION_VERTICAL, c.gtk_widget_get_width(grid), null, &natural, null, null);
+    // Rows are no higher than their tiles once the grid scrolls.
+    if (natural < c.gtk_widget_get_height(grid)) alignTiles(grid, c.GTK_ALIGN_FILL);
+}
+
+fn onGridBandEnd(gesture: *c.GtkGestureDrag, _: f64, _: f64, _: ?*anyopaque) callconv(.c) void {
+    const grid = c.gtk_event_controller_get_widget(@ptrCast(gesture)) orelse return;
+    if (tilesFill(grid)) alignTiles(grid, c.GTK_ALIGN_START);
+}
+
+fn tilesFill(grid: *c.GtkWidget) bool {
+    const first = c.gtk_widget_get_first_child(grid) orelse return false;
+    return c.gtk_widget_get_valign(first) == c.GTK_ALIGN_FILL;
+}
+
+fn alignTiles(grid: *c.GtkWidget, how: c.GtkAlign) void {
+    var tile = c.gtk_widget_get_first_child(grid);
+    while (tile) |w| : (tile = c.gtk_widget_get_next_sibling(w)) c.gtk_widget_set_valign(w, how);
+}
+
 /// Forget the press of a file drag that begins: its release goes to the drop,
 /// so the gesture that `onBandBegin` refused never heard of it and took the
 /// next press, on blank space, for the same one.
@@ -225,8 +254,13 @@ pub fn installSelectionGestures(self: *BrowserView, tab: *BTab, widget: *c.GtkWi
     c.gtk_event_controller_set_propagation_phase(@ptrCast(keys), c.GTK_PHASE_CAPTURE);
     _ = c.g_signal_connect_data(keys, "key-pressed", @ptrCast(&onSelectionKey), @ptrCast(tab), null, c.G_CONNECT_DEFAULT);
     c.gtk_widget_add_controller(widget, @ptrCast(keys));
-    if (bandGesture(tab, grid)) |band|
+    if (bandGesture(tab, grid)) |band| {
         _ = c.g_signal_connect_data(band, "drag-begin", @ptrCast(&onBandBegin), @ptrCast(tab), null, c.G_CONNECT_DEFAULT);
+        if (grid) {
+            _ = c.g_signal_connect_data(band, "drag-update", @ptrCast(&onGridBandUpdate), null, null, c.G_CONNECT_DEFAULT);
+            _ = c.g_signal_connect_data(band, "drag-end", @ptrCast(&onGridBandEnd), null, null, c.G_CONNECT_DEFAULT);
+        }
+    }
 }
 
 fn onSelectionReleased(_: *c.GtkGestureClick, _: c_int, _: f64, _: f64, user: ?*anyopaque) callconv(.c) void {

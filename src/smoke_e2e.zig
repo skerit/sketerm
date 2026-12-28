@@ -10390,6 +10390,7 @@ fn filesDragStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const 
     const files = child.files;
     if (files.row("ANVIL.txt", 40_000) == null) return "files drag: the listing never rendered";
     const win = app.winById(child.win) orelse return "files drag: window vanished";
+    const w: f64 = @floatFromInt(win.w);
     const h: f64 = @floatFromInt(win.h);
 
     const Held = struct {
@@ -10439,6 +10440,11 @@ fn filesDragStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const 
         app.dragWhile(child.win, third.x + 20, h * 0.85, third.x, third.y - 2, 1, &held, Held.look) catch return "files drag: the band failed";
         if (!(held.band orelse false)) return "files drag: a press on blank space drew no rubber band";
         if (!files.selects(names[2], 10_000)) return "files drag: the band did not select what it is over";
+        if (round == 1) {
+            // Past the tiles on the right and up to the first one: all that the rectangle holds.
+            app.dragWhile(child.win, w - 40, h * 0.85, first.x, first.y, 1, &held, Held.look) catch return "files drag: the second band failed";
+            for (names) |name| if (!files.selects(name, 10_000)) return "files drag: a band did not select what it went past";
+        }
 
         app.click(child.win, first.x, first.y, 1) catch return "files drag: click failed";
         if (!files.selectedIs(names[0], 10_000)) return "files drag: a click did not select its file alone again";
