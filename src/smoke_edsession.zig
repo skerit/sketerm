@@ -349,6 +349,22 @@ fn filesMoved(want: session.State) !void {
     try same(want, now, "files that moved on");
     if (!kept(find(now, "note-30.md").?.text, CHANGE)) return rig.fail("the unsaved change is lost", .{});
     if (!holds(note(30), "another program")) return rig.fail("the file on disk was overwritten", .{});
+    try titleHas("*Untitled");
+    // The file is read when its tab is shown, and the tab outlives that.
+    try press(LIST_KEY[1]);
+    const list = try rig.popup("the list of documents");
+    // Enter comes at once, as from a quick hand: it means what was typed.
+    try rig.app.typeText(list, "note-07");
+    try rig.app.pressKey(list, "Return");
+    try titleHas("note-07.md");
+    _ = try saved("the tab of a missing file in front", {}, struct {
+        fn ok(_: void, s: session.State) bool {
+            for (s.halves) |h| if (std.mem.endsWith(u8, h.files[@intCast(h.active)].spec, "note-07.md")) return true;
+            return false;
+        }
+    }.ok);
+    try press("ctrl+Tab");
+    try titleHas("*Untitled");
     rig.say("a missing file keeps its tab, a changed one both texts", .{});
 }
 

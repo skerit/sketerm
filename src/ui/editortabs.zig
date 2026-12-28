@@ -288,7 +288,9 @@ const List = struct {
         self.fill(view);
         c.gtk_list_box_set_filter_func(self.box, @ptrCast(&filterRow), @ptrCast(self), null);
         _ = c.g_signal_connect_data(self.box, "row-activated", @ptrCast(&onRow), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
-        _ = c.g_signal_connect_data(search, "search-changed", @ptrCast(&onSearch), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
+        // "changed", not the delayed "search-changed": Enter acts on the list
+        // and may come before that one.
+        _ = c.g_signal_connect_data(search, "changed", @ptrCast(&onSearch), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
         _ = c.g_signal_connect_data(search, "stop-search", @ptrCast(&onStop), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
         _ = c.g_signal_connect_data(search, "activate", @ptrCast(&onEnter), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
         const keys = c.gtk_event_controller_key_new();
@@ -430,7 +432,7 @@ const List = struct {
         return @intFromBool(self.entries.items[@intCast(i)].shown);
     }
 
-    fn onSearch(_: *c.GtkSearchEntry, user: ?*anyopaque) callconv(.c) void {
+    fn onSearch(_: *c.GtkEditable, user: ?*anyopaque) callconv(.c) void {
         const self = cast.userData(List, user);
         var buf: [256]u8 = undefined;
         const typed = cast.editableText(self.search);
