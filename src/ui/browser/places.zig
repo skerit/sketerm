@@ -1440,6 +1440,8 @@ pub const PlacesReport = struct {
     /// The toast on screen, "" when there is none.
     toast: []const u8 = "",
     path: []const u8,
+    /// How many operations Ctrl+Z can take back.
+    undos: usize = 0,
     rows: []PlaceGeometry,
 };
 
@@ -1456,6 +1458,7 @@ pub fn placesReport(self: *BrowserView, out: []PlaceGeometry) PlacesReport {
     var rep: PlacesReport = .{
         .status = std.mem.span(@as([*:0]const u8, @ptrCast(c.gtk_label_get_text(self.status_label)))),
         .path = if (self.currentTab()) |tab| tab.root.path else "",
+        .undos = self.undo_stack.items.len,
         .rows = out[0..0],
     };
     if (self.ownerWindow()) |win| {

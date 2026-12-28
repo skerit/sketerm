@@ -136,6 +136,8 @@ pub const Info = struct {
     /// nobody looked at must not be.
     documents: usize = 0,
     documents_read: usize = 0,
+    /// Of `documents`, those with text their file does not have.
+    documents_unsaved: usize = 0,
 };
 
 /// The active tab's language facts; `data` is an optional byte offset
@@ -158,7 +160,10 @@ pub fn inspect(view: *EditorView, data: ?[]const u8) ?Info {
         .comment_close = if (tokens) |t| t.close else "",
     };
     info.documents = view.tabs.items.len;
-    for (view.tabs.items) |t| info.documents_read += @intFromBool(!t.file.unloaded);
+    for (view.tabs.items) |t| {
+        info.documents_read += @intFromBool(!t.file.unloaded);
+        info.documents_unsaved += @intFromBool(t.isDirty());
+    }
     info.status = view.status_text[0..view.status_text_len];
     const off_text = data orelse return info;
     const offset = std.fmt.parseInt(usize, std.mem.trim(u8, off_text, " "), 10) catch return info;

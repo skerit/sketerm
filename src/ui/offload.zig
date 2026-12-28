@@ -3,17 +3,27 @@
 const std = @import("std");
 const c = @import("../c.zig").c;
 const cast = @import("../util/cast.zig");
+const env = @import("../util/env.zig");
 
 // GTK can request one callback per toplevel paint on a rejected subsurface
 // without receiving its completion. Retire that surface well before the
 // accumulated delete_id replies could fill a compositor's outgoing queue.
 pub const FRAME_BUDGET: i64 = 128;
 
+/// 0 = not asked for yet.
+var budget: i64 = 0;
+
+/// `FRAME_BUDGET`, or what a test rig wants so as not to draw as many.
+fn frameBudget() i64 {
+    if (budget == 0) budget = @max(1, std.fmt.parseInt(i64, env.nonEmpty("SKETERM_OFFLOAD_FRAMES") orelse "", 10) catch FRAME_BUDGET);
+    return budget;
+}
+
 const Age = struct {
     born: i64 = 0,
 
     fn due(self: Age, frame: i64) bool {
-        return frame >= self.born and frame - self.born >= FRAME_BUDGET;
+        return frame >= self.born and frame - self.born >= frameBudget();
     }
 };
 
@@ -135,6 +145,7 @@ pub const Guard = struct {
 };
 
 test "offload age counts toplevel paints, not elapsed time or pane renders" {
+    try std.testing.expectEqual(FRAME_BUDGET, frameBudget());
     const age: Age = .{ .born = 20 };
     try std.testing.expect(!age.due(20));
     try std.testing.expect(!age.due(20 + FRAME_BUDGET - 1));

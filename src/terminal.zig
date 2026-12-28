@@ -36,6 +36,14 @@ const HOST_LIST_TIMEOUT_MS: i64 = 15_000;
 /// Redials of a dropped mux session: 1 s doubling to 30 s.
 const RECONNECT = Backoff{ .min_ms = 1000, .max_ms = 30_000 };
 
+/// `RECONNECT`, or with the first wait a rig asked for in
+/// `SKETERM_RECONNECT_MS`: one that watches several tries has no other use for them.
+fn reconnectWaits() Backoff {
+    var waits = RECONNECT;
+    waits.min_ms = @max(20, @import("util/env.zig").millis("SKETERM_RECONNECT_MS", waits.min_ms));
+    return waits;
+}
+
 /// A connection that is ready to replace another one looks this often whether that one is in the middle of something,
 /// and gives up after so long. A panel may take 30 s over its images.
 const UPGRADE_LOOK_MS = 50;
@@ -815,6 +823,7 @@ pub const Terminal = struct {
         const tor_socks_endpoint_owned = try allocator.dupe(u8, tor_socks_endpoint);
         errdefer allocator.free(tor_socks_endpoint_owned);
         remote.* = .{
+            .reconnect_backoff = reconnectWaits(),
             .conn = conn,
             .session = session_owned,
             .origin_name = origin_name_owned,
@@ -3860,7 +3869,7 @@ test "a terminal waits, and says so, for as long as a refused login holds it bac
 }
 
 test "reconnect backoff doubles and caps at thirty seconds" {
-    var b = RECONNECT;
+    var b = reconnectWaits();
     const expected = [_]i64{ 1000, 2000, 4000, 8000, 16_000, 30_000, 30_000 };
     for (expected) |want| try std.testing.expectEqual(want, b.fail(0));
 }

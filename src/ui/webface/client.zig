@@ -620,6 +620,7 @@ pub const Client = struct {
             var status: c_int = 0;
             if (c.waitpid(self.pid, &status, c.WNOHANG) == self.pid) {
                 self.pid = -1;
+                std.debug.print("sketerm: the browser helper ended while it started, wait status {d}\n", .{status});
                 // Two windows raced for the profile: both found no
                 // helper and forked one, and the loser's CEF refused
                 // the locked `root_cache_path`. The winner is serving

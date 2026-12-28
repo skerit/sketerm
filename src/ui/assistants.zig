@@ -8,7 +8,7 @@
 //! assistants come from the `assistants` report in the list reply of
 //! every remote per-user daemon the window already talks to (a pane's or
 //! app session's host; capability `assistants`, absent = none): polled
-//! every `HOST_POLL_MS` over that pane's own session connection
+//! every other tick over that pane's own session connection
 //! (`Terminal.requestHostList`), never a dial of its own. A
 //! remote server is keyed by the route to its instance daemon (`sshroute.watchSpec`,
 //! `route:A#key`), so two specs reaching one machine report it once,
@@ -92,8 +92,11 @@ const RESCAN_DEBOUNCE_MS: c_uint = 150;
 /// Bound on one daemon's `list` reply; past it the daemon reads as
 /// unavailable until the next tick.
 const LIST_TIMEOUT_MS: i64 = 5_000;
-/// A remote daemon's assistants report, over a session connection to it.
-const HOST_POLL_MS: i64 = 6_000;
+/// A remote daemon's assistants report, over a session connection to it,
+/// is asked for every other tick.
+fn hostPollMs() i64 {
+    return @as(i64, tickMs()) * 2;
+}
 /// A daemon without the `assistants` capability is asked again only
 /// this rarely (it may be upgraded and restarted).
 const HOST_UNSUPPORTED_MS: i64 = 120_000;
@@ -1316,7 +1319,7 @@ pub const Watcher = struct {
                 if (mergeReport(self.allocator, &self.roster, &self.win.config, h.spec, &.{})) self.refreshChip();
                 continue;
             }
-            if (term.requestHostList()) h.next_ms = now + HOST_POLL_MS;
+            if (term.requestHostList()) h.next_ms = now + hostPollMs();
         }
     }
 
@@ -1353,7 +1356,7 @@ pub const Watcher = struct {
         if (self.dead) return;
         const spec = host orelse return;
         const h = self.findHost(spec) orelse return;
-        h.next_ms = clock.nowMs() + HOST_POLL_MS;
+        h.next_ms = clock.nowMs() + hostPollMs();
         if (mergeReport(self.allocator, &self.roster, &self.win.config, spec, reports)) self.refreshChip();
     }
 
@@ -2629,6 +2632,15 @@ pub fn openForPane(win: *Window, pane: *Pane) void {
 // --- tests ------------------------------------------------------
 
 const t = std.testing;
+
+test "the roster is refreshed every 3 s and a remote host asked every 6, unless a rig says otherwise" {
+    try std.testing.expectEqual(3_000, tickMs());
+    try std.testing.expectEqual(6_000, hostPollMs());
+    _ = c.setenv("SKETERM_ASSISTANTS_TICK_MS", "20", 1);
+    defer _ = @import("../util/env.zig").unset("SKETERM_ASSISTANTS_TICK_MS");
+    try std.testing.expectEqual(50, tickMs());
+    try std.testing.expectEqual(100, hostPollMs());
+}
 
 test "session kinds derive from the daemon's facts" {
     try t.expectEqual(Kind.terminal, kindOf("s1234-1", false));
