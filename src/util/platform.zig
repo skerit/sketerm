@@ -554,6 +554,50 @@ pub fn lremovexattr(path: [*:0]const u8, name: [*:0]const u8) void {
     _ = c.removexattr(path, name, c.XATTR_NOFOLLOW);
 }
 
+var open_files_before: c.struct_rlimit = undefined;
+
+extern "c" fn pthread_atfork(prepare: ?*const fn () callconv(.c) void, parent: ?*const fn () callconv(.c) void, child: ?*const fn () callconv(.c) void) c_int;
+
+/// Let this process have as many files open as it is allowed to ask for. Every child gets the old limit back, whoever
+/// forks it: a program that uses `select` breaks above 1024 files, and others close as many as there can be.
+/// Not on macOS, where `fsserve.raiseFileLimit` does it for what watches folders.
+pub fn raiseOpenFiles() void {
+    if (!is_linux) return;
+    var limit: c.struct_rlimit = undefined;
+    if (c.getrlimit(c.RLIMIT_NOFILE, &limit) != 0 or limit.rlim_cur >= limit.rlim_max) return;
+    open_files_before = limit;
+    if (pthread_atfork(null, null, &struct {
+        fn child() callconv(.c) void {
+            _ = c.setrlimit(c.RLIMIT_NOFILE, &open_files_before);
+        }
+    }.child) != 0) return;
+    limit.rlim_cur = limit.rlim_max;
+    _ = c.setrlimit(c.RLIMIT_NOFILE, &limit);
+}
+
+test "a process that may open more files gives its children the old limit back" {
+    if (!is_linux) return error.SkipZigTest;
+    const pid = c.fork(); // the test itself keeps its limit
+    try std.testing.expect(pid >= 0);
+    if (pid == 0) {
+        var limit: c.struct_rlimit = undefined;
+        if (c.getrlimit(c.RLIMIT_NOFILE, &limit) != 0) c._exit(1);
+        limit.rlim_cur = 64;
+        if (c.setrlimit(c.RLIMIT_NOFILE, &limit) != 0) c._exit(2);
+        raiseOpenFiles();
+        var now: c.struct_rlimit = undefined;
+        if (c.getrlimit(c.RLIMIT_NOFILE, &now) != 0 or now.rlim_cur != limit.rlim_max) c._exit(3);
+        const child = c.fork();
+        if (child == 0) c._exit(if (c.getrlimit(c.RLIMIT_NOFILE, &now) == 0 and now.rlim_cur == 64) 0 else 4);
+        var st: c_int = -1;
+        _ = c.waitpid(child, &st, 0);
+        c._exit(if (st == 0) 0 else 5);
+    }
+    var st: c_int = -1;
+    try std.testing.expect(c.waitpid(pid, &st, 0) == pid);
+    try std.testing.expectEqual(@as(c_int, 0), st);
+}
+
 /// Whether `fd` is on an ordinary disk of this computer: two different (dev,
 /// ino) are two files there, and one `syncfs` puts down everything written.
 /// False when in doubt, as for a network mount, FUSE or an overlay.

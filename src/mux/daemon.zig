@@ -1896,6 +1896,38 @@ test "a closed lifetime fence stops the daemon on the next tick" {
     try t.expect(!d.running);
 }
 
+test "a daemon with more finished jobs, or slots, than it may open files still looks at the others" {
+    const t = std.testing;
+    var before: c.struct_rlimit = undefined;
+    try t.expect(c.getrlimit(c.RLIMIT_NOFILE, &before) == 0);
+    var few = before;
+    few.rlim_cur = 512;
+    try t.expect(c.setrlimit(c.RLIMIT_NOFILE, &few) == 0);
+    defer _ = c.setrlimit(c.RLIMIT_NOFILE, &before);
+    var td = try testdaemon.TestDaemon.init();
+    defer td.deinit();
+    const d = td.d;
+    for (1..602) |id| _ = Daemon.daemon_fsjobs.restoredFsJob(d, .{ .id = id, .op = "copy", .client_token = "t" }, .copy, .done) orelse return error.OutOfMemory;
+    var fds: [2]c_int = undefined;
+    try t.expect(c.pipe(&fds) == 0);
+    defer _ = c.close(fds[1]);
+    _ = c.fcntl(fds[0], c.F_SETFL, c.O_NONBLOCK);
+    const running = d.fs_jobs.items[600];
+    running.state = .running;
+    running.out_fd = fds[0];
+    const line = "{\"ev\":\"progress\",\"done\":7,\"total\":9}\n";
+    try t.expect(c.write(fds[1], line, line.len) == line.len);
+    try d.tick(0);
+    try t.expectEqual(@as(u64, 7), running.done);
+    try t.expect(!d.poll_refused);
+
+    var slots: [600]c.struct_pollfd = @splat(.{ .fd = -1, .events = c.POLLIN, .revents = 0 });
+    slots[599].fd = fds[0];
+    try t.expect(c.write(fds[1], "\n", 1) == 1);
+    try t.expect(d.pollAll(&slots, 1000));
+    try t.expect(slots[599].revents & c.POLLIN != 0 and slots[0].revents == 0);
+}
+
 test "--idle-exit retires a daemon holding nothing; 0 never does" {
     const t = std.testing;
     const d = try testdaemon.bare(.broker);
@@ -2974,6 +3006,8 @@ pub const FsJob = struct {
     restart_pending: bool = false,
     /// The record has to say so (`fsjournal.Refused`), and the helper could not write it.
     refused: bool = false,
+    /// Where `out_fd` is in the poll set of this tick.
+    poll_slot: usize = 0,
     /// copy: a killed Replace may have left a folder (`sweepCopyTrees`).
     sweep_tree: bool = false,
     recovery_attempts: u32 = 0,
@@ -3201,6 +3235,8 @@ pub const Daemon = struct {
     /// Atomic job records live beside the daemon socket and survive a
     /// daemon restart independently of any GUI client.
     fs_job_dir: []u8 = &.{},
+    /// `pollAll` said so once.
+    poll_refused: bool = false,
     fs_jobs_restored: bool = false,
     next_chan_id: u32 = 1,
     /// Language-server children whose channel died: SIGTERM was sent,
@@ -3587,9 +3623,30 @@ pub const Daemon = struct {
         return true;
     }
 
+    /// Wait for any of `fds`. When `poll` refuses them all at once, which it does with more slots than files may be
+    /// open, it is asked for some at a time: a daemon that only tried again would never answer anybody any more.
+    /// @return false when a signal came first.
+    fn pollAll(self: *Daemon, fds: []c.struct_pollfd, timeout_ms: c_int) bool {
+        if (c.poll(fds.ptr, @intCast(fds.len), timeout_ms) >= 0) return true;
+        const why = std.posix.errno(@as(c_int, -1));
+        if (why == .INTR) return false;
+        if (!self.poll_refused) log.warn("poll refused {d} slots ({s}); asking for some at a time", .{ fds.len, @tagName(why) });
+        self.poll_refused = true;
+        var ready = false;
+        var rest = fds;
+        while (rest.len > 0) {
+            const some = rest[0..@min(rest.len, 64)];
+            if (c.poll(some.ptr, @intCast(some.len), 0) > 0) ready = true;
+            rest = rest[some.len..];
+        }
+        if (!ready and timeout_ms != 0) _ = c.usleep(20_000);
+        return true;
+    }
+
     /// Run until a SHUTDOWN frame arrives or `running` is cleared.
     pub fn run(self: *Daemon) !void {
         log.init();
+        if (!self.isWorker()) platform.raiseOpenFiles();
         self.restoreFsJobs();
         // A broker replacing one that handed over (or crashed) adopts the
         // session workers it left running before serving anyone.
@@ -3844,11 +3901,13 @@ pub const Daemon = struct {
                 .revents = 0,
             });
         }
-        // File-job helper stdout pipes (-1 once exited → ignored).
-        const fsjob_base = fds.items.len;
+        // File-job helper stdout pipes. A job that ended has none and gets no
+        // slot: poll takes no more slots than files may be open, and over
+        // a thousand of these are kept.
         const n_fsjobs_built = self.fs_jobs.items.len;
         for (self.fs_jobs.items) |j| {
-            try fds.append(self.allocator, .{
+            j.poll_slot = fds.items.len;
+            if (j.out_fd >= 0) try fds.append(self.allocator, .{
                 .fd = j.out_fd,
                 .events = c.POLLIN,
                 .revents = 0,
@@ -3882,8 +3941,7 @@ pub const Daemon = struct {
         if (self.debug_jobs.items.len > 0 and (poll_timeout < 0 or poll_timeout > 250)) poll_timeout = 250;
         if (self.panel_routes.items.len > 0 and (poll_timeout < 0 or poll_timeout > 250)) poll_timeout = 250;
 
-        const pr = c.poll(fds.items.ptr, @intCast(fds.items.len), poll_timeout);
-        if (pr < 0) return; // EINTR etc — next tick retries
+        if (!self.pollAll(fds.items, poll_timeout)) return;
 
         if (self.listen_fd >= 0 and fds.items[0].revents & c.POLLIN != 0) self.acceptClient();
         if (self.control_fd >= 0 and (fds.items[control_idx].revents & (c.POLLIN | c.POLLHUP | c.POLLERR) != 0 or
@@ -4031,8 +4089,8 @@ pub const Daemon = struct {
         i = 0;
         while (i < n_fsjobs_built) : (i += 1) {
             const j = self.fs_jobs.items[i];
-            if (j.out_fd < 0) continue;
-            const re = fds.items[fsjob_base + i].revents;
+            if (j.out_fd < 0 or fds.items[j.poll_slot].fd != j.out_fd) continue;
+            const re = fds.items[j.poll_slot].revents;
             if (re & (c.POLLIN | c.POLLHUP | c.POLLERR) != 0) self.fsJobReadable(j);
         }
 

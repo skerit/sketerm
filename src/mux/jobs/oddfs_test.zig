@@ -2148,3 +2148,19 @@ test "what a copy cannot take along is named, and two names never become one fil
         \\
     );
 }
+
+test "a daemon with more finished jobs than it may open files goes on" {
+    try expect(
+        \\mkdir -p run/sketerm/fsjobs a b; echo x > a/f; i=0
+        \\while [ $i -lt 1100 ]; do i=$((i+1)); echo '{"version":5,"id":'$i',"op":"cross_copy","state":"done","src":"/a","dst":"/b","client_token":"t'$i'"}' > run/sketerm/fsjobs/$i.json; done
+        \\(ulimit -n 1024; $mux --proxy </dev/null >/dev/null 2>&1 &); until ls run/sketerm/mux-daemons/*.json >/dev/null 2>&1; do sleep .01; done
+        \\job cross_copy a/f b/f > said & n=0; until [ -s said ] || [ $n = 3000 ]; do n=$((n+1)); sleep .01; done
+        \\[ -s said ] && cat said b/f || echo no answer; ls run/sketerm/fsjobs/*/*.json | wc -l; kill -9 $(basename run/sketerm/mux-daemons/*.json .json)
+        \\
+    ,
+        \\done
+        \\x
+        \\1100
+        \\
+    );
+}
