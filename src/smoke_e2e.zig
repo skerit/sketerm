@@ -871,6 +871,9 @@ const PARTS = [_]Part{
     .{ .name = "FILES_ADDRESS", .own_windows = true, .stages = &.{
         stage(filesAddressStage, .{ .app, .rt, .wl }, "files address: a right click on a folder of the address bar made, pasted, renamed and trashed there, and both panes followed"),
     } },
+    .{ .name = "FILES_EXTRACT", .own_windows = true, .stages = &.{
+        stage(filesExtractStage, .{ .app, .rt, .wl }, "files extract: every selected archive went into one folder of its own, over nothing, and the one with a password was named"),
+    } },
     .{ .name = "FILES_REUSE", .stages = &.{
         stage(filesReuseStage, .{ .app, .sock, .rt }, "files reuse: a second file-manager tab on the same host rode the first one's connection"),
     } },
@@ -10574,6 +10577,89 @@ fn filesAddressStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []con
         return "files address: a pane still shows the folder that was thrown away";
     };
     if (!closeRenameFiles(app, child)) return "files address: the Files window did not close cleanly";
+    return null;
+}
+
+/// Extract Here takes every selected archive, each into one folder: its own single one, else one named after the archive.
+/// Nothing that is there is replaced, a file that is no archive is passed over, and an archive with a password stops none.
+fn filesExtractStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const u8, wl: [*:0]const u8) ?[]const u8 {
+    if (!@import("util/ocr.zig").available()) {
+        say("files extract: tesseract unavailable; skipping");
+        return null;
+    }
+    var dir_buf: [512:0]u8 = undefined;
+    const dir = std.fmt.bufPrintSentinel(&dir_buf, "{s}/unpack", .{rt}, 0) catch return "files extract: dir path";
+    var cmd_buf: [2048:0]u8 = undefined;
+    const seed = std.fmt.bufPrintSentinel(&cmd_buf,
+        \\mkdir -p '{s}' '{s}-src/TRIP' '{s}-src/PHOTOS' && cd '{s}-src' && D='{s}' &&
+        \\printf one > SAME.txt && bsdtar -caf "$D/LOOSE1.zip" SAME.txt &&
+        \\printf two > SAME.txt && bsdtar -caf "$D/LOOSE2.zip" SAME.txt &&
+        \\printf trip > TRIP/a.txt && printf photo > PHOTOS/p.txt &&
+        \\bsdtar -caf "$D/HOLIDAY.zip" TRIP && bsdtar -czf "$D/PHOTOS.tgz" ./PHOTOS &&
+        \\bsdtar -caf "$D/LOCKED.zip" --options zip:encryption=traditional --passphrase secret TRIP &&
+        \\printf notes > "$D/NOTES.txt"
+    , .{ dir, dir, dir, dir, dir }, 0) catch return "files extract: seed command";
+    if (sh(seed.ptr) != 0) {
+        say("files extract: bsdtar cannot make the archives; skipping");
+        return null;
+    }
+    const In = struct {
+        var buf: [600:0]u8 = undefined;
+        fn at(base: []const u8, name: []const u8) [:0]const u8 {
+            return std.fmt.bufPrintSentinel(&buf, "{s}/{s}", .{ base, name }, 0) catch unreachable;
+        }
+    };
+
+    const child = launchRenameFiles(app, dir, "unpack", "", wl) orelse return "files extract: the Files window never appeared";
+    defer if (renamefiles_pid > 0) reap(renamefiles_pid, c.SIGTERM, 3000);
+    const files = child.files;
+    const Menu = struct {
+        fn extract(a: std.mem.Allocator, ap: *appdrive.App, pane: FilesPane, name: []const u8) ?[]const u8 {
+            const row = pane.row(name, 15_000) orelse return "files extract: an archive is not listed";
+            ap.click(pane.win, row.x, row.y, 3) catch return "files extract: the right click failed";
+            const menu = waitPopup(ap, true, 15_000) orelse return "files extract: the menu never opened";
+            _ = ap.waitVisualSettle(menu, 120, 5_000, 0.1, null);
+            if (!clickOcrWordScaled(a, ap, menu, "Organize", 1, 8_000)) return "files extract: the menu has no Organize";
+            const deadline = clock.nowMs() + patience.wait(8_000);
+            const sub = while (clock.nowMs() < deadline) {
+                if (newestPopupExcept(ap, menu)) |id| break id;
+            } else return "files extract: Organize opened no submenu";
+            _ = ap.waitVisualSettle(sub, 120, 5_000, 0.1, null);
+            viewerShot(a, ap, sub, "files-extract-menu");
+            if (!clickOcrWordScaled(a, ap, sub, "Extract", 1, 8_000)) return "files extract: Organize has no Extract Here";
+            return if (waitToplevelGone(ap, menu, 10_000)) null else "files extract: the menu never closed";
+        }
+    };
+
+    if (files.row("NOTES.txt", 40_000) == null) return "files extract: the listing never rendered";
+    app.pressKey(child.win, "ctrl+a") catch return "files extract: Ctrl+A failed";
+    if (!files.selects("NOTES.txt", 10_000)) return "files extract: Ctrl+A did not select everything";
+    if (Menu.extract(allocator, app, files, "HOLIDAY.zip")) |wrong| return wrong;
+    for ([_][2][]const u8{ .{ "TRIP/a.txt", "trip" }, .{ "LOOSE1/SAME.txt", "one" }, .{ "LOOSE2/SAME.txt", "two" }, .{ "PHOTOS/p.txt", "photo" } }) |made| {
+        if (!waitFileIs(app, In.at(dir, made[0]), made[1])) {
+            viewerShot(allocator, app, child.win, "files-extract");
+            return "files extract: a selected archive was not extracted into its folder";
+        }
+    }
+    if (!files.says("LOCKED.zip", 15_000)) return "files extract: nothing named the archive that needs a password";
+    for ([_][]const u8{ "HOLIDAY", "LOCKED", "NOTES", "SAME.txt", "PHOTOS/PHOTOS", "PHOTOS (copy)" }) |name|
+        if (!waitPathState(In.at(dir, name), false, 10_000, app)) {
+            viewerShot(allocator, app, child.win, "files-extract");
+            return "files extract: something is there beside the four folders";
+        };
+    if (!files.selects("TRIP", 10_000)) return "files extract: the folder that was made is not selected";
+    viewerShot(allocator, app, child.win, "files-extract");
+
+    // Once more, and what is there by now is somebody's own.
+    if (!writeFile(In.at(dir, "PHOTOS/p.txt"), "mine")) return "files extract: rewriting a file failed";
+    const again = files.row("PHOTOS.tgz", 15_000) orelse return "files extract: no PHOTOS.tgz";
+    app.click(child.win, again.x, again.y, 1) catch return "files extract: click failed";
+    if (!files.selectedIs("PHOTOS.tgz", 10_000)) return "files extract: a click did not select its file";
+    if (Menu.extract(allocator, app, files, "PHOTOS.tgz")) |wrong| return wrong;
+    if (!waitFileIs(app, In.at(dir, "PHOTOS (copy)/p.txt"), "photo")) return "files extract: with its name taken, the folder got no free one";
+    if (!waitFileIs(app, In.at(dir, "PHOTOS/p.txt"), "mine")) return "files extract: a file that was there was replaced";
+
+    if (!closeRenameFiles(app, child)) return "files extract: the Files window did not close cleanly";
     return null;
 }
 

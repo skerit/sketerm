@@ -55,7 +55,17 @@ pub const RestoreRead = struct {
     info: []u8,
     buf: std.ArrayList(u8) = .empty,
 
+    /// To ask about after this one, each an owned path in the trash.
+    rest: std.ArrayList([]u8) = .empty,
+
+    fn wait(self: *RestoreRead, allocator: std.mem.Allocator, path: []const u8) void {
+        const owned = allocator.dupe(u8, path) catch return;
+        self.rest.append(allocator, owned) catch allocator.free(owned);
+    }
+
     pub fn destroy(self: *RestoreRead, allocator: std.mem.Allocator) void {
+        for (self.rest.items) |path| allocator.free(path);
+        self.rest.deinit(allocator);
         allocator.free(self.trashed);
         allocator.free(self.info);
         self.buf.deinit(allocator);
@@ -759,7 +769,7 @@ pub fn beginPaste(
         // It used to be a silent "nothing to paste here" for both.
         if (hostEq(src_host, tab.hc.host) and std.mem.eql(u8, src, dst)) {
             if (!cut) {
-                if (duplicateEntry(self, tab, src)) {
+                if (duplicateEntry(self, tab, src, run.batch_id)) {
                     duplicated += 1;
                 } else {
                     run.rejected += 1;
@@ -1285,7 +1295,7 @@ fn pasteOneAdmittedOn(
 
 /// Copy an entry beside itself under a free name ("x.txt" -> "x (copy).txt").
 /// Undoable like any other copy: undo moves the created path to the trash.
-pub fn duplicateEntry(self: *BrowserView, tab: *BTab, path: []const u8) bool {
+pub fn duplicateEntry(self: *BrowserView, tab: *BTab, path: []const u8, batch: u64) bool {
     const base = std.fs.path.basename(path);
     var name_buf: [512]u8 = undefined;
     const dir = std.fs.path.dirname(path) orelse "/";
@@ -1308,7 +1318,7 @@ pub fn duplicateEntry(self: *BrowserView, tab: *BTab, path: []const u8) bool {
     };
     var lbl: [128]u8 = undefined;
     const label = std.fmt.bufPrint(&lbl, "duplicate {s}", .{base}) catch "duplicate";
-    if (!self.startDaemonJobUndo(tab.hc, "copy", path, dst, label, self.makeUndo(tab.hc.host, .created, dst, "", ""), .{ .no_replace = true })) return false;
+    if (!self.startDaemonJobUndo(tab.hc, "copy", path, dst, label, self.makeUndo(tab.hc.host, .created, dst, "", ""), .{ .no_replace = true, .batch_id = batch })) return false;
     self.setStatusFmt("duplicating {s} -> {s}", .{ base, unique });
     return true;
 }
@@ -1602,32 +1612,28 @@ pub fn onEditorRenameDone(
     self.setStatusFmt("editor rename: {d} file(s) renamed", .{renamed});
 }
 
-pub fn setMountXattr(ctx: *MenuCtx, comptime attr: [:0]const u8, comptime okmsg: []const u8) void {
-    const self = ctx.view;
-    const path = ctx.path orelse return menuDone(ctx);
+pub fn setMountXattr(self: *BrowserView, path: []const u8, comptime attr: [:0]const u8, comptime okmsg: []const u8) void {
     // The pin/evict control channel is a sketerm FUSE mount's xattr, and
     // fsmount is a Linux /dev/fuse client — there is no such mount to
     // poke on macOS (whose setxattr(2) takes a different argument list
     // anyway, so the call must not even be analysed there).
     if (comptime !platform.is_linux) {
-        self.setStatusFmt("{s}: sketerm mounts are Linux-only", .{attr});
-        return menuDone(ctx);
+        return self.setStatusFmt("{s}: sketerm mounts are Linux-only", .{attr});
     }
     var z: [4300:0]u8 = undefined;
-    const pz = std.fmt.bufPrintSentinel(&z, "{s}", .{path}, 0) catch return menuDone(ctx);
+    const pz = std.fmt.bufPrintSentinel(&z, "{s}", .{path}, 0) catch return;
     if (c.setxattr(pz.ptr, attr.ptr, "1", 1, 0) != 0) {
         self.setStatusFmt("{s} failed (is this really a sketerm mount?)", .{attr});
     } else {
         self.setStatusFmt("{s}: {s}", .{ std.fs.path.basename(path), okmsg });
     }
-    menuDone(ctx);
 }
 
 /// The paths a danger verb applies to: the whole selection when the
 /// clicked row is part of a multi-selection, else just the clicked
 /// row (same rule as copyToClip). `one` is the caller's storage for
 /// the single-target case.
-fn menuTargets(ctx: *MenuCtx, one: *[1][]u8) []const []u8 {
+pub fn menuTargets(ctx: *MenuCtx, one: *[1][]u8) []const []u8 {
     const path = ctx.path orelse return &.{};
     if (ctx.tab.selected.actsOnAll(path)) return ctx.tab.selected.items;
     one[0] = path;
@@ -2582,13 +2588,17 @@ fn disposeInlineRename(ctx: *InlineRename, refocus: bool) void {
     if (left) self.refocusListingIfLost() else self.focusListing();
 }
 
-/// Fetch the .trashinfo for a trashed entry, then restore it to
+/// Fetch the .trashinfo of each trashed entry in turn, and restore it to
 /// the Path= recorded inside.
-pub fn startTrashRestore(self: *BrowserView, tab: *BTab, trashed: []const u8) void {
+pub fn startTrashRestore(self: *BrowserView, hc: *HostConn, entries: []const []const u8) void {
+    if (entries.len == 0) return;
     if (self.restore_read) |rr| {
-        rr.destroy(self.allocator);
-        self.restore_read = null;
+        // Behind those that are being asked about already.
+        if (rr.hc != hc) return self.setStatus("another restore is running");
+        for (entries) |path| rr.wait(self.allocator, path);
+        return;
     }
+    const trashed = entries[0];
     const name = std.fs.path.basename(trashed);
     const files_dir = std.fs.path.dirname(trashed) orelse return;
     const trash_root = std.fs.path.dirname(files_dir) orelse return;
@@ -2597,7 +2607,7 @@ pub fn startTrashRestore(self: *BrowserView, tab: *BTab, trashed: []const u8) vo
     const rr = self.allocator.create(RestoreRead) catch return;
     rr.* = .{
         .req = self.nextReq(),
-        .hc = tab.hc,
+        .hc = hc,
         .trashed = self.allocator.dupe(u8, trashed) catch {
             self.allocator.destroy(rr);
             return;
@@ -2608,8 +2618,9 @@ pub fn startTrashRestore(self: *BrowserView, tab: *BTab, trashed: []const u8) vo
             return;
         },
     };
+    for (entries[1..]) |path| rr.wait(self.allocator, path);
     self.restore_read = rr;
-    self.sendOp(tab.hc, .{ .req = rr.req, .op = "read", .path = rr.info, .off = @as(u64, 0), .len = @as(u64, 8192) });
+    self.sendOp(hc, .{ .req = rr.req, .op = "read", .path = rr.info, .off = @as(u64, 0), .len = @as(u64, 8192) });
 }
 
 pub fn feedRestore(self: *BrowserView, hc: *HostConn, ftype: wire.FrameType, payload: []const u8) bool {
@@ -2628,11 +2639,12 @@ pub fn feedRestore(self: *BrowserView, hc: *HostConn, ftype: wire.FrameType, pay
             const rep = rawname.read(WireReply, arena.allocator(), payload) catch return false;
             if (rep.req != rr.req) return false;
             defer {
-                rr.destroy(self.allocator);
                 self.restore_read = null;
+                startTrashRestore(self, rr.hc, rr.rest.items);
+                rr.destroy(self.allocator);
             }
             if (!rep.ok) {
-                self.setStatus("cannot read trash metadata");
+                @import("conn.zig").tell(self, "cannot read trash metadata");
                 return true;
             }
             // Parse Path= (URL-escaped) from the .trashinfo.
@@ -2647,7 +2659,7 @@ pub fn feedRestore(self: *BrowserView, hc: *HostConn, ftype: wire.FrameType, pay
                 }
             }
             const dst = orig orelse {
-                self.setStatus("trash metadata has no Path entry");
+                @import("conn.zig").tell(self, "trash metadata has no Path entry");
                 return true;
             };
             var lbl: [128]u8 = undefined;

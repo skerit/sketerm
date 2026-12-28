@@ -526,6 +526,11 @@ fn rememberRedispatch(self: *BrowserView, list: *std.ArrayList([]u8), token: []c
 
 pub fn hostDied(self: *BrowserView, hc: *HostConn) void {
     @import("diskusage.zig").hostDied(self, hc);
+    if (self.restore_read) |rr| if (rr.hc == hc) {
+        rr.destroy(self.allocator);
+        self.restore_read = null;
+        self.setStatus("connection lost, so nothing more was restored");
+    };
     var retry_after_loss: std.ArrayList(LostTransfer) = .empty;
     var redispatch_acks: std.ArrayList([]u8) = .empty;
     defer {

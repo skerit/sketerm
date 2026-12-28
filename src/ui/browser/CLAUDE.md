@@ -481,6 +481,9 @@ Gotchas that bite:
   (`mux/jobs/archive.zig` `runExtractFolder`, pattern `fsjob.ONE_FOLDER`): the archive's own single
   folder, else one named after it. `path` of the `done` event names it. The tools' `file_extract`
   sends no pattern and extracts into the folder it is given, over what is there.
+- **A row of the entry menu is about everything that is selected** (`menu.kinds`, `menu.each`,
+  `ops.menuTargets`). A verb that can only take one entry is left out for several, never done for
+  the clicked one alone.
 - **A tile gets the keyboard through `render.focusTile`.** GtkFlowBox (4.24) has a cursor of its own
   that a plain grab leaves behind and that goes on pointing at a tile that was taken out: the next
   arrow key read freed memory and crashed. `settleGridCursor` puts it right before GTK answers such

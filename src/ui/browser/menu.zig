@@ -19,8 +19,8 @@ const BrowserView = @import("view.zig").BrowserView;
 const colview = @import("colview.zig");
 const copyToClip = @import("ops.zig").copyToClip;
 const countSelected = @import("nav.zig").countSelected;
+const extract = @import("extract.zig");
 const hostEq = @import("../../filebrowser/paths.zig").hostEq;
-const isArchivePath = @import("../../filebrowser/paths.zig").isArchivePath;
 const isCastName = @import("../../filebrowser/paths.zig").isCastName;
 const isViewerName = @import("../../filebrowser/paths.zig").isViewerName;
 const isSketermMount = @import("../../filebrowser/paths.zig").isSketermMount;
@@ -28,6 +28,7 @@ const isTrashDir = @import("../../filebrowser/paths.zig").isTrashDir;
 const isTrashPath = @import("../../filebrowser/paths.zig").isTrashPath;
 const launchLocal = @import("open.zig").launchLocal;
 const launchLocalWithApp = @import("open.zig").launchLocalWithApp;
+const menuTargets = @import("ops.zig").menuTargets;
 const onMenuBatchRename = @import("prompts.zig").onMenuBatchRename;
 const onMenuDelete = @import("ops.zig").onMenuDelete;
 const onMenuSecureDelete = @import("ops.zig").onMenuSecureDelete;
@@ -79,6 +80,45 @@ pub const MenuCtx = struct {
         ctx.allocator.destroy(ctx);
     }
 };
+
+/// What a menu is about: the whole selection when the clicked entry is in one
+/// of several, else that entry alone.
+const Kinds = struct { n: usize = 0, dirs: usize = 0, archives: usize = 0 };
+
+fn kinds(ctx: *MenuCtx) Kinds {
+    var one: [1][]u8 = undefined;
+    const targets = menuTargets(ctx, &one);
+    var out: Kinds = .{ .n = targets.len };
+    for (targets) |path| {
+        out.dirs += @intFromBool(if (targets.len == 1) ctx.is_dir else entryIsDir(ctx.tab, path));
+        out.archives += @intFromBool(extract.isArchive(ctx.tab, path));
+    }
+    return out;
+}
+
+fn several(ctx: *const MenuCtx) bool {
+    return ctx.tab.selected.actsOnAll(ctx.path orelse return false);
+}
+
+/// Do `one` for every entry the menu is about. The paths are copies, as the
+/// selection they are from can change on the way.
+fn each(ctx: *MenuCtx, one: *const fn (*BrowserView, *BTab, []const u8) void) void {
+    const self = ctx.view;
+    const tab = ctx.tab;
+    var arena = std.heap.ArenaAllocator.init(self.allocator);
+    defer arena.deinit();
+    const paths = targetCopies(arena.allocator(), ctx) orelse return menuDone(ctx);
+    menuDone(ctx);
+    for (paths) |path| if (self.tabAlive(tab)) one(self, tab, path);
+}
+
+fn targetCopies(arena: std.mem.Allocator, ctx: *MenuCtx) ?[]const []const u8 {
+    var only: [1][]u8 = undefined;
+    const targets = menuTargets(ctx, &only);
+    const out = arena.alloc([]const u8, targets.len) catch return null;
+    for (targets, out) |path, *slot| slot.* = arena.dupe(u8, path) catch return null;
+    return out;
+}
 
 /// One menu row. `ctx` is the caller's heap context (the entry menu
 /// passes its MenuCtx, the tab menu its own); the popover owning it
@@ -222,24 +262,26 @@ fn popEntryMenu(
     if (!bar and tab.root.archive.len > 0) {
         // Archive members: extract-and-open is the only verb
         // (path ops would misparse member names).
-        if (ctx.path != null and !is_dir)
+        if (ctx.path != null and !is_dir and !several(ctx))
             m.item("Extract and Open", &onMenuExtractMember, ctx);
     } else if (!bar and tab.root.collection) {
         // Register rows: specs spanning hosts: navigation +
         // membership only (path verbs would misparse specs).
         if (ctx.path != null) {
-            m.item("Open in New Browser Tab", &onMenuCollectionOpen, ctx);
+            if (!several(ctx)) m.item("Open in New Browser Tab", &onMenuCollectionOpen, ctx);
             m.item("Unmark (remove from this register)", &onMenuRegisterRemove, ctx);
         }
     } else if (ctx.path != null) {
         // ── an entry's menu, Nemo's shape: open verbs, clipboard,
         // reshaping, create-new, the dangerous pair, and Properties
         // LAST (never Close Pane -- that is a background verb).
-        const tools = toolsApply(ctx, is_dir, is_local);
+        // A row that is about one entry, or one kind, is left out for others.
+        const what = kinds(ctx);
+        const tools = toolsApply(ctx, is_dir, is_local, what);
         // Everything is in it: it can go nowhere, and has no other name.
         const top = std.mem.eql(u8, ctx.path.?, "/");
         const in_view = !bar or tab.shows(ctx.path.?);
-        buildOpen(self, ctx, m, is_dir, is_local);
+        if (what.dirs == 0 or what.dirs == what.n) buildOpen(self, ctx, m, is_dir, is_local);
         const edit = m.section();
         if (!top) {
             commandLike(self, edit, .cut, &onMenuCut, ctx);
@@ -255,12 +297,12 @@ fn popEntryMenu(
         const org = m.section();
         if (!top) commandLike(self, org, .rename, &onMenuRename, ctx);
         buildCopyTo(self, ctx, org.submenu("Copy To"));
-        buildOrganize(tab, ctx, org.submenu("Organize"), is_dir);
+        buildOrganize(tab, ctx, org.submenu("Organize"), what);
         // Compress is its own top-level submenu, like Dolphin's --
         // and a submenu inside Organize would be nested one popover
         // too deep to receive clicks (classicmenu's depth limit).
-        if (!top) buildCompress(self, ctx, org.submenuIcon("Compress", .{ .name = "package-x-generic" }));
-        if (tools) buildTools(ctx, org.submenu("Tools"), is_dir, is_local);
+        if (!top and what.n == 1) buildCompress(self, ctx, org.submenuIcon("Compress", .{ .name = "package-x-generic" }));
+        if (tools) buildTools(ctx, org.submenu("Tools"), is_dir, is_local, what);
         // Exactly two selected files diff host-side (Dolphin's
         // compare verb, without shelling out to kompare).
         if (tab.selected.items.len == 2 and !is_dir)
@@ -415,7 +457,7 @@ fn buildOpen(
     } else {
         buildOpenWith(self, ctx, m);
     }
-    const has_more = (is_dir and (is_local or self.on_host_term != null)) or
+    const has_more = (is_dir and !several(ctx) and (is_local or self.on_host_term != null)) or
         (!is_dir and !is_local and self.on_host_open != null);
     if (!has_more) return;
     const p = m.submenu("Open");
@@ -434,14 +476,14 @@ const OpenAppCtx = struct {
     allocator: std.mem.Allocator,
     view: *BrowserView,
     tab: *BTab,
-    path: []u8,
+    /// The menu's, which outlives its rows.
+    menu: *MenuCtx,
     /// null = default handler.
     appid: ?[]u8,
 };
 
 fn openAppCleanup(user: ?*anyopaque) callconv(.c) void {
     const a = cast.userData(OpenAppCtx, user);
-    a.allocator.free(a.path);
     if (a.appid) |s| a.allocator.free(s);
     a.allocator.destroy(a);
 }
@@ -449,12 +491,16 @@ fn openAppCleanup(user: ?*anyopaque) callconv(.c) void {
 fn onOpenAppActivated(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
     const actx = cast.userData(OpenAppCtx, user);
     const self = actx.view;
-    if (actx.tab.hc.host != null) {
-        self.openRemoteFile(actx.tab, actx.path, if (actx.appid) |id| id else null);
-    } else if (actx.appid) |id| {
-        launchLocalWithApp(id, actx.path);
-    } else {
-        launchLocal(actx.path);
+    var arena = std.heap.ArenaAllocator.init(self.allocator);
+    defer arena.deinit();
+    for (targetCopies(arena.allocator(), actx.menu) orelse return) |path| {
+        if (actx.tab.hc.host != null) {
+            self.openRemoteFile(actx.tab, path, if (actx.appid) |id| id else null);
+        } else if (actx.appid) |id| {
+            launchLocalWithApp(id, path);
+        } else {
+            launchLocal(path);
+        }
     }
 }
 
@@ -466,16 +512,12 @@ fn addOpenAppItem(
     appid: ?[]const u8,
     app_icon: ?*c.GIcon,
 ) void {
-    const path = ctx.path orelse return;
     const actx = self.allocator.create(OpenAppCtx) catch return;
     actx.* = .{
         .allocator = self.allocator,
         .view = self,
         .tab = ctx.tab,
-        .path = self.allocator.dupe(u8, path) catch {
-            self.allocator.destroy(actx);
-            return;
-        },
+        .menu = ctx,
         .appid = if (appid) |id| (self.allocator.dupe(u8, id) catch null) else null,
     };
     m.root.own(&openAppCleanup, @ptrCast(actx));
@@ -503,11 +545,12 @@ fn buildOpenWith(self: *BrowserView, ctx: *MenuCtx, m: classicmenu.Menu) void {
     // resources, "Play in Sketerm" for a dedicated window.
     if (isViewerName(path))
         m.itemIcon("Open in Sketerm Viewer", .{ .name = "image-x-generic-symbolic" }, &onMenuViewer, ctx);
-    if (isCastName(path))
+    const many = several(ctx);
+    if (isCastName(path) and !many)
         m.itemIcon("Play in Sketerm", .{ .name = "media-playback-start-symbolic" }, &onMenuCastPlay, ctx);
     // A page renders in a web tab of this window; the picker embed has
     // no window to put one in.
-    if (!ctx.is_dir and self.ownerWindow() != null and @import("../../filebrowser/paths.zig").isWebName(path))
+    if (!many and !ctx.is_dir and self.ownerWindow() != null and @import("../../filebrowser/paths.zig").isWebName(path))
         m.itemIcon("Open in Sketerm Browser", .{ .name = "web-browser-symbolic" }, &onMenuWebBrowser, ctx);
     if (!ctx.is_dir) {
         // Three destinations, one more than the Viewer has: in the pane
@@ -516,7 +559,7 @@ fn buildOpenWith(self: *BrowserView, ctx: *MenuCtx, m: classicmenu.Menu) void {
         // stays put), or as the dedicated Sketerm Editor application
         // (own window, own taskbar entry). The first needs a pane and
         // the second a window, neither of which the picker embed has.
-        if (self.pane != null)
+        if (self.pane != null and !many)
             m.itemIcon("Edit in Sketerm Editor", .{ .name = "document-edit-symbolic" }, &onMenuEditor, ctx);
         if (self.ownerWindow() != null)
             m.itemIcon("Edit in a new Editor Tab", .{ .name = "tab-new-symbolic" }, &onMenuEditorTab, ctx);
@@ -548,10 +591,11 @@ fn buildOpenWith(self: *BrowserView, ctx: *MenuCtx, m: classicmenu.Menu) void {
         }
     }
 
+    const apps = if (ct != null) c.g_app_info_get_all_for_type(ct) else null;
+    if (many and apps == null) return;
     const ow = m.submenu("Open With");
     var count: usize = 0;
-    if (ct != null) {
-        const apps = c.g_app_info_get_all_for_type(ct);
+    if (apps != null) {
         var it = apps;
         while (it != null and count < 20) : (it = it.*.next) {
             const app: *c.GAppInfo = @ptrCast(@alignCast(it.*.data orelse continue));
@@ -560,8 +604,10 @@ fn buildOpenWith(self: *BrowserView, ctx: *MenuCtx, m: classicmenu.Menu) void {
             addOpenAppItem(self, ctx, ow, std.mem.span(nm), std.mem.span(id), c.g_app_info_get_icon(app));
             count += 1;
         }
-        if (apps != null) c.g_list_free_full(apps, @ptrCast(&c.g_object_unref));
+        c.g_list_free_full(apps, @ptrCast(&c.g_object_unref));
     }
+    // The question is about one file.
+    if (many) return;
     const tail = if (count > 0) ow.section() else ow;
     tail.item("Other Application…", &onMenuOpenWith, ctx);
 }
@@ -616,18 +662,16 @@ fn buildCopyTo(self: *BrowserView, ctx: *MenuCtx, p: classicmenu.Menu) void {
 /// The verbs that reshape an entry in place: rename variants, tags,
 /// bookmarks and the archive pair (compressing IS a reshape, and its
 /// two extract verbs only exist for archives anyway).
-fn buildOrganize(tab: *BTab, ctx: *MenuCtx, p: classicmenu.Menu, is_dir: bool) void {
+fn buildOrganize(tab: *BTab, ctx: *MenuCtx, p: classicmenu.Menu, what: Kinds) void {
     if (!std.mem.eql(u8, ctx.path.?, "/")) p.item("Duplicate", &onMenuDuplicate, ctx);
-    p.item("Tags…", &onMenuTags, ctx);
-    if (is_dir) p.item("Add Bookmark", &onMenuBookmark, ctx);
+    if (what.n == 1) p.item("Tags…", &onMenuTags, ctx);
+    if (what.dirs == what.n) p.item("Add Bookmark", &onMenuBookmark, ctx);
     if (!ctx.bar and countSelected(tab) > 1) {
         p.item("Batch Rename Selected…", &onMenuBatchRename, ctx);
         p.item("Batch Rename in $EDITOR…", &onMenuEditorRename, ctx);
     }
-    if (!is_dir and isArchivePath(ctx.path.?)) {
-        p.item("Browse Archive", &onMenuBrowseArchive, ctx);
-        p.item("Extract Here", &onMenuExtractHere, ctx);
-    }
+    if (what.archives == 1 and what.n == 1) p.item("Browse Archive", &onMenuBrowseArchive, ctx);
+    if (what.archives > 0) p.item("Extract Here", &onMenuExtractHere, ctx);
 }
 
 /// The formats bsdtar -caf can produce from the destination name.
@@ -684,28 +728,30 @@ fn buildCompress(self: *BrowserView, ctx: *MenuCtx, p: classicmenu.Menu) void {
 /// Does the Tools submenu have anything in it? Every one of its verbs
 /// is conditional, so the row is only offered when at least one
 /// applies.
-fn toolsApply(ctx: *MenuCtx, is_dir: bool, is_local: bool) bool {
+fn toolsApply(ctx: *MenuCtx, is_dir: bool, is_local: bool, what: Kinds) bool {
     const p = ctx.path orelse return false;
+    if (what.n > 1) return isTrashPath(p) or what.dirs == 0;
     if (is_dir) return true; // Calculate Size + Find Duplicates
     if (isTrashPath(p)) return true;
     return is_local and isSketermMount(p);
 }
 
-fn buildTools(ctx: *MenuCtx, p: classicmenu.Menu, is_dir: bool, is_local: bool) void {
-    if (is_dir) {
+fn buildTools(ctx: *MenuCtx, p: classicmenu.Menu, is_dir: bool, is_local: bool, what: Kinds) void {
+    if (is_dir and what.n == 1) {
         p.item("Analyze Disk Usage", &onMenuAnalyzeUsage, ctx);
         p.item("Calculate Size", &onMenuCalcSize, ctx);
         p.item("Find Duplicates Here", &onMenuFindDups, ctx);
     }
     if (isTrashPath(ctx.path.?) and !isTrashDir(ctx.path.?))
         p.item("Restore from Trash", &onMenuTrashRestoreItem, ctx);
-    if (is_local and !is_dir and isSketermMount(ctx.path.?)) {
+    if (is_local and what.dirs == 0 and isSketermMount(ctx.path.?)) {
         p.item("Pin (keep hydrated)", &onMenuPin, ctx);
         p.item("Evict Cached Data", &onMenuEvict, ctx);
     }
-    if (!is_dir) {
+    if (what.dirs == 0) {
         // TC-style split/combine; the parts land beside the file.
         if (isSplitPartName(ctx.path.?)) {
+            // Any part leads to the others.
             p.item("Combine Parts", &onMenuCombine, ctx);
         } else {
             const sizes = p.section();
@@ -726,13 +772,14 @@ fn isSplitPartName(path: []const u8) bool {
 }
 
 fn startSplit(ctx: *MenuCtx, comptime size: []const u8) void {
-    const self = ctx.view;
-    const path = ctx.path orelse return menuDone(ctx);
-    var lbl: [160]u8 = undefined;
-    const label = std.fmt.bufPrint(&lbl, "split {s}", .{std.fs.path.basename(path)}) catch "split";
-    self.startDaemonJobKind(ctx.tab.hc, "split", path, "", size, label, .{});
-    self.setStatusFmt("splitting {s} into {s} parts…", .{ std.fs.path.basename(path), size });
-    menuDone(ctx);
+    each(ctx, struct {
+        fn one(self: *BrowserView, tab: *BTab, path: []const u8) void {
+            var lbl: [160]u8 = undefined;
+            const label = std.fmt.bufPrint(&lbl, "split {s}", .{std.fs.path.basename(path)}) catch "split";
+            self.startDaemonJobKind(tab.hc, "split", path, "", size, label, .{});
+            self.setStatusFmt("splitting {s} into {s} parts…", .{ std.fs.path.basename(path), size });
+        }
+    }.one);
 }
 
 pub fn onMenuSplit10M(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
@@ -1001,9 +1048,11 @@ pub fn onMenuTerminalHere(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void 
 }
 
 pub fn onMenuOpenTab(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
-    const ctx = cast.userData(MenuCtx, user);
-    if (ctx.path) |p| _ = ctx.view.newTab(ctx.tab.hc.host, p);
-    menuDone(ctx);
+    each(cast.userData(MenuCtx, user), struct {
+        fn one(self: *BrowserView, tab: *BTab, path: []const u8) void {
+            _ = self.newTab(tab.hc.host, path);
+        }
+    }.one);
 }
 
 pub fn onMenuCopy(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
@@ -1034,9 +1083,11 @@ pub fn onMenuMoveToPeer(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
 
 pub fn onMenuCopyPath(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(MenuCtx, user);
-    const path = ctx.path orelse return menuDone(ctx);
-    clipboard.copyText(ctx.allocator, @ptrCast(@alignCast(ctx.tab.colview)), path);
-    menuDone(ctx);
+    defer menuDone(ctx);
+    var one: [1][]u8 = undefined;
+    const text = std.mem.join(ctx.allocator, "\n", menuTargets(ctx, &one)) catch return;
+    defer ctx.allocator.free(text);
+    if (text.len > 0) clipboard.copyText(ctx.allocator, @ptrCast(@alignCast(ctx.tab.colview)), text);
 }
 
 pub fn onMenuPaste(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
@@ -1052,16 +1103,13 @@ pub fn onMenuTermTab(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
 }
 
 pub fn onMenuHostOpen(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
-    const ctx = cast.userData(MenuCtx, user);
-    const self = ctx.view;
-    const path = ctx.path orelse return menuDone(ctx);
-    if (self.on_host_open) |cb| {
-        if (self.hooks_ctx) |hctx| {
-            cb(hctx, ctx.tab.hc.host orelse "", path);
+    each(cast.userData(MenuCtx, user), struct {
+        fn one(self: *BrowserView, tab: *BTab, path: []const u8) void {
+            const cb = self.on_host_open orelse return;
+            cb(self.hooks_ctx orelse return, tab.hc.host orelse "", path);
             self.setStatus("opening on host (app window forwards here)…");
         }
-    }
-    menuDone(ctx);
+    }.one);
 }
 
 pub fn onMenuOpenWith(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
@@ -1103,40 +1151,26 @@ pub fn onMenuEditor(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
 /// the browser tab it was clicked in exactly as it was. Same
 /// host-qualified spec as onMenuEditor.
 pub fn onMenuEditorTab(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
-    const ctx = cast.userData(MenuCtx, user);
-    const self = ctx.view;
-    const path = ctx.path orelse return menuDone(ctx);
-    const tab = ctx.tab;
-    // Format the spec BEFORE menuDone frees the ctx storage.
-    var spec_buf: [4300]u8 = undefined;
-    const spec = @import("../../filebrowser/paths.zig").formatSpec(&spec_buf, tab.hc.host, path);
-    var copy_buf: [4300]u8 = undefined;
-    if (spec.len > copy_buf.len) return menuDone(ctx);
-    @memcpy(copy_buf[0..spec.len], spec);
-    const copied = copy_buf[0..spec.len];
-    menuDone(ctx);
-    const win = self.ownerWindow() orelse return;
-    win.newEditorTabAt(copied) catch return;
+    each(cast.userData(MenuCtx, user), struct {
+        fn one(self: *BrowserView, tab: *BTab, path: []const u8) void {
+            var spec_buf: [4300]u8 = undefined;
+            const win = self.ownerWindow() orelse return;
+            win.newEditorTabAt(@import("../../filebrowser/paths.zig").formatSpec(&spec_buf, tab.hc.host, path)) catch {};
+        }
+    }.one);
 }
 
 /// "Edit in a Sketerm Editor Window": the dedicated editor identity,
 /// spawned as its own process the way the Viewer item does — a separate
 /// GApplication is what gives it its own window list, icon and app id.
 pub fn onMenuEditorWindow(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
-    const ctx = cast.userData(MenuCtx, user);
-    const self = ctx.view;
-    const path = ctx.path orelse return menuDone(ctx);
-    const tab = ctx.tab;
-    // Format the spec BEFORE menuDone frees the ctx storage.
-    var spec_buf: [4300]u8 = undefined;
-    const spec = @import("../../filebrowser/paths.zig").formatSpec(&spec_buf, tab.hc.host, path);
-    var copy_buf: [4300]u8 = undefined;
-    if (spec.len > copy_buf.len) return menuDone(ctx);
-    @memcpy(copy_buf[0..spec.len], spec);
-    const copied = copy_buf[0..spec.len];
-    menuDone(ctx);
-    if (!@import("../siblingapp.zig").openInEditor(copied, null, .{}))
-        self.setStatus("could not launch Sketerm Editor");
+    each(cast.userData(MenuCtx, user), struct {
+        fn one(self: *BrowserView, tab: *BTab, path: []const u8) void {
+            var spec_buf: [4300]u8 = undefined;
+            const spec = @import("../../filebrowser/paths.zig").formatSpec(&spec_buf, tab.hc.host, path);
+            if (!@import("../siblingapp.zig").openInEditor(spec, null, .{})) self.setStatus("could not launch Sketerm Editor");
+        }
+    }.one);
 }
 
 /// "Open in Sketerm Browser": a web tab of this window on the file.
@@ -1242,37 +1276,39 @@ pub fn onMenuCompare(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
 }
 
 pub fn onMenuBookmark(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
-    const ctx = cast.userData(MenuCtx, user);
-    const self = ctx.view;
-    const path = ctx.path orelse return menuDone(ctx);
-    var spec_buf: [4400]u8 = undefined;
-    const spec = if (ctx.tab.hc.host) |h|
-        std.fmt.bufPrint(&spec_buf, "{s}:{s}", .{ h, path }) catch return menuDone(ctx)
-    else
-        path;
-    self.addBookmark(spec);
-    menuDone(ctx);
+    each(cast.userData(MenuCtx, user), struct {
+        fn one(self: *BrowserView, tab: *BTab, path: []const u8) void {
+            var spec_buf: [4400]u8 = undefined;
+            const spec = if (tab.hc.host) |h|
+                std.fmt.bufPrint(&spec_buf, "{s}:{s}", .{ h, path }) catch return
+            else
+                path;
+            self.addBookmark(spec);
+        }
+    }.one);
 }
 
 pub fn onMenuPin(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
-    setMountXattr(@ptrCast(@alignCast(user.?)), "user.sketerm.pin", "pinned — hydrating in the background");
+    each(cast.userData(MenuCtx, user), struct {
+        fn one(self: *BrowserView, _: *BTab, path: []const u8) void {
+            setMountXattr(self, path, "user.sketerm.pin", "pinned — hydrating in the background");
+        }
+    }.one);
 }
 
 pub fn onMenuEvict(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
-    setMountXattr(@ptrCast(@alignCast(user.?)), "user.sketerm.evict", "cached data evicted");
+    each(cast.userData(MenuCtx, user), struct {
+        fn one(self: *BrowserView, _: *BTab, path: []const u8) void {
+            setMountXattr(self, path, "user.sketerm.evict", "cached data evicted");
+        }
+    }.one);
 }
 
 pub fn onMenuTrashRestoreItem(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(MenuCtx, user);
-    const self = ctx.view;
-    const path = ctx.path orelse return menuDone(ctx);
-    const tab = ctx.tab;
-    var pbuf: [4096]u8 = undefined;
-    if (path.len >= pbuf.len) return menuDone(ctx);
-    @memcpy(pbuf[0..path.len], path);
-    const pcopy = pbuf[0..path.len];
+    var one: [1][]u8 = undefined;
+    ctx.view.startTrashRestore(ctx.tab.hc, menuTargets(ctx, &one));
     menuDone(ctx);
-    self.startTrashRestore(tab, pcopy);
 }
 
 pub fn onMenuCalcSize(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
@@ -1325,15 +1361,11 @@ pub fn onMenuNewFromTemplate(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) vo
 
 pub fn onMenuDuplicate(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(MenuCtx, user);
-    const self = ctx.view;
-    const tab = ctx.tab;
-    const path = ctx.path orelse return menuDone(ctx);
-    var pbuf: [4096]u8 = undefined;
-    if (path.len >= pbuf.len) return menuDone(ctx);
-    @memcpy(pbuf[0..path.len], path);
-    const pcopy = pbuf[0..path.len];
+    var one: [1][]u8 = undefined;
+    // One batch: all that were made are selected at the end.
+    const batch = @import("ops.zig").newBatchId();
+    for (menuTargets(ctx, &one)) |path| _ = ctx.view.duplicateEntry(ctx.tab, path, batch);
     menuDone(ctx);
-    _ = self.duplicateEntry(tab, pcopy);
 }
 
 pub fn onMenuPasteSymlink(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
@@ -1380,6 +1412,8 @@ pub fn onMenuRename(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     const self = ctx.view;
     const tab = ctx.tab;
     const orig = ctx.path orelse return menuDone(ctx);
+    // As F2 does.
+    if (several(ctx)) return onMenuBatchRename(undefined, user);
     // Close the menu FIRST: its popdown moves focus, and a focus
     // change after the editor grabbed focus would instantly cancel
     // the inline edit.
@@ -1419,8 +1453,8 @@ pub fn onMenuExtractMember(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void
 
 pub fn onMenuExtractHere(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(MenuCtx, user);
-    const path = ctx.path orelse return menuDone(ctx);
-    @import("extract.zig").extractHere(ctx.view, ctx.tab, &.{path});
+    var one: [1][]u8 = undefined;
+    extract.extractHere(ctx.view, ctx.tab, menuTargets(ctx, &one));
     menuDone(ctx);
 }
 
