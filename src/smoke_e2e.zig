@@ -868,6 +868,9 @@ const PARTS = [_]Part{
     .{ .name = "FILES_DRAG", .own_windows = true, .stages = &.{
         stage(filesDragStage, .{ .app, .rt, .wl }, "files drag: a press on a file dragged the selection and drew no rubber band, one on blank space drew the band, as a list and as icons"),
     } },
+    .{ .name = "FILES_ADDRESS", .own_windows = true, .stages = &.{
+        stage(filesAddressStage, .{ .app, .rt, .wl }, "files address: a right click on a folder of the address bar made, pasted, renamed and trashed there, and both panes followed"),
+    } },
     .{ .name = "FILES_REUSE", .stages = &.{
         stage(filesReuseStage, .{ .app, .sock, .rt }, "files reuse: a second file-manager tab on the same host rode the first one's connection"),
     } },
@@ -10456,6 +10459,121 @@ fn filesDragStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const 
         if (c.access(File.path(&buf, dir, names[2]).ptr, c.F_OK) != 0) return "files drag: a file that was not selected went along";
     }
     if (!closeRenameFiles(app, child)) return "files drag: the Files window did not close cleanly";
+    return null;
+}
+
+/// A right click on a part of the address bar offers what the same folder offers in a listing, and acts on it, not on the
+/// folder shown or on what is selected. Panes that are in a folder that is renamed or thrown away go along.
+fn filesAddressStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const u8, wl: [*:0]const u8) ?[]const u8 {
+    if (!@import("util/ocr.zig").available()) {
+        say("files address: tesseract unavailable; skipping");
+        return null;
+    }
+    const Path = struct {
+        var buf: [600:0]u8 = undefined;
+        fn of(base: []const u8, name: []const u8) [:0]const u8 {
+            return std.fmt.bufPrintSentinel(&buf, "{s}/bar{s}", .{ base, name }, 0) catch unreachable;
+        }
+    };
+    for ([_][]const u8{ "", "/OUTER", "/OUTER/MIDDLE", "/OUTER/MIDDLE/INNER" }) |name| _ = c.mkdir(Path.of(rt, name).ptr, 0o700);
+    if (!writeFile(Path.of(rt, "/OUTER/MIDDLE/INNER/ALPHA.txt"), "a\n")) return "files address: seed create";
+
+    var inner: [600:0]u8 = undefined;
+    const start = std.fmt.bufPrintSentinel(&inner, "{s}/bar/OUTER/MIDDLE/INNER", .{rt}, 0) catch return "files address: dir path";
+    const child = launchRenameFiles(app, start, "address", "", wl) orelse return "files address: the Files window never appeared";
+    defer if (renamefiles_pid > 0) reap(renamefiles_pid, c.SIGTERM, 3000);
+    const left = child.files;
+    if (left.row("ALPHA.txt", 40_000) == null) return "files address: the listing never rendered";
+    const sock = std.mem.sliceTo(&child.files.sock, 0);
+    if (!told(allocator, sock, .{ .cmd = "action", .data = "new_browser_split" })) return "files address: no second pane";
+    const right = FilesPane.init(allocator, app, child.win, 2, sock);
+    app.resizeWindow(child.win, 1700, 800) catch return "files address: widening the window failed";
+    if (!right.folderIs("INNER", 15_000) or right.row("ALPHA.txt", 15_000) == null) return "files address: the second pane never rendered";
+
+    const Bar = struct {
+        allocator: std.mem.Allocator,
+        app: *appdrive.App,
+        files: FilesPane,
+
+        /// The menu of the folder `up` levels above the one shown.
+        fn menu(self: @This(), up: usize) ?u32 {
+            const at = self.files.folderInBar(up, 10_000) orelse return null;
+            self.app.click(self.files.win, at.x, at.y, 3) catch return null;
+            const id = waitPopup(self.app, true, 15_000) orelse return null;
+            _ = self.app.waitVisualSettle(id, 120, 5_000, 0.1, null);
+            return id;
+        }
+
+        fn pick(self: @This(), from: u32, item: []const u8) bool {
+            if (clickOcrWordScaled(self.allocator, self.app, from, item, 1, 8_000)) return true;
+            viewerShot(self.allocator, self.app, from, "files-address-menu");
+            return false;
+        }
+
+        fn sub(self: @This(), from: u32, item: []const u8) ?u32 {
+            if (!self.pick(from, item)) return null;
+            const deadline = clock.nowMs() + patience.wait(8_000);
+            while (clock.nowMs() < deadline) if (newestPopupExcept(self.app, from)) |id| {
+                _ = self.app.waitVisualSettle(id, 120, 5_000, 0.1, null);
+                return id;
+            };
+            return null;
+        }
+
+        fn answer(self: @This(), after: u32, text: []const u8) bool {
+            if (!waitToplevelGone(self.app, after, 10_000)) return false;
+            const ask = waitPopup(self.app, true, 10_000) orelse return false;
+            _ = self.app.waitVisualSettle(ask, 120, 3_000, 0.1, null);
+            self.app.pressKey(ask, "ctrl+a") catch return false;
+            self.app.typeText(ask, text) catch return false;
+            self.app.pressKey(ask, "Enter") catch return false;
+            return waitToplevelGone(self.app, ask, 10_000);
+        }
+    };
+    const bar: Bar = .{ .allocator = allocator, .app = app, .files = left };
+
+    // The file is selected and copied: neither it nor the folder shown is what the menu is about.
+    const alpha = left.row("ALPHA.txt", 10_000) orelse return "files address: no ALPHA";
+    app.click(child.win, alpha.x, alpha.y, 1) catch return "files address: click failed";
+    if (!left.selectedIs("ALPHA.txt", 10_000)) return "files address: a click did not select its file";
+    app.pressKey(child.win, "ctrl+c") catch return "files address: Ctrl+C failed";
+    left.acted();
+    var menu = bar.menu(2) orelse return "files address: a right click on a folder of the address bar opened no menu";
+    viewerShot(allocator, app, menu, "files-address-menu");
+    var more = bar.sub(menu, "Paste") orelse return "files address: the menu has no Paste";
+    if (!bar.pick(more, "Here")) return "files address: Paste has no Paste Here";
+    if (!waitPathState(Path.of(rt, "/OUTER/ALPHA.txt"), true, 15_000, app)) return "files address: Paste did not go into the folder that was clicked";
+    if (!waitToplevelGone(app, menu, 10_000)) return "files address: the menu never closed";
+
+    menu = bar.menu(2) orelse return "files address: no second menu";
+    more = bar.sub(menu, "Create") orelse return "files address: the menu has no Create New";
+    if (!bar.pick(more, "Folder")) return "files address: Create New has no New Folder";
+    if (!bar.answer(menu, "MADE")) return "files address: nothing asked for the name of the folder";
+    if (!waitPathState(Path.of(rt, "/OUTER/MADE"), true, 15_000, app)) return "files address: the folder was not made in the one that was clicked";
+
+    // Renaming the folder above the one shown takes both panes along, and so does taking it back.
+    menu = bar.menu(1) orelse return "files address: no menu on the folder above";
+    if (!bar.pick(menu, "Rename")) return "files address: the menu has no Rename";
+    if (!bar.answer(menu, "CENTRE")) return "files address: nothing asked for the new name";
+    if (!waitPathState(Path.of(rt, "/OUTER/CENTRE/INNER/ALPHA.txt"), true, 15_000, app)) return "files address: the folder above was not renamed";
+    for ([_]FilesPane{ left, right }) |pane| if (!pane.pathEnds("/CENTRE/INNER", 15_000) or pane.row("ALPHA.txt", 15_000) == null) {
+        viewerShot(allocator, app, child.win, "files-address-renamed");
+        return "files address: a pane did not go along with the folder that was renamed above it";
+    };
+    left.acted();
+    app.pressKey(child.win, "ctrl+z") catch return "files address: Ctrl+Z failed";
+    if (!waitPathState(Path.of(rt, "/OUTER/MIDDLE/INNER/ALPHA.txt"), true, 15_000, app)) return "files address: Ctrl+Z did not give the old name back";
+    for ([_]FilesPane{ left, right }) |pane| if (!pane.pathEnds("/MIDDLE/INNER", 15_000)) return "files address: a pane did not go back with the old name";
+
+    // The folder shown goes to the trash, never what is selected in it, and both show the one that held it.
+    menu = bar.menu(0) orelse return "files address: no menu on the folder shown";
+    if (!bar.pick(menu, "Trash")) return "files address: the menu has no Move to Trash";
+    if (!waitPathState(Path.of(rt, "/OUTER/MIDDLE/INNER"), false, 15_000, app)) return "files address: Move to Trash left the folder";
+    for ([_]FilesPane{ left, right }) |pane| if (!pane.pathEnds("/MIDDLE", 15_000)) {
+        viewerShot(allocator, app, child.win, "files-address-trashed");
+        return "files address: a pane still shows the folder that was thrown away";
+    };
+    if (!closeRenameFiles(app, child)) return "files address: the Files window did not close cleanly";
     return null;
 }
 

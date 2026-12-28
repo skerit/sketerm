@@ -289,6 +289,28 @@ pub fn dirWithin(dir: []const u8, path: []const u8) bool {
     return dir[path.len] == '/';
 }
 
+/// Where a view of folder `shown` belongs once `path` is called `to`, or
+/// is gone (null): the same folder below its new name, or the one that held
+/// it. Null when `shown` is not in `path`, or its new path does not fit.
+pub fn followed(buf: []u8, shown: []const u8, path: []const u8, to: ?[]const u8) ?[]const u8 {
+    if (path.len < 2 or !dirWithin(shown, path)) return null;
+    const name = to orelse return std.fmt.bufPrint(buf, "{s}", .{std.fs.path.dirname(path) orelse "/"}) catch null;
+    return std.fmt.bufPrint(buf, "{s}{s}", .{ name, shown[path.len..] }) catch null;
+}
+
+test "a view goes along with the folder it is in" {
+    const t = std.testing;
+    var buf: [32]u8 = undefined;
+    try t.expectEqualStrings("/a/new", followed(&buf, "/a/b", "/a/b", "/a/new").?);
+    try t.expectEqualStrings("/a/new/c/d", followed(&buf, "/a/b/c/d", "/a/b", "/a/new").?);
+    try t.expectEqualStrings("/a", followed(&buf, "/a/b/c", "/a/b", null).?);
+    try t.expectEqualStrings("/", followed(&buf, "/a", "/a", null).?);
+    // A longer name is another folder, and so is the one above.
+    try t.expectEqual(@as(?[]const u8, null), followed(&buf, "/a/bc", "/a/b", "/x"));
+    try t.expectEqual(@as(?[]const u8, null), followed(&buf, "/a", "/a/b", null));
+    try t.expectEqual(@as(?[]const u8, null), followed(&buf, "/a/b/c", "/a/b", "/" ++ &@as([32]u8, @splat('x'))));
+}
+
 /// The child name inside `ancestor` on the way toward `root`, or
 /// null when root is not under ancestor.
 pub fn millerNextSegment(ancestor: []const u8, root: []const u8) ?[]const u8 {

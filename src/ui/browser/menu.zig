@@ -24,6 +24,7 @@ const isArchivePath = @import("../../filebrowser/paths.zig").isArchivePath;
 const isCastName = @import("../../filebrowser/paths.zig").isCastName;
 const isViewerName = @import("../../filebrowser/paths.zig").isViewerName;
 const isSketermMount = @import("../../filebrowser/paths.zig").isSketermMount;
+const isTrashDir = @import("../../filebrowser/paths.zig").isTrashDir;
 const isTrashPath = @import("../../filebrowser/paths.zig").isTrashPath;
 const launchLocal = @import("open.zig").launchLocal;
 const launchLocalWithApp = @import("open.zig").launchLocalWithApp;
@@ -53,6 +54,9 @@ pub const MenuCtx = struct {
     path: ?[]u8,
     name: ?[]u8,
     is_dir: bool,
+    /// `path` is a part of the address bar: the folder shown or one above it,
+    /// which is no row of the listing.
+    bar: bool = false,
     popover: *c.GtkWidget,
     /// Entry-dialog mode: what Enter commits.
     mode: enum { none, rename, mkdir, tags, newfile } = .none,
@@ -62,6 +66,11 @@ pub const MenuCtx = struct {
     /// arms only for a plan that can run.
     preview: ?*c.GtkWidget = null,
     apply: ?*c.GtkWidget = null,
+
+    /// The folder that new entries and pasted ones go into.
+    pub fn into(self: *const MenuCtx) []const u8 {
+        return if (self.bar) self.path.? else self.tab.root.path;
+    }
 
     pub fn free(user: ?*anyopaque) callconv(.c) void {
         const ctx = cast.userData(MenuCtx, user);
@@ -161,6 +170,26 @@ pub fn showEntryMenu(
     name: ?[]u8,
     is_dir: bool,
 ) void {
+    popEntryMenu(self, tab, parent, x, y, path, name, is_dir, false);
+}
+
+/// The menu of `path`, the folder shown or one above it, for the address bar.
+pub fn showBarMenu(self: *BrowserView, tab: *BTab, parent: *c.GtkWidget, x: f64, y: f64, path: []const u8) void {
+    const owned = self.allocator.dupe(u8, path) catch return;
+    popEntryMenu(self, tab, parent, x, y, owned, self.allocator.dupe(u8, std.fs.path.basename(path)) catch null, true, true);
+}
+
+fn popEntryMenu(
+    self: *BrowserView,
+    tab: *BTab,
+    parent: *c.GtkWidget,
+    x: f64,
+    y: f64,
+    path: ?[]u8,
+    name: ?[]u8,
+    is_dir: bool,
+    bar: bool,
+) void {
     // Picker mode: no entry context menu at all (its verbs are file
     // operations, terminal jumps, and open flows -- none apply).
     if (self.picker) |pk| if (pk.suppress_ops) {
@@ -180,6 +209,7 @@ pub fn showEntryMenu(
         .path = path,
         .name = name,
         .is_dir = is_dir,
+        .bar = bar,
         .popover = undefined, // set right after popup, before any item can fire
     };
     const root = self.newMenu() orelse {
@@ -189,12 +219,12 @@ pub fn showEntryMenu(
     const m = root.top();
 
     const is_local = tab.hc.host == null;
-    if (tab.root.archive.len > 0) {
+    if (!bar and tab.root.archive.len > 0) {
         // Archive members: extract-and-open is the only verb
         // (path ops would misparse member names).
         if (ctx.path != null and !is_dir)
             m.item("Extract and Open", &onMenuExtractMember, ctx);
-    } else if (tab.root.collection) {
+    } else if (!bar and tab.root.collection) {
         // Register rows: specs spanning hosts: navigation +
         // membership only (path verbs would misparse specs).
         if (ctx.path != null) {
@@ -206,25 +236,30 @@ pub fn showEntryMenu(
         // reshaping, create-new, the dangerous pair, and Properties
         // LAST (never Close Pane -- that is a background verb).
         const tools = toolsApply(ctx, is_dir, is_local);
+        // Everything is in it: it can go nowhere, and has no other name.
+        const top = std.mem.eql(u8, ctx.path.?, "/");
+        const in_view = !bar or tab.shows(ctx.path.?);
         buildOpen(self, ctx, m, is_dir, is_local);
         const edit = m.section();
-        commandLike(self, edit, .cut, &onMenuCut, ctx);
-        commandLike(self, edit, .copy, &onMenuCopy, ctx);
+        if (!top) {
+            commandLike(self, edit, .cut, &onMenuCut, ctx);
+            commandLike(self, edit, .copy, &onMenuCopy, ctx);
+        }
         // The clipboard is process-wide, so this offers Paste for a
         // copy made in ANY pane -- which is what made a remote folder
         // look like it had no Paste at all.
         if (!self.clipboard().isEmpty())
             buildPaste(self, tab, ctx, edit.submenuIcon("Paste", .{ .name = "edit-paste-symbolic" }))
-        else if (@import("ops.zig").canPaste(self, tab))
+        else if (in_view and @import("ops.zig").canPaste(self, tab))
             commandLike(self, edit, .paste, &onMenuPaste, ctx);
         const org = m.section();
-        commandLike(self, org, .rename, &onMenuRename, ctx);
+        if (!top) commandLike(self, org, .rename, &onMenuRename, ctx);
         buildCopyTo(self, ctx, org.submenu("Copy To"));
         buildOrganize(tab, ctx, org.submenu("Organize"), is_dir);
         // Compress is its own top-level submenu, like Dolphin's --
         // and a submenu inside Organize would be nested one popover
         // too deep to receive clicks (classicmenu's depth limit).
-        buildCompress(self, ctx, org.submenuIcon("Compress", .{ .name = "package-x-generic" }));
+        if (!top) buildCompress(self, ctx, org.submenuIcon("Compress", .{ .name = "package-x-generic" }));
         if (tools) buildTools(ctx, org.submenu("Tools"), is_dir, is_local);
         // Exactly two selected files diff host-side (Dolphin's
         // compare verb, without shelling out to kompare).
@@ -235,8 +270,10 @@ pub fn showEntryMenu(
         const acts = m.section();
         self.appendActionItems(acts, ctx);
         const danger = m.section();
-        commandLike(self, danger, .trash, &onMenuTrash, ctx);
-        commandLike(self, danger, .delete, &onMenuDelete, ctx);
+        if (!top) {
+            commandLike(self, danger, .trash, &onMenuTrash, ctx);
+            commandLike(self, danger, .delete, &onMenuDelete, ctx);
+        }
         if (!is_dir) danger.item("Secure Delete…", &onMenuSecureDelete, ctx);
         const tail = m.section();
         if (self.undo_stack.items.len > 0) commandRow(self, tail, .undo);
@@ -295,9 +332,9 @@ fn commandRow(self: *BrowserView, m: classicmenu.Menu, cmd: Command) void {
 
 /// A context-menu row for what `cmd` does, applied to what was
 /// clicked: the command's name, icon and key with the menu's own
-/// handler.
+/// handler. No key for a part of the address bar: it acts on the listing.
 fn commandLike(self: *BrowserView, m: classicmenu.Menu, cmd: Command, cb: anytype, ctx: *MenuCtx) void {
-    const key = commands.keyLabel(self.allocator, self.ownerWindow(), cmd);
+    const key = if (ctx.bar) null else commands.keyLabel(self.allocator, self.ownerWindow(), cmd);
     defer if (key) |k| self.allocator.free(k);
     m.row(.{
         .label = cmds.label(cmd).ptr,
@@ -541,7 +578,7 @@ fn buildPasteSpecial(self: *BrowserView, tab: *BTab, ctx: *MenuCtx, p: classicme
     p.item("Paste as Symbolic Link", &onMenuPasteSymlink, ctx);
     // A hard link is offered only where it can succeed: same host,
     // same filesystem. Everywhere else the verb is simply absent.
-    if (self.hardlinkPossible(tab))
+    if (self.hardlinkPossible(tab) and std.mem.eql(u8, ctx.into(), tab.root.path))
         p.item("Paste as Hard Link", &onMenuPasteHardlink, ctx);
     p.item("Sync Here (mirror copy, resumable)", &onMenuSyncHere, ctx);
     p.item("Compare / Sync with Copied…", &onMenuCompare, ctx);
@@ -550,7 +587,7 @@ fn buildPasteSpecial(self: *BrowserView, tab: *BTab, ctx: *MenuCtx, p: classicme
 /// Everywhere the selection can be sent: the other pane, the
 /// collection, a named register, the shell.
 fn buildCopyTo(self: *BrowserView, ctx: *MenuCtx, p: classicmenu.Menu) void {
-    if (self.peerView()) |peer| {
+    if (!std.mem.eql(u8, ctx.path.?, "/")) if (self.peerView()) |peer| {
         if (peer.currentTab()) |pt| {
             var pbuf: [4300]u8 = undefined;
             var lbuf: [4400]u8 = undefined;
@@ -562,14 +599,16 @@ fn buildCopyTo(self: *BrowserView, ctx: *MenuCtx, p: classicmenu.Menu) void {
             };
             for (rows) |row| {
                 const text = std.fmt.bufPrint(&lbuf, "{s} ({s})", .{ cmds.label(row.cmd), dest }) catch continue;
-                const key = commands.keyLabel(self.allocator, null, row.cmd);
+                const key = if (ctx.bar) null else commands.keyLabel(self.allocator, null, row.cmd);
                 defer if (key) |k| self.allocator.free(k);
                 p.row(.{ .label = classicmenu.escapeLabel(text, &ebuf), .key = if (key) |k| k.ptr else null }, row.cb, ctx);
             }
         }
-    }
+    };
     p.item("Copy Path", &onMenuCopyPath, ctx);
     p.item("Add to Collection", &onMenuRegisterAdd, ctx);
+    // These two are about the selection.
+    if (ctx.bar) return;
     p.item("Mark in Register...", &onMenuRegisterAddNamed, ctx);
     p.item("Export Selection to Shell ($SK_SEL)", &onMenuExportSel, ctx);
 }
@@ -578,10 +617,10 @@ fn buildCopyTo(self: *BrowserView, ctx: *MenuCtx, p: classicmenu.Menu) void {
 /// bookmarks and the archive pair (compressing IS a reshape, and its
 /// two extract verbs only exist for archives anyway).
 fn buildOrganize(tab: *BTab, ctx: *MenuCtx, p: classicmenu.Menu, is_dir: bool) void {
-    p.item("Duplicate", &onMenuDuplicate, ctx);
+    if (!std.mem.eql(u8, ctx.path.?, "/")) p.item("Duplicate", &onMenuDuplicate, ctx);
     p.item("Tags…", &onMenuTags, ctx);
     if (is_dir) p.item("Add Bookmark", &onMenuBookmark, ctx);
-    if (countSelected(tab) > 1) {
+    if (!ctx.bar and countSelected(tab) > 1) {
         p.item("Batch Rename Selected…", &onMenuBatchRename, ctx);
         p.item("Batch Rename in $EDITOR…", &onMenuEditorRename, ctx);
     }
@@ -658,7 +697,7 @@ fn buildTools(ctx: *MenuCtx, p: classicmenu.Menu, is_dir: bool, is_local: bool) 
         p.item("Calculate Size", &onMenuCalcSize, ctx);
         p.item("Find Duplicates Here", &onMenuFindDups, ctx);
     }
-    if (isTrashPath(ctx.path.?))
+    if (isTrashPath(ctx.path.?) and !isTrashDir(ctx.path.?))
         p.item("Restore from Trash", &onMenuTrashRestoreItem, ctx);
     if (is_local and !is_dir and isSketermMount(ctx.path.?)) {
         p.item("Pin (keep hydrated)", &onMenuPin, ctx);
@@ -724,7 +763,7 @@ pub fn onMenuCombine(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
 /// submenus must not nest: a popover three surfaces deep never
 /// receives pointer input (see classicmenu's module doc).
 fn buildCreateNew(self: *BrowserView, ctx: *MenuCtx, m: classicmenu.Menu, in_submenu: bool) void {
-    const key = commands.keyLabel(self.allocator, null, .new_folder);
+    const key = if (ctx.bar) null else commands.keyLabel(self.allocator, null, .new_folder);
     defer if (key) |k| self.allocator.free(k);
     m.row(.{
         .label = if (in_submenu) "New Folder…" else cmds.label(.new_folder).ptr,
@@ -740,11 +779,11 @@ fn buildCreateNew(self: *BrowserView, ctx: *MenuCtx, m: classicmenu.Menu, in_sub
     // The listing has not landed yet (a fresh connection): the async
     // popover fills itself in when it does. Once the host has answered
     // -- even "no templates" -- there is nothing to wait for.
-    if (!templateSources(self, ctx.tab.hc, &sources))
+    if (!templateSources(self, ctx.tab.hc, &sources) and std.mem.eql(u8, ctx.into(), ctx.tab.root.path))
         docs.item(FROM_TEMPLATE_LABEL, &onMenuNewFromTemplate, ctx);
     for (sources.items) |source| {
         const t = self.allocator.create(TemplateItemCtx) catch break;
-        t.* = .{ .allocator = self.allocator, .view = self, .tab = ctx.tab, .source = self.allocator.dupe(u8, source) catch {
+        t.* = .{ .allocator = self.allocator, .menu = ctx, .source = self.allocator.dupe(u8, source) catch {
             self.allocator.destroy(t);
             break;
         } };
@@ -765,8 +804,7 @@ const MAX_INLINE_TEMPLATES = 64;
 /// Heap context for one inline template row; owned by the menu root.
 const TemplateItemCtx = struct {
     allocator: std.mem.Allocator,
-    view: *BrowserView,
-    tab: *BTab,
+    menu: *MenuCtx,
     source: []u8,
 };
 
@@ -778,7 +816,7 @@ fn templateItemCleanup(user: ?*anyopaque) callconv(.c) void {
 
 fn onTemplateItemActivated(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
     const t = cast.userData(TemplateItemCtx, user);
-    @import("templates.zig").instantiate(t.view, t.tab, t.source);
+    @import("templates.zig").instantiate(t.menu.view, t.menu.tab, t.menu.into(), t.source);
 }
 
 pub fn freeSources(allocator: std.mem.Allocator, sources: *std.ArrayList([]u8)) void {
@@ -1003,10 +1041,8 @@ pub fn onMenuCopyPath(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
 
 pub fn onMenuPaste(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(MenuCtx, user);
-    const self = ctx.view;
-    const tab = ctx.tab;
+    @import("ops.zig").pasteInto(ctx.view, ctx.tab, ctx.into());
     menuDone(ctx);
-    @import("ops.zig").pasteIntoTab(self, tab);
 }
 
 pub fn onMenuTermTab(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
@@ -1273,7 +1309,7 @@ pub fn onMenuFindDups(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
 
 pub fn onMenuNewFolder(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(MenuCtx, user);
-    ctx.view.entryDialog(ctx.tab, .mkdir, null);
+    ctx.view.entryDialog(ctx.tab, .mkdir, if (ctx.bar) ctx.path else null);
     menuDone(ctx);
 }
 
@@ -1313,13 +1349,13 @@ pub fn onMenuPasteHardlink(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void
 fn pasteAsLink(ctx: *MenuCtx, hard: bool) void {
     const self = ctx.view;
     const tab = ctx.tab;
-    menuDone(ctx);
+    defer menuDone(ctx);
     const board = self.clipboard();
     if (!hostEq(board.hostOpt(), tab.hc.host)) {
         self.setStatus("a link can only point at a path on the same host");
         return;
     }
-    for (board.items()) |src| self.linkHere(tab, src, hard);
+    for (board.items()) |src| self.linkHere(tab, ctx.into(), src, hard);
 }
 
 pub fn onMenuDiffFiles(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
@@ -1394,7 +1430,7 @@ pub fn onMenuExtractHere(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
 /// O_EXCL create so an existing file can never be clobbered.
 pub fn onMenuNewEmptyFile(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(MenuCtx, user);
-    ctx.view.entryDialog(ctx.tab, .newfile, null);
+    ctx.view.entryDialog(ctx.tab, .newfile, if (ctx.bar) ctx.path else null);
     menuDone(ctx);
 }
 
@@ -1507,6 +1543,7 @@ fn actionTargets(self: *BrowserView, ctx: *MenuCtx) ?[]useractions.Target {
 }
 
 fn entryIsDir(tab: *BTab, path: []const u8) bool {
+    if (@import("../../filebrowser/paths.zig").dirWithin(tab.root.path, path)) return true;
     const parent = std.fs.path.dirname(path) orelse return true;
     const dir = if (std.mem.eql(u8, tab.root.path, parent)) tab.root else tab.subdirByPath(parent) orelse return false;
     const i = dir.find(std.fs.path.basename(path)) orelse return false;

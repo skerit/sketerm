@@ -381,7 +381,9 @@ pub fn onMenuProperties(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     const n = @min(old_path.len, path_buf.len);
     @memcpy(path_buf[0..n], old_path[0..n]);
     const path = path_buf[0..n];
+    const bar = old.bar;
     menuDone(old);
+    if (bar) return askFolder(self, tab, path, .properties);
     const e = entryForPath(tab, path) orelse {
         self.setStatus("properties: entry is no longer in the listing");
         return;
@@ -1387,13 +1389,24 @@ pub fn feedSnapRequest(self: *BrowserView, hc: *HostConn, ftype: wire.FrameType,
 /// is not in its own listing, so its entry is stat'ed from the
 /// daemon first and the dialog opens on the reply.
 pub fn folderProperties(self: *BrowserView, tab: *BTab) void {
+    askFolder(self, tab, tab.root.path, .properties);
+}
+
+/// What the stat of a folder that no listing holds is for.
+pub const Asked = enum { properties, tags };
+
+pub fn askFolder(self: *BrowserView, tab: *BTab, path: []const u8, what: Asked) void {
     if (tab.hc.state != .ready) {
         self.setStatusFmt("not connected to {s}", .{tab.hc.label()});
         return;
     }
+    const owned = self.allocator.dupe(u8, path) catch return;
+    if (self.props_stat_path) |old| self.allocator.free(old);
+    self.props_stat_path = owned;
+    self.props_stat_for = what;
     self.props_stat_req = self.nextReq();
     self.props_stat_tab = tab;
-    self.sendOp(tab.hc, .{ .req = self.props_stat_req, .op = "stat", .path = tab.root.path });
+    self.sendOp(tab.hc, .{ .req = self.props_stat_req, .op = "stat", .path = owned });
 }
 
 /// Route the folder-properties stat reply.
@@ -1401,16 +1414,23 @@ pub fn folderProperties(self: *BrowserView, tab: *BTab) void {
 pub fn feedFolderProps(self: *BrowserView, hc: *HostConn, rep: WireReply) bool {
     if (self.props_stat_req == 0 or rep.req != self.props_stat_req) return false;
     self.props_stat_req = 0;
+    const path = self.props_stat_path orelse return true;
+    self.props_stat_path = null;
+    defer self.allocator.free(path);
     const tab = self.props_stat_tab orelse return true;
     self.props_stat_tab = null;
     if (!self.tabAlive(tab) or tab.hc != hc) return true;
     if (!rep.ok or rep.entry == null) {
-        self.setStatusFmt("properties: {s}", .{rep.@"error"});
+        self.setStatusFmt("{t}: {s}", .{ self.props_stat_for, rep.@"error" });
         return true;
     }
     // A borrowed Entry over the reply arena; showProperties only
     // reads it during the call.
     const we = rep.entry.?;
+    if (self.props_stat_for == .tags) {
+        @import("prompts.zig").tagsDialog(self, tab, path, we.tags);
+        return true;
+    }
     var e = Entry{
         .name = @constCast(we.name),
         .kind = @constCast(we.kind),
@@ -1430,6 +1450,6 @@ pub fn feedFolderProps(self: *BrowserView, hc: *HostConn, rep: WireReply) bool {
         .target = if (we.target) |t| @constCast(t) else null,
         .tdir = we.tdir,
     };
-    showProperties(self, tab, tab.root.path, &e);
+    showProperties(self, tab, path, &e);
     return true;
 }

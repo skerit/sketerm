@@ -417,7 +417,7 @@ fn onItem(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
     switch (ctx.what) {
         .cmd => |cmd| commands.run(view, cmd),
         .bookmark => |spec| places_ui.openPlace(view, spec),
-        .template => |source| if (view.currentTab()) |tab| @import("templates.zig").instantiate(view, tab, source),
+        .template => |source| if (view.currentTab()) |tab| @import("templates.zig").instantiate(view, tab, tab.root.path, source),
         .from_template => if (view.currentTab()) |tab| view.showTemplateMenu(tab),
     }
 }

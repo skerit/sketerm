@@ -1994,7 +1994,7 @@ pub fn onJobEvent(self: *BrowserView, hc: *HostConn, payload: []const u8) void {
         // this job, and our own optimistic mark can be wrong.
         if (!row.terminal()) row.state = if (std.mem.eql(u8, e.ev, "paused")) .paused else .running;
     } else if (std.mem.eql(u8, e.ev, "done")) {
-        opbatch.jobEnded(self, hc, e.job, null);
+        opbatch.jobEnded(self, hc, e.job, .done);
         row.state = .finished;
         row.done = e.done;
         row.total = e.total;
@@ -2032,7 +2032,7 @@ pub fn onJobEvent(self: *BrowserView, hc: *HostConn, payload: []const u8) void {
         }
     } else if (std.mem.eql(u8, e.ev, "error")) {
         row.state = .failed;
-        defer opbatch.jobEnded(self, hc, e.job, e.message);
+        defer opbatch.jobEnded(self, hc, e.job, .{ .failed = e.message });
         const ack_saved = acknowledgeUserCopy(self, row, false);
         // A cross-host copy resumes itself: the destination still holds
         // the verified `.skpart`, so the next attempt continues from
@@ -2105,7 +2105,7 @@ pub fn onJobEvent(self: *BrowserView, hc: *HostConn, payload: []const u8) void {
             self.restoreHistory(op, direction);
         }
     } else if (std.mem.eql(u8, e.ev, "canceled")) {
-        opbatch.jobEnded(self, hc, e.job, null);
+        opbatch.jobEnded(self, hc, e.job, .open);
         row.state = .canceled;
         _ = acknowledgeUserCopy(self, row, true);
         self.setStatusFmt("canceled: {s}", .{row.label});

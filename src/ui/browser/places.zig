@@ -1237,9 +1237,24 @@ fn renderDevicesSection(self: *BrowserView) void {
     for (rows) |r| deviceRow(self, r);
 }
 
+/// Every browser of this process.
+pub const Views = struct {
+    i: usize = 0,
+
+    pub fn next(self: *Views) ?*BrowserView {
+        if (self.i >= live_views.items.len) return null;
+        defer self.i += 1;
+        return live_views.items[self.i].view;
+    }
+};
+
+pub fn views() Views {
+    return .{};
+}
+
 fn onDrivesChanged() void {
-    for (live_views.items) |entry| {
-        const view = entry.view;
+    var each = views();
+    while (each.next()) |view| {
         if (!view.widgets_dead and view.places_on and !sectionHidden(view, "devices")) view.renderPlaces();
     }
 }

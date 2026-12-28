@@ -596,7 +596,7 @@ pub fn onMenuSyncHere(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     const tab = ctx.tab;
     const base = std.fs.path.basename(src);
     var dst_buf: [4096]u8 = undefined;
-    const dir = tab.root.path;
+    const dir = ctx.into();
     const dst = std.fmt.bufPrint(&dst_buf, "{s}/{s}", .{ if (dir.len == 1) "" else dir, base }) catch
         return menuDone(ctx);
     if (hostEq(board.hostOpt(), tab.hc.host)) {

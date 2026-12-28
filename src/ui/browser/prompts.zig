@@ -46,9 +46,9 @@ fn entryText(entry: *c.GtkEntry) []const u8 {
     return std.mem.span(@as([*:0]const u8, @ptrCast(c.gtk_editable_get_text(@ptrCast(entry)))));
 }
 
-/// One-entry popover shared by Rename (target = old full path)
-/// and New Folder / New File (target = null, the current dir).
-pub fn entryDialog(self: *BrowserView, tab: *BTab, mode: @TypeOf(@as(MenuCtx, undefined).mode), rename_path: ?[]const u8) void {
+/// One-entry popover shared by Rename (`target` = old full path) and New
+/// Folder / New File (`target` = the folder to put it in, null for the one shown).
+pub fn entryDialog(self: *BrowserView, tab: *BTab, mode: @TypeOf(@as(MenuCtx, undefined).mode), target: ?[]const u8) void {
     const popover = c.gtk_popover_new();
     const entry = c.gtk_entry_new();
     c.gtk_entry_set_placeholder_text(@ptrCast(entry), switch (mode) {
@@ -56,13 +56,13 @@ pub fn entryDialog(self: *BrowserView, tab: *BTab, mode: @TypeOf(@as(MenuCtx, un
         .newfile => "file name",
         else => "new name",
     });
-    if (rename_path) |rp| presetEntry(entry, std.fs.path.basename(rp), true);
+    if (mode == .rename) if (target) |rp| presetEntry(entry, std.fs.path.basename(rp), true);
     const ctx = self.allocator.create(MenuCtx) catch return;
     ctx.* = .{
         .allocator = self.allocator,
         .view = self,
         .tab = tab,
-        .path = if (rename_path) |rp| (self.allocator.dupe(u8, rp) catch null) else null,
+        .path = if (target) |rp| (self.allocator.dupe(u8, rp) catch null) else null,
         .name = null,
         .is_dir = false,
         .popover = popover,
@@ -82,8 +82,8 @@ pub fn onEntryDialogActivate(entry: *c.GtkEntry, user: ?*anyopaque) callconv(.c)
         return menuDone(ctx);
     }
     switch (ctx.mode) {
-        .mkdir => ops.createEntry(self, ctx.tab, .directory, name),
-        .newfile => ops.createEntry(self, ctx.tab, .file, name),
+        .mkdir => ops.createEntry(self, ctx.tab, ctx.path orelse ctx.tab.root.path, .directory, name),
+        .newfile => ops.createEntry(self, ctx.tab, ctx.path orelse ctx.tab.root.path, .file, name),
         .rename => if (ctx.path) |old| ops.commitRename(self, ctx.tab, old, name),
         .none, .tags => {},
     }
@@ -94,18 +94,26 @@ pub fn onMenuTags(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(MenuCtx, user);
     const self = ctx.view;
     const path = ctx.path orelse return menuDone(ctx);
+    if (ctx.bar)
+        @import("props.zig").askFolder(self, ctx.tab, path, .tags)
+    else
+        tagsDialog(self, ctx.tab, path, ops.findEntryTags(ctx.tab, path));
+    menuDone(ctx);
+}
+
+/// Ask for the tags of `path`, which has `cur` now.
+pub fn tagsDialog(self: *BrowserView, tab: *BTab, path: []const u8, cur: []const u8) void {
     const popover = c.gtk_popover_new();
     const entry = c.gtk_entry_new();
     c.gtk_entry_set_placeholder_text(@ptrCast(entry), "comma,separated,tags (empty clears)");
-    const cur = ops.findEntryTags(ctx.tab, path);
     if (cur.len > 0) presetEntry(entry, cur, false);
     // What is already in use on this host (its daemon's tag index),
     // and how to find it: `#tag` in the search bar.
-    ops.refreshKnownTags(self, ctx.tab.hc);
+    ops.refreshKnownTags(self, tab.hc);
     const box = c.gtk_box_new(c.GTK_ORIENTATION_VERTICAL, 4);
     c.gtk_box_append(@ptrCast(box), entry);
     var kb: [600:0]u8 = undefined;
-    const known_list: []const u8 = if (ctx.tab.hc.known_tags) |k| (if (k.len > 0) k[0..@min(k.len, 500)] else "none yet") else "none yet";
+    const known_list: []const u8 = if (tab.hc.known_tags) |k| (if (k.len > 0) k[0..@min(k.len, 500)] else "none yet") else "none yet";
     const known = std.fmt.bufPrintSentinel(&kb, "In use: {s}\nSearch with #tag", .{known_list}, 0) catch "Search with #tag";
     const hint = c.gtk_label_new(known.ptr);
     c.gtk_label_set_xalign(@ptrCast(hint), 0);
@@ -113,21 +121,20 @@ pub fn onMenuTags(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     c.gtk_label_set_max_width_chars(@ptrCast(hint), 48);
     c.gtk_widget_add_css_class(hint, "dim-label");
     c.gtk_box_append(@ptrCast(box), hint);
-    const tctx = self.allocator.create(MenuCtx) catch return menuDone(ctx);
+    const tctx = self.allocator.create(MenuCtx) catch return;
     tctx.* = .{
         .allocator = self.allocator,
         .view = self,
-        .tab = ctx.tab,
+        .tab = tab,
         .path = self.allocator.dupe(u8, path) catch null,
         .name = null,
-        .is_dir = ctx.is_dir,
+        .is_dir = false,
         .popover = popover,
         .mode = .tags,
         .entry = entry,
     };
     _ = c.g_signal_connect_data(entry, "activate", @ptrCast(&onTagsActivate), @ptrCast(tctx), null, c.G_CONNECT_DEFAULT);
-    popup(self, ctx.tab, popover, tctx, box, entry);
-    menuDone(ctx);
+    popup(self, tab, popover, tctx, box, entry);
 }
 
 pub fn onTagsActivate(entry: *c.GtkEntry, user: ?*anyopaque) callconv(.c) void {

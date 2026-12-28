@@ -327,6 +327,8 @@ const Move = struct {
             if (t.props_stat_req == 0) {
                 t.props_stat_req = f.props_stat_req;
                 t.props_stat_tab = m.tab;
+                std.mem.swap(?[]u8, &t.props_stat_path, &f.props_stat_path);
+                t.props_stat_for = f.props_stat_for;
             }
             f.props_stat_req = 0;
             f.props_stat_tab = null;
@@ -532,7 +534,7 @@ fn keyOf(rec: anytype) usize {
     return switch (@TypeOf(rec)) {
         types.PendingUndo, types.PendingHistory => @intFromPtr(rec.op),
         jobs.CopyAck => @intFromPtr(rec.token.ptr),
-        opbatch.Entry => @intFromPtr(rec.name.ptr),
+        opbatch.Entry => @intFromPtr(rec.path.ptr),
         props.LabelProbe => @intFromPtr(rec.label),
         []u8 => @intFromPtr(rec.ptr),
         else => @intFromPtr(rec),

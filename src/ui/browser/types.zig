@@ -922,6 +922,11 @@ pub const BTab = struct {
         }
     }
 
+    /// Whether the listing is that of folder `dir`, and not of a search or an archive in it.
+    pub fn shows(self: *const BTab, dir: []const u8) bool {
+        return !self.root.isFlat() and self.root.archive.len == 0 and std.mem.eql(u8, self.root.path, dir);
+    }
+
     /// The host-qualified spec for this tab's current location.
     pub fn spec(self: *BTab, buf: []u8) []const u8 {
         return formatSpec(buf, self.hc.host, self.root.path);

@@ -23,7 +23,8 @@ const BTab = @import("types.zig").BTab;
 const BrowserView = @import("view.zig").BrowserView;
 const HostConn = @import("types.zig").HostConn;
 const WireReply = @import("types.zig").WireReply;
-const connectPopoverAutoUnparent = @import("menu.zig").connectPopoverAutoUnparent;
+const connectPopoverAutoUnparent = menu.connectPopoverAutoUnparent;
+const menu = @import("menu.zig");
 const dnd = @import("dnd.zig");
 const dropValueIntoAction = @import("ops.zig").dropValueIntoAction;
 const millerNextSegment = @import("../../filebrowser/paths.zig").millerNextSegment;
@@ -333,6 +334,13 @@ fn appendSegment(self: *BrowserView, box: *c.GtkWidget, seg: crumbs.Segment, tab
         _ = c.g_signal_connect_data(dropt, "drop", @ptrCast(&onCrumbDrop), @ptrCast(dctx), @ptrCast(&PathCtx.freeClosure), c.G_CONNECT_DEFAULT);
         c.gtk_widget_add_controller(btn, @ptrCast(dropt));
     }
+    // What a right click on this folder in a listing offers.
+    if (PathCtx.create(self, seg.path)) |mctx| {
+        const click = c.gtk_gesture_click_new();
+        c.gtk_gesture_single_set_button(@ptrCast(click), c.GDK_BUTTON_SECONDARY);
+        _ = c.g_signal_connect_data(click, "pressed", @ptrCast(&onCrumbRightClick), @ptrCast(mctx), @ptrCast(&PathCtx.freeClosure), c.G_CONNECT_DEFAULT);
+        c.gtk_widget_add_controller(btn, @ptrCast(click));
+    }
     c.gtk_box_append(@ptrCast(box), btn);
 
     const arrow = c.gtk_button_new_from_icon_name("pan-down-symbolic");
@@ -364,6 +372,25 @@ pub fn onCrumbClicked(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
         host = hbuf[0..h.len];
     }
     self.navigate(tab, host, pbuf[0..ctx.path.len]);
+}
+
+/// Where the folders of the bar are, the one shown first, for `browser-rows`.
+pub fn segments(self: *const BrowserView, out: []?c.graphene_point_t) void {
+    // Each is a button with its arrow after it.
+    var arrow = c.gtk_widget_get_last_child(self.locbar.box orelse return);
+    for (out) |*at| {
+        const btn = c.gtk_widget_get_prev_sibling(arrow orelse return) orelse return;
+        at.* = @import("colview.zig").Controls.center(btn);
+        arrow = c.gtk_widget_get_prev_sibling(btn);
+    }
+}
+
+fn onCrumbRightClick(gesture: *c.GtkGestureClick, _: c_int, x: f64, y: f64, user: ?*anyopaque) callconv(.c) void {
+    const ctx = cast.userData(PathCtx, user);
+    _ = c.gtk_gesture_set_state(@ptrCast(gesture), c.GTK_EVENT_SEQUENCE_CLAIMED);
+    const btn = c.gtk_event_controller_get_widget(@ptrCast(gesture)) orelse return;
+    const tab = ctx.view.currentTab() orelse return;
+    menu.showBarMenu(ctx.view, tab, btn, x, y, ctx.path);
 }
 
 pub fn onCrumbDrop(target: *c.GtkDropTarget, value: *c.GValue, _: f64, _: f64, user: ?*anyopaque) callconv(.c) c.gboolean {

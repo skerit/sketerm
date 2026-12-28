@@ -357,7 +357,7 @@ pub fn applyPendingSelect(self: *BrowserView, tab: *BTab) void {
 }
 
 /// Whether another pane of the window is the one that is being used.
-fn usedElsewhere(self: *BrowserView) bool {
+pub fn usedElsewhere(self: *BrowserView) bool {
     const win = self.ownerWindow() orelse return false;
     const front = win.currentPane() orelse return false;
     return self.pane != front;

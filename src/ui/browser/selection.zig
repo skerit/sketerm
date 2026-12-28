@@ -592,10 +592,12 @@ pub fn markPaths(self: *BrowserView, tab: *BTab, name: []const u8, paths: []cons
     const store = regStore(self);
     for (paths) |p| {
         const entry = entryForPath(tab, p);
+        // The folder shown or one above it, from the address bar.
+        const above = @import("../../filebrowser/paths.zig").dirWithin(tab.root.path, p);
         switch (store.add(name, .{
             .host = tab.hc.host orelse "",
             .path = p,
-            .dir = if (entry) |e| e.tdir else false,
+            .dir = if (entry) |e| e.tdir else above,
             // Only a REAL directory carries what is beneath it, which is
             // what lets the store keep the register in operation-root
             // form; a symlinked directory must stay independent.

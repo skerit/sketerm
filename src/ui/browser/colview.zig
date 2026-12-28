@@ -1079,6 +1079,8 @@ pub const RowsReport = struct {
     /// Whether a rubber band is being drawn.
     band: bool = false,
     controls: Controls,
+    /// The folders of the address bar, the one shown first.
+    bar: [4]?c.graphene_point_t = @splat(null),
     selected: []const []u8,
     rows: []RowGeometry,
 };
@@ -1118,6 +1120,7 @@ pub fn rowsReport(tab: *BTab, out: []RowGeometry) RowsReport {
     rep.render_waits = tab.view.render_after_rename;
     rep.sort = @tagName(tab.sort_key);
     rep.band = @import("selection.zig").bandDrawn(tab);
+    @import("locbar.zig").segments(tab.view, &rep.bar);
     if (tab.view.inline_rename) |edit| if (edit.tab == tab) {
         rep.renaming = std.mem.span(c.gtk_editable_get_text(@ptrCast(edit.text)));
     };

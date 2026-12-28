@@ -450,6 +450,8 @@ pub const BrowserView = struct {
     /// (props.zig folderProperties/feedFolderProps).
     props_stat_req: u32 = 0,
     props_stat_tab: ?*BTab = null,
+    props_stat_path: ?[]u8 = null,
+    props_stat_for: @import("props.zig").Asked = .properties,
     /// Resolve the other browser face in this sketerm tab (the
     /// orthodox dual-pane destination); null when there is only one.
     on_peer: ?*const fn (ctx: *anyopaque, pane: *Pane) ?*BrowserView = null,
@@ -1185,6 +1187,7 @@ pub const BrowserView = struct {
     /// working chords). Focus that has legitimately moved elsewhere,
     /// including into another pane, is left alone.
     pub fn refocusListingIfLost(self: *BrowserView) void {
+        if (@import("render.zig").usedElsewhere(self)) return;
         const root = c.gtk_widget_get_root(self.root_box) orelse return;
         if (c.gtk_root_get_focus(root)) |focused| {
             // Focus on a widget that is not actually visible is LOST
@@ -1269,9 +1272,11 @@ pub const BrowserView = struct {
     /// the clicked row makes GTK move focus to some visible widget
     /// OUTSIDE the browser (the window tab bar), where the lost-focus
     /// guard above cannot tell it from focus the user moved -- and
-    /// every chord went dead after entering a folder. Navigation is
-    /// always browser-initiated, so pulling focus back is correct.
+    /// every chord went dead after entering a folder. Pulling it back is
+    /// correct in the pane that is used; another one only goes along with
+    /// a folder that was renamed (`nav.follow`).
     pub fn refocusListingAfterNav(self: *BrowserView) void {
+        if (@import("render.zig").usedElsewhere(self)) return;
         const root = c.gtk_widget_get_root(self.root_box) orelse return;
         if (c.gtk_root_get_focus(root)) |focused| {
             if (c.gtk_widget_is_visible(focused) != 0 and
@@ -1507,6 +1512,7 @@ pub const BrowserView = struct {
         for (self.pending_history.items) |ph| ph.op.destroy(self.allocator);
         self.pending_history.deinit(self.allocator);
         self.op_batches.deinit(self.allocator);
+        if (self.props_stat_path) |path| self.allocator.free(path);
         for (self.rename_runs.items) |run| run.destroy(self.allocator);
         self.rename_runs.deinit(self.allocator);
     }

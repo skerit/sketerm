@@ -374,6 +374,26 @@ pub fn canPaste(self: *BrowserView, tab: *BTab) bool {
         c.gdk_content_formats_contain_mime_type(formats, clipboard.URI) != 0;
 }
 
+/// Paste into `dir`, a folder of the tab's computer that it need not show.
+/// Files of another program go into the folder shown only.
+pub fn pasteInto(self: *BrowserView, tab: *BTab, dir: []const u8) void {
+    if (tab.shows(dir)) return pasteIntoTab(self, tab);
+    const board = self.clipboard();
+    const cut = board.cut;
+    var specs: std.ArrayList([]u8) = .empty;
+    defer {
+        for (specs.items) |spec| self.allocator.free(spec);
+        specs.deinit(self.allocator);
+    }
+    for (board.items()) |src| {
+        var buf: [4300]u8 = undefined;
+        const spec = self.allocator.dupe(u8, @import("../../filebrowser/paths.zig").formatSpec(&buf, board.hostOpt(), src)) catch return;
+        specs.append(self.allocator, spec) catch return self.allocator.free(spec);
+    }
+    if (specs.items.len == 0) return self.setStatus("nothing to paste");
+    if (dropSpecs(self, tab, specs.items, dir, if (cut) .move else .copy, "paste") and cut) board.clear();
+}
+
 pub fn pasteIntoTab(self: *BrowserView, tab: *BTab) void {
     if (self.widgets_dead) return;
     if (self.picker) |picker| if (picker.suppress_ops) return;
@@ -1221,7 +1241,7 @@ fn pasteOneAdmittedOn(
                 if (undo) |op| op.destroy(self.allocator);
                 return false;
             }
-            opbatch.track(self, dst_hc, req, .moved, src);
+            opbatch.track(self, dst_hc, req, .moved, src, dst);
             self.deferUndoMode(req, undo, opts.no_replace);
             return true;
         }
@@ -1268,11 +1288,17 @@ fn pasteOneAdmittedOn(
 pub fn duplicateEntry(self: *BrowserView, tab: *BTab, path: []const u8) bool {
     const base = std.fs.path.basename(path);
     var name_buf: [512]u8 = undefined;
-    const unique = uniqueDstName(tab, base, &name_buf) orelse {
+    const dir = std.fs.path.dirname(path) orelse "/";
+    // Beside a part of the address bar the tab lists nothing: a taken name is
+    // refused by the computer.
+    const unique = (if (dirWithin(tab.root.path, path)) uniqueName(base, true, &name_buf, struct {
+        pub fn contains(_: @This(), _: []const u8) bool {
+            return false;
+        }
+    }{}) else uniqueDstName(tab, base, &name_buf)) orelse {
         self.setStatusFmt("no free name beside {s}", .{base});
         return false;
     };
-    const dir = std.fs.path.dirname(path) orelse "/";
     var dst_buf: [4096]u8 = undefined;
     const dst = std.fmt.bufPrint(&dst_buf, "{s}/{s}", .{
         if (dir.len == 1) "" else dir, unique,
@@ -1287,16 +1313,15 @@ pub fn duplicateEntry(self: *BrowserView, tab: *BTab, path: []const u8) bool {
     return true;
 }
 
-/// Create a link to `target` in `tab`'s directory. Both kinds go
+/// Create a link to `target` in `dir`. Both kinds go
 /// through one path: only the wire verb and the undo payload differ.
-pub fn linkHere(self: *BrowserView, tab: *BTab, target: []const u8, hard: bool) void {
+pub fn linkHere(self: *BrowserView, tab: *BTab, dir: []const u8, target: []const u8, hard: bool) void {
     const base = std.fs.path.basename(target);
     var name_buf: [512]u8 = undefined;
     // A link beside its own target needs a free name; a link in
     // another directory keeps the original one.
-    const dir = tab.root.path;
     var name: []const u8 = base;
-    if (tab.root.find(base) != null) {
+    if (std.mem.eql(u8, dir, tab.root.path) and tab.root.find(base) != null) {
         name = uniqueDstName(tab, base, &name_buf) orelse {
             self.setStatusFmt("no free name for a link to {s}", .{base});
             return;
@@ -1612,6 +1637,7 @@ fn menuTargets(ctx: *MenuCtx, one: *[1][]u8) []const []u8 {
 /// Whether the listing knows `path` as a directory (symlink targets
 /// count, matching activation). Unknown paths read as files.
 fn pathIsDir(tab: *BTab, path: []const u8) bool {
+    if (dirWithin(tab.root.path, path)) return true;
     const base = std.fs.path.basename(path);
     const parent = std.fs.path.dirname(path) orelse return false;
     const dir: *Dir = if (std.mem.eql(u8, tab.root.path, parent))
@@ -1643,7 +1669,7 @@ fn trashOne(self: *BrowserView, hc: *HostConn, path: []const u8) void {
         return opbatch.refused(self, .trashed, path, "could not be asked");
     }
     self.pending_jobs.appendAssumeCapacity(pj);
-    opbatch.track(self, hc, req, .trashed, path);
+    opbatch.track(self, hc, req, .trashed, path, null);
 }
 
 pub fn onMenuTrash(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
@@ -1838,7 +1864,7 @@ fn deleteJob(self: *BrowserView, hc: *HostConn, comptime op: []const u8, path: [
     const before = self.pending_jobs.items.len;
     self.startDaemonJob(hc, op, path, "", label);
     if (self.pending_jobs.items.len == before) return opbatch.refused(self, .deleted, path, "could not be asked");
-    opbatch.track(self, hc, self.pending_jobs.items[before].req, .deleted, path);
+    opbatch.track(self, hc, self.pending_jobs.items[before].req, .deleted, path, null);
 }
 
 fn deleteOne(self: *BrowserView, tab: *BTab, path: []const u8, is_dir: bool) void {
@@ -1849,7 +1875,7 @@ fn deleteOne(self: *BrowserView, tab: *BTab, path: []const u8, is_dir: bool) voi
     } else {
         const req = self.nextReq();
         if (self.sendOpOk(tab.hc, .{ .req = req, .op = "delete", .path = path }))
-            opbatch.track(self, tab.hc, req, .deleted, path)
+            opbatch.track(self, tab.hc, req, .deleted, path, null)
         else
             opbatch.refused(self, .deleted, path, "could not be asked");
     }
@@ -1875,11 +1901,9 @@ pub fn deleteConfirmed(self: *BrowserView, req: *const DeleteReq) void {
 
 pub const NewEntryKind = enum { directory, file };
 
-/// Create `name` in the tab's directory, with its undo record queued
-/// against the reply.
-pub fn createEntry(self: *BrowserView, tab: *BTab, kind: NewEntryKind, name: []const u8) void {
+/// Create `name` in `dir`, with its undo record queued against the reply.
+pub fn createEntry(self: *BrowserView, tab: *BTab, dir: []const u8, kind: NewEntryKind, name: []const u8) void {
     var buf: [4096]u8 = undefined;
-    const dir = tab.root.path;
     const path = std.fmt.bufPrint(&buf, "{s}/{s}", .{ if (dir.len == 1) "" else dir, name }) catch return;
     const req = self.nextReq();
     const verb: []const u8 = switch (kind) {
@@ -2267,7 +2291,7 @@ pub fn commitRename(self: *BrowserView, tab: *BTab, old: []const u8, name: []con
         if (undo) |op| op.destroy(self.allocator);
         return;
     }
-    opbatch.track(self, tab.hc, req, .renamed, old);
+    opbatch.track(self, tab.hc, req, .renamed, old, w.buffered());
     self.deferUndoMode(req, undo, true);
 }
 
@@ -2846,9 +2870,9 @@ test "queue refusal retains every undo and redo step without creating phantom un
     }
     var root = Dir{ .allocator = a, .path = @constCast("/dir"), .view_id = 1 };
     var tab = BTab{ .view = &view, .hc = &hc, .root = &root, .page = undefined, .listing_box = undefined, .colview = undefined, .tab_label = undefined };
-    createEntry(&view, &tab, .directory, "folder");
-    createEntry(&view, &tab, .file, "file");
-    linkHere(&view, &tab, "/target", false);
+    createEntry(&view, &tab, tab.root.path, .directory, "folder");
+    createEntry(&view, &tab, tab.root.path, .file, "file");
+    linkHere(&view, &tab, tab.root.path, "/target", false);
     trashOne(&view, &hc, "/old");
     try t.expect(view.pending_undo.items.len == 0 and view.pending_jobs.items.len == 0);
     try t.expectEqual(@as(usize, 0), hc.pending_mutations.count());
@@ -3001,6 +3025,10 @@ pub fn finishHistory(self: *BrowserView, op: *UndoOp, direction: HistoryDirectio
     self.history_busy = false;
     // The restored/recreated entry is selected, so the next verb (a
     // Ctrl+C right after Ctrl+Z) acts on it instead of on nothing.
+    if (op.kind == .rename_back) {
+        const from, const to = if (direction == .undo) .{ op.a, op.b } else .{ op.b, op.a };
+        @import("nav.zig").follow(op.host, from, to);
+    }
     if (op.produced(direction == .undo)) |path| {
         if (self.hostConnFor(if (op.host) |h| @as(?[]const u8, h) else null)) |hc|
             self.queueSelectOnHost(hc, path, @intFromPtr(op));
@@ -3182,8 +3210,13 @@ pub fn dropValueIntoAction(self: *BrowserView, tab: *BTab, value: *c.GValue, dst
             return false;
         };
     }
-    if (owned.items.len == 0) return false;
-    const drop_action = fromGdkAction(action);
+    return dropSpecs(self, tab, owned.items, dst_dir, fromGdkAction(action), "drop");
+}
+
+/// Copy or move `owned`, all of one computer and no two of one name, into
+/// `dst_dir`, a folder of the tab's computer. `what` is what the user did.
+fn dropSpecs(self: *BrowserView, tab: *BTab, owned: []const []u8, dst_dir: []const u8, drop_action: DropAction, what: []const u8) bool {
+    if (owned.len == 0) return false;
     var manifest_specs: std.ArrayList(@import("../file_transfers.zig").BatchSpec) = .empty;
     var planned: std.ArrayList([]u8) = .empty;
     defer {
@@ -3195,7 +3228,7 @@ pub fn dropValueIntoAction(self: *BrowserView, tab: *BTab, value: *c.GValue, dst
     var common_host_set = false;
     var cross_host = false;
     var move = false;
-    for (owned.items) |spec| {
+    for (owned) |spec| {
         const loc = parseSpec(spec);
         const src_host: ?[]const u8 = if (loc.current_host) null else loc.host;
         if (loc.path.len == 0 or loc.path[0] != '/') return false;
@@ -3205,7 +3238,7 @@ pub fn dropValueIntoAction(self: *BrowserView, tab: *BTab, value: *c.GValue, dst
             cross_host = !hostEq(src_host, tab.hc.host);
             move = drop_action == .move or (drop_action == .auto and !cross_host);
         } else if (!hostEq(common_host, src_host)) {
-            self.setStatus("drop refused: all items must come from one host");
+            self.setStatusFmt("{s} refused: all items must come from one host", .{what});
             return false;
         }
         var dst_buf: [4200]u8 = undefined;
@@ -3222,7 +3255,7 @@ pub fn dropValueIntoAction(self: *BrowserView, tab: *BTab, value: *c.GValue, dst
         // recurses until the path overflows -- with the disk filling
         // the whole way.
         if (hostEq(src_host, tab.hc.host) and dirWithin(dst_dir, loc.path)) {
-            self.setStatusFmt("drop refused: {s} cannot go inside itself", .{std.fs.path.basename(loc.path)});
+            self.setStatusFmt("{s} refused: {s} cannot go inside itself", .{ what, std.fs.path.basename(loc.path) });
             return false;
         }
         const dst_owned = self.allocator.dupe(u8, dst) catch return false;
@@ -3235,13 +3268,16 @@ pub fn dropValueIntoAction(self: *BrowserView, tab: *BTab, value: *c.GValue, dst
         };
         planned.append(self.allocator, spec) catch return false;
     }
-    if (manifest_specs.items.len == 0) return false;
+    if (manifest_specs.items.len == 0) {
+        self.setStatusFmt("nothing to {s}: it is in this folder already", .{what});
+        return false;
+    }
     var batch_id = if (planned.items.len > 1) newBatchId() else 0;
     if (cross_host and batch_id == 0) batch_id = newBatchId();
     var manifest: ?[]const u8 = null;
     if (cross_host) {
         const service = self.transfer_service orelse {
-            self.setStatus("drop not started because durable recovery is unavailable");
+            self.setStatusFmt("{s} not started because durable recovery is unavailable", .{what});
             return false;
         };
         manifest = service.newUserBatch(
@@ -3253,7 +3289,7 @@ pub fn dropValueIntoAction(self: *BrowserView, tab: *BTab, value: *c.GValue, dst
             manifest_specs.items,
             @ptrCast(self),
         ) orelse {
-            self.setStatus("drop not started because its recovery record could not be saved");
+            self.setStatusFmt("{s} not started because its recovery record could not be saved", .{what});
             return false;
         };
     }
@@ -3262,7 +3298,7 @@ pub fn dropValueIntoAction(self: *BrowserView, tab: *BTab, value: *c.GValue, dst
         if (dropSpecIntoActionBatch(self, tab, spec, dst_dir, drop_action, batch_id, planned.items.len, manifest, if (manifest != null) item_index else null)) admitted = true;
     }
     if (!admitted) if (manifest) |token| if (self.transfer_service) |service| service.unclaimUserBatch(token);
-    if (admitted) self.setStatusFmt("checking {d} dropped item(s) for conflicts", .{planned.items.len});
+    if (admitted) self.setStatusFmt("checking {d} item(s) for conflicts", .{planned.items.len});
     return admitted;
 }
 

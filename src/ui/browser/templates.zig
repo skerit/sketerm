@@ -303,24 +303,23 @@ fn onPick(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     @memcpy(src_buf[0..ctx.source.len], ctx.source);
     const source = src_buf[0..ctx.source.len];
     closeMenu(self);
-    instantiate(self, tab, source);
+    instantiate(self, tab, tab.root.path, source);
 }
 
 /// Copy one template into the tab's directory under a free name. It is
 /// a plain copy job, so it lands in the jobs panel and on the undo
 /// stack like any other.
-pub fn instantiate(self: *BrowserView, tab: *BTab, source: []const u8) void {
+pub fn instantiate(self: *BrowserView, tab: *BTab, dir: []const u8, source: []const u8) void {
     if (!self.tabAlive(tab)) return;
     const base = std.fs.path.basename(source);
     var name_buf: [512]u8 = undefined;
     var name: []const u8 = base;
-    if (tab.root.find(base) != null) {
+    if (std.mem.eql(u8, dir, tab.root.path) and tab.root.find(base) != null) {
         name = uniqueDstName(tab, base, &name_buf) orelse {
             self.setStatusFmt("no free name for {s}", .{base});
             return;
         };
     }
-    const dir = tab.root.path;
     var dst_buf: [4096]u8 = undefined;
     const dst = std.fmt.bufPrint(&dst_buf, "{s}/{s}", .{
         if (dir.len == 1) "" else dir, name,

@@ -62,6 +62,7 @@ const Listing = struct {
     binds: u64 = 0,
     strayed: u64 = 0,
     band: ?bool = null,
+    bar: [4]?Point = @splat(null),
     controls: struct {
         back: ?Point = null,
         info: ?Point = null,
@@ -233,6 +234,15 @@ pub const FilesPane = struct {
         }.done);
     }
 
+    /// The same, for the end of its path.
+    pub fn pathEnds(self: *const FilesPane, end: []const u8, timeout_ms: i64) bool {
+        return self.reaches(end, timeout_ms, struct {
+            fn done(listing: Listing, wanted: []const u8) bool {
+                return std.mem.endsWith(u8, listing.path, wanted);
+            }
+        }.done);
+    }
+
     /// Wait until the pane shows a folder called `name`, as tab `at` of `of`.
     pub fn folderTabIs(self: *const FilesPane, name: []const u8, at: usize, of: usize, timeout_ms: i64) bool {
         const deadline = clock.nowMs() + patience.wait(timeout_ms);
@@ -297,6 +307,22 @@ pub const FilesPane = struct {
         }
         std.debug.print("smoke: the file browser shows no {s} control\n", .{@tagName(which)});
         return null;
+    }
+
+    /// Wait until the folder `up` levels above the one shown stands still in the address bar. @return its centre.
+    pub fn folderInBar(self: *const FilesPane, up: usize, timeout_ms: i64) ?Point {
+        const deadline = clock.nowMs() + patience.wait(timeout_ms);
+        var last: ?Point = null;
+        while (true) {
+            const now: ?Point = if (self.report()) |rep| at: {
+                defer rep.deinit();
+                break :at rep.value.listing.bar[up];
+            } else null;
+            if (now) |n| if (last) |l| if (n.x == l.x and n.y == l.y) return n;
+            last = now;
+            if (clock.nowMs() >= deadline) return null;
+            self.pump(100);
+        }
     }
 
     /// Wait until `which` is not on screen any more.

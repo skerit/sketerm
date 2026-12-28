@@ -350,6 +350,23 @@ pub fn navigateMode(self: *BrowserView, tab: *BTab, host_in: ?[]const u8, path_i
     if (probe_mount) mountbypass.begin(self, tab, &bp, tab.root.path);
 }
 
+/// `path` is called `to` now, or gone (null): whatever tab of any window
+/// shows it, or a folder in it, goes along, or to the folder that held it.
+pub fn follow(host: ?[]const u8, path: []const u8, to: ?[]const u8) void {
+    var each = @import("places.zig").views();
+    while (each.next()) |view| {
+        if (view.widgets_dead) continue;
+        for (view.tabs.items) |tab| {
+            // What a search or an archive lists is no folder.
+            if (tab.root.isFlat() or tab.root.archive.len > 0 or !hostEq(tab.hc.host, host)) continue;
+            var buf: [4096]u8 = undefined;
+            const now = @import("../../filebrowser/paths.zig").followed(&buf, tab.root.path, path, to) orelse continue;
+            view.navigateMode(tab, host, now, .reroute);
+            if (to == null) view.setStatusFmt("{s} is gone, so this is the folder it was in", .{std.fs.path.basename(path)});
+        }
+    }
+}
+
 pub fn navigateSpec(self: *BrowserView, tab: *BTab, spec: []const u8) void {
     self.navigateSpecMode(tab, spec, .push);
 }

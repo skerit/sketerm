@@ -470,6 +470,12 @@ Gotchas that bite:
   band begins with the first motion and its drag source after a tenth of a second, so on a file the
   band is refused, and the refused gesture is reset when the drag begins (`dropBand`), or it
   swallows the next press.
+- **A folder of the address bar has the menu of a listed folder** (`menu.showBarMenu`,
+  `MenuCtx.bar`), but it is no row and never selected: a verb takes its path from the context, puts
+  things into `ctx.into()`, and asks the computer (`props.askFolder`) for what a listing would know.
+- **A folder that was renamed, moved or thrown away takes its tabs along** (`nav.follow`, called by
+  `opbatch` when a request of any verb succeeded, and by undo and redo of a rename), in every
+  window. Give `opbatch.track` the new path of a new verb that has one.
 - **A tile gets the keyboard through `render.focusTile`.** GtkFlowBox (4.24) has a cursor of its own
   that a plain grab leaves behind and that goes on pointing at a tile that was taken out: the next
   arrow key read freed memory and crashed. `settleGridCursor` puts it right before GTK answers such
