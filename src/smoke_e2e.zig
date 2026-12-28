@@ -2646,7 +2646,7 @@ fn treeSidebarStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path:
         pumpFor(app, 25);
     } else return "no web view appeared after new_web_tab";
     if (web_pane == 0) return "web-list reported no pane id for the new browser";
-    var doc = HttpDoc{ .body = "<html><body><a href=\"/link\" style=\"position:fixed;inset:0\">tree-key-smoke</a></body></html>" };
+    var doc = HttpDoc{ .body = "<html><body style=\"background:#f0f000\"><a href=\"/link\" style=\"position:fixed;inset:0\">tree-key-smoke</a></body></html>" };
     if (!doc.start()) return "the document server of the tree keys did not start";
     defer doc.stop();
     var web_nav_buf: [192]u8 = undefined;
@@ -2800,11 +2800,10 @@ fn treeSidebarStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path:
     // it, so a step goes past it to the next root.
     var nested_view: u32 = 0;
     {
-        const win = mainWin(app);
-        const x: f64 = @as(f64, @floatFromInt(win.w)) * 0.7;
-        const y: f64 = @as(f64, @floatFromInt(win.h)) * 0.6;
-        calm(app); // the page that was stepped to is on screen
-        app.click(win_id, x, y, 2) catch return "the middle click on the parent page's link failed";
+        // The engine drops a click on a page that it has not painted yet.
+        const page = waitPageColor(app, win_id, .yellow, 10_000 * PATIENCE) orelse return "the page that was stepped to never came on screen";
+        calm(app);
+        app.click(win_id, page.x, page.y, 2) catch return "the middle click on the parent page's link failed";
         const nested_by = clock.nowMs() + patience.wait(10_000);
         while (nested_view == 0) {
             if (clock.nowMs() > nested_by) return "a middle click on a link opened no page behind the parent";
@@ -11005,6 +11004,7 @@ fn filesTransfersStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []c
             moved_on = (ocrCountScaled(allocator, app, still, name, 2) orelse 0) == 0;
         }
         if (!moved_on) {
+            std.debug.print("smoke-e2e: files transfers: round {d}, {d} answered, {s} for {s} in popup {d}\n", .{ round, answered, verb, name, pop });
             viewerShot(allocator, app, pop, "files-tx-stuck");
             return "files transfers: a conflict decision click did not take";
         }
@@ -11324,6 +11324,7 @@ fn filesBrowserBugsStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: [
     // Undo brings it back; the two finished jobs are different kinds.
     app.pressKey(child.win, "ctrl+z") catch return "files bugs: ctrl+z failed";
     if (!waitPathState(aaa, true, 15_000, app)) return "files bugs: undo did not restore the trashed file";
+    if (!child.files.redoable(15_000)) return "files bugs: the finished undo cannot be done again";
     if (!child.files.selects("AAAROW.txt", 10_000)) return "files bugs: the restored row was not selected";
     if (!transferSummary(allocator, app, &child, "2 operations finished"))
         return "files bugs: trash + restore did not read as two finished operations";
@@ -20071,6 +20072,13 @@ fn assistantRemoteStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_p
 /// Whether the transfers button's tooltip says `text`.
 fn transferSummary(allocator: std.mem.Allocator, app: *appdrive.App, child: *const RenameFilesChild, text: []const u8) bool {
     const win = child.win;
+    // Half a second after a tooltip went GTK throws its window away, and the
+    // timer of the next one with it: a pointer that rests just before that
+    // gets no tooltip.
+    const S = struct {
+        var gone_ms: i64 = -1_000;
+    };
+    while (clock.nowMs() < S.gone_ms + 650) pumpFor(app, 25);
     child.files.acted();
     const button = child.files.control(.transfers, 5_000) orelse return false;
     _ = app.moveMouse(win, button.x, button.y) catch return false;
@@ -20083,5 +20091,7 @@ fn transferSummary(allocator: std.mem.Allocator, app: *appdrive.App, child: *con
         return false;
     }
     _ = app.moveMouse(win, 600, 500) catch return false;
-    return waitPopup(app, false, 5_000) != null;
+    if (waitPopup(app, false, 5_000) == null) return false;
+    S.gone_ms = clock.nowMs();
+    return true;
 }

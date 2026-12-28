@@ -69,7 +69,7 @@ const Listing = struct {
 };
 
 const Rows = struct { ok: bool = false, listing: Listing = .{} };
-const Said = struct { ok: bool = false, places: struct { status: []const u8 = "", toast: []const u8 = "", undos: usize = 0 } = .{} };
+const Said = struct { ok: bool = false, places: struct { status: []const u8 = "", toast: []const u8 = "", undos: usize = 0, redos: usize = 0 } = .{} };
 
 pub const FilesPane = struct {
     allocator: std.mem.Allocator,
