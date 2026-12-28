@@ -214,6 +214,13 @@ fn daemonUnderRt(rt: []const u8) bool {
     return false;
 }
 
+/// End everything under `rt` at once, as a power cut does, and wait until none of it is left (or 3 s passed).
+fn cutPowerUnder(rt: []const u8) void {
+    if (leftovers.signal(RT_PREFIX, rt, c.SIGKILL) == 0) return;
+    const deadline = nowMs() + 3_000;
+    while (leftovers.signal(RT_PREFIX, rt, 0) > 0 and nowMs() < deadline) _ = c.usleep(10_000);
+}
+
 /// A stand-in for the GUI's control socket: one JSON line in, one
 /// canned JSON line out. Enough to prove what the ui_* tools SEND —
 /// which for ui_show_files (a server-side document generator) is the
@@ -413,13 +420,13 @@ const SUITE = rigparts.Suite{
     .env = "SKETERM_SMOKE_MCP",
     .mark = "smoke-mcp: FAIL ",
     .parts = partsHere(&.{
-        "WEBPAGE",    "BASE",       "AGENT",         "AGENTSSH",     "APP",
-        "WEBENGINE",  "WEBSHARED",  "WEBPOLICYREAL", "WEBPRESENTER", "WEBTABS",
-        "WEBPERSIST", "WEBCAPTURE", "WEBLOST",       "HANGUP",       "WEBPERF",
-        "WEBTRACE",   "WEBNAV",     "WEBREFUSED",    "WEBPREFETCH",  "WEBFETCH",
-        "WEBCONC",    "WEBREAD",    "WEBSCRIPTLESS", "HEADFUL",      "ROUTE",
-        "MOTION",     "WEBSESSION", "WEBPROFILE",    "WEBPOLICY",    "WEBGUI",
-        "WEBSTARTUP",
+        "WEBPAGE",      "BASE",      "AGENT",      "AGENTSSH",   "APP",
+        "AGENTOC",      "AGENTBACK", "WEBENGINE",  "WEBSHARED",  "WEBPOLICYREAL",
+        "WEBPRESENTER", "WEBTABS",   "WEBPERSIST", "WEBCAPTURE", "WEBLOST",
+        "HANGUP",       "WEBPERF",   "WEBTRACE",   "WEBNAV",     "WEBREFUSED",
+        "WEBPREFETCH",  "WEBFETCH",  "WEBCONC",    "WEBREAD",    "WEBSCRIPTLESS",
+        "HEADFUL",      "ROUTE",     "MOTION",     "WEBSESSION", "WEBPROFILE",
+        "WEBPOLICY",    "WEBGUI",    "WEBSTARTUP",
     }),
 };
 
@@ -486,6 +493,8 @@ const NO_DISPLAY = "no display session on this system";
 const PARTS = [_]Part{
     .{ .name = "WEBPAGE", .stages = &.{ webStage, webStreamStage, webglPolicyStage, webScreenStage, webScrollbarStage, webLocaleStage }, .no_browser = .skip },
     .{ .name = "AGENT", .stages = &.{agentStage}, .no_browser = .unused, .helper_of = .broker },
+    .{ .name = "AGENTOC", .stages = &.{agentOpencodeStage}, .no_browser = .unused, .helper_of = .broker },
+    .{ .name = "AGENTBACK", .stages = &.{agentReturnStage}, .no_browser = .unused, .helper_of = .broker },
     .{ .name = "AGENTSSH", .stages = &.{agentSshStage}, .no_browser = .unused, .helper_of = .broker },
     .{ .name = "APP", .stages = &.{appToolsStage}, .no_browser = .unused, .helper_of = .broker, .not_on_macos = NO_DISPLAY },
     .{ .name = "WEBENGINE", .stages = &.{webEngineLifecycleStage}, .no_browser = .skip, .helper_of = .broker },
@@ -11062,7 +11071,7 @@ fn fcSideOpen(allocator: std.mem.Allocator, steps: *std.ArrayList(FcStep), histo
     if (busy) {
         writeOut(std.fmt.allocPrint(a, FC_ERASE ++ "{s}\r\nAnswering\xe2\x80\xa6\r\nEsc to close\r\n" ++ FC_LIVE, .{text}) catch return .{ .erase = 4 });
         const answer = std.fmt.allocPrint(a, "{s}{s}\r\nside answer to: {s}\r\nwhile working on the current turn\r\n" ++ FC_SIDE_FOOTER_BUSY ++ "\r\n" ++ FC_LIVE, .{ fcEraseRows(a, 7), text, asked }) catch return .{ .erase = 7 };
-        fcScheduleSide(allocator, steps, 400, answer, 8);
+        fcScheduleSide(allocator, steps, 150, answer, 8);
         return .{ .erase = 7 };
     }
     writeOut(std.fmt.allocPrint(a, FC_ERASE ++ "you: {s}\r\nPerambulating\xe2\x80\xa6\r\n" ++ FC_LIVE, .{text}) catch return .{ .erase = 6 });
@@ -11070,9 +11079,9 @@ fn fcSideOpen(allocator: std.mem.Allocator, steps: *std.ArrayList(FcStep), histo
     open.appendSlice(a, fcEraseRows(a, 5)) catch return .{ .erase = 6 };
     for (history) |h| open.print(a, "{s}\r\n", .{h}) catch return .{ .erase = 6 };
     open.print(a, "{s}\r\nAnswering\xe2\x80\xa6\r\n" ++ FC_SIDE_FOOTER_IDLE_PENDING, .{text}) catch return .{ .erase = 6 };
-    fcScheduleSide(allocator, steps, 100, open.items, history.len + 4);
+    fcScheduleSide(allocator, steps, 50, open.items, history.len + 4);
     const answer = std.fmt.allocPrint(a, "\x1b[2K\x1b[1A\x1b[2K\x1b[Gside answer to: {s}\r\n\r\nnothing is running\r\n" ++ FC_SIDE_FOOTER_IDLE, .{asked}) catch return .{ .erase = 6 };
-    fcScheduleSide(allocator, steps, 600, answer, history.len + 6);
+    fcScheduleSide(allocator, steps, 200, answer, history.len + 6);
     return .{ .erase = 6 };
 }
 
@@ -11089,10 +11098,30 @@ const FC_LAUNCHES = "launches";
 const FC_SETTINGS_WRITTEN = "settings-written";
 /// Its presence ends the turns that work "until told".
 const FC_TOLD = "told";
+/// One line per turn that ended.
+const FC_ENDED = "ended";
+/// One line per resumed conversation whose late part was reprinted.
+const FC_REPRINTED = "reprinted";
 
 fn fcTold() bool {
     var buf: [1024]u8 = undefined;
     return fileExists(fcPath(&buf, FC_TOLD));
+}
+
+/// Forget what the fakes wrote to `name`.
+fn fcReset(name: []const u8) void {
+    var buf: [1024]u8 = undefined;
+    _ = c.unlink(fcPath(&buf, name).ptr);
+}
+
+/// Wait until a fake wrote to `name`.
+fn fcAwait(name: []const u8, comptime what: []const u8) void {
+    const until = nowMs() + 20_000;
+    var buf: [1024]u8 = undefined;
+    while (!fileExists(fcPath(&buf, name))) {
+        if (nowMs() > until) fail(what);
+        _ = c.usleep(20_000);
+    }
 }
 
 /// `$HOME/.fake-claude/<name>`.
@@ -11223,7 +11252,7 @@ fn fakeClaude(allocator: std.mem.Allocator, args: []const [*:0]const u8) u8 {
         c.cfmakeraw(&tio);
         _ = c.tcsetattr(0, c.TCSANOW, &tio);
     }
-    _ = c.usleep(300_000);
+    _ = c.usleep(100_000);
     var steps: std.ArrayList(FcStep) = .empty;
     if (resumed) |id| {
         const past = readfile.cappedAlloc(allocator, conv_path, 1 << 20) catch {
@@ -11257,7 +11286,7 @@ fn fakeClaude(allocator: std.mem.Allocator, args: []const [*:0]const u8) u8 {
                 if (std.mem.startsWith(u8, l, "claude: ")) late.appendSlice(allocator, "Baked for 1s \xc2\xb7 done\r\n") catch return 1;
             }
             late.appendSlice(allocator, FC_LIVE) catch return 1;
-            steps.append(allocator, .{ .at_ms = nowMs() + 2500, .bytes = late.toOwnedSlice(allocator) catch return 1, .history = true }) catch return 1;
+            steps.append(allocator, .{ .at_ms = nowMs() + 800, .bytes = late.toOwnedSlice(allocator) catch return 1, .history = true }) catch return 1;
         }
         turns.deinit(allocator);
     } else writeOut(FC_IDLE ++ "Claude Code v0.0.0 (smoke fake)\r\n" ++ FC_LIVE);
@@ -11290,7 +11319,11 @@ fn fakeClaude(allocator: std.mem.Allocator, args: []const [*:0]const u8) u8 {
                 sd.erase = n;
             };
             if (s.picker) picker = true;
-            if (std.mem.indexOf(u8, s.bytes, "\x1b]133;D") != null) fcStatus(allocator, args, true);
+            if (std.mem.indexOf(u8, s.bytes, "\x1b]133;D") != null) {
+                fcAppend(FC_ENDED, "turn");
+                fcStatus(allocator, args, true);
+            }
+            if (s.history) fcAppend(FC_REPRINTED, "history");
             allocator.free(s.bytes);
         }
         var pfd = c.struct_pollfd{ .fd = 0, .events = c.POLLIN, .revents = 0 };
@@ -11329,7 +11362,7 @@ fn fakeClaude(allocator: std.mem.Allocator, args: []const [*:0]const u8) u8 {
                         const done = std.fmt.allocPrint(allocator, "\r\x1b[4A\x1b[JSet model to {s} for this session only\r\n" ++ FC_LIVE ++ "\x1b]133;C\x07\x1b]133;D\x07\x07", .{label}) catch return 1;
                         defer allocator.free(done);
                         // Applied a moment later, like the real one.
-                        fcSchedule(allocator, &steps, 600, done, false);
+                        fcSchedule(allocator, &steps, 300, done, false);
                     },
                     '\r' => {
                         model_picker = false;
@@ -11356,7 +11389,7 @@ fn fakeClaude(allocator: std.mem.Allocator, args: []const [*:0]const u8) u8 {
                 const answer = std.fmt.allocPrint(allocator, "\r\x1b[5A\x1b[Jclaude: permission answered {s}\r\n" ++ FC_LIVE, .{label}) catch return 1;
                 writeOut(answer);
                 allocator.free(answer);
-                fcSchedule(allocator, &steps, 200, FC_END, false);
+                fcSchedule(allocator, &steps, 100, FC_END, false);
                 continue;
             }
             switch (b) {
@@ -11457,13 +11490,14 @@ fn fcTurn(allocator: std.mem.Allocator, steps: *std.ArrayList(FcStep), text: []c
         }
     }.f;
     if (has(text, "permission")) {
-        fcSchedule(allocator, steps, 300, FC_PERMISSION, true);
+        fcSchedule(allocator, steps, 100, FC_PERMISSION, true);
     } else if (has(text, "two parts")) {
         // A turn end while a background agent still runs, then the
-        // continuation turn once it finished.
-        fcSchedule(allocator, steps, 300, FC_ERASE ++ "claude: part one\r\n" ++ FC_LIVE ++ "\x1b]133;C\x07\x1b]133;D\x07\x07" ++
+        // continuation turn once it finished (the stage says when).
+        fcSchedule(allocator, steps, 100, FC_ERASE ++ "claude: part one\r\n" ++ FC_LIVE ++ "\x1b]133;C\x07\x1b]133;D\x07\x07" ++
             FC_ERASE ++ "Waiting for 1 background agent to finish\r\n" ++ FC_LIVE, false);
-        fcSchedule(allocator, steps, 3500, FC_BUSY ++ "\x1b]133;A\x07" ++ FC_ERASE ++ " Agent \"helper\" finished \xc2\xb7 3s\r\nclaude: part two\r\n" ++ FC_LIVE ++ FC_END, false);
+        fcSchedule(allocator, steps, 100, FC_BUSY ++ "\x1b]133;A\x07" ++ FC_ERASE ++ " Agent \"helper\" finished \xc2\xb7 3s\r\nclaude: part two\r\n" ++ FC_LIVE ++ FC_END, false);
+        steps.items[steps.items.len - 1].told = true;
     } else if (std.mem.startsWith(u8, text, "flood ")) {
         const count = std.fmt.parseInt(u32, text["flood ".len..], 10) catch 3;
         var body: std.ArrayList(u8) = .empty;
@@ -11471,8 +11505,8 @@ fn fcTurn(allocator: std.mem.Allocator, steps: *std.ArrayList(FcStep), text: []c
         var k: u32 = 1;
         while (k <= count) : (k += 1) body.print(a, "claude: flood message {d}\r\ntool: Step {d}\r\n", .{ k, k }) catch return;
         body.appendSlice(a, FC_LIVE) catch return;
-        fcSchedule(allocator, steps, 300, body.items, false);
-        fcSchedule(allocator, steps, 400, FC_END, false);
+        fcSchedule(allocator, steps, 100, body.items, false);
+        fcSchedule(allocator, steps, 150, FC_END, false);
     } else {
         const reply: []const u8 = if (std.mem.eql(u8, text, "recall")) blk: {
             const past = readfile.cappedAlloc(a, conv_path, 1 << 20) catch break :blk "first prompt was: (none)";
@@ -11493,10 +11527,10 @@ fn fcTurn(allocator: std.mem.Allocator, steps: *std.ArrayList(FcStep), text: []c
                 _ = c.fwrite(rec.ptr, 1, rec.len, file);
             }
         }
-        const delay: i64 = if (has(text, "glacial")) 12_000 else if (has(text, "slow")) 1500 else 300;
+        const delay: i64 = if (has(text, "glacial")) 12_000 else if (has(text, "slow")) 500 else 100;
         const answer = std.fmt.allocPrint(a, FC_ERASE ++ "claude: {s}\r\n" ++ FC_LIVE, .{reply}) catch return;
         fcSchedule(allocator, steps, delay, answer, false);
-        fcSchedule(allocator, steps, delay + 100, FC_END, false);
+        fcSchedule(allocator, steps, delay + 50, FC_END, false);
         if (has(text, "until told")) for (steps.items[steps.items.len - 2 ..]) |*step| {
             step.told = true;
         };
@@ -11596,27 +11630,27 @@ const FakeOc = struct {
             const id1 = std.fmt.allocPrint(a, "msg_a{d}_1", .{n}) catch return .{ .status = 500 };
             if (overloaded) {
                 // The provider gave up on the turn: opencode's APIError.
-                self.ev(200, "{{\"type\":\"message.updated\",\"properties\":{{\"sessionID\":\"" ++ SES ++ "\",\"info\":{{\"id\":\"{s}\",\"role\":\"assistant\",\"sessionID\":\"" ++ SES ++ "\",\"time\":{{\"created\":1,\"completed\":2}},\"error\":{{\"name\":\"APIError\",\"data\":{{\"message\":\"Service Unavailable\",\"statusCode\":503}}}}}}}}}}", .{id1});
-                self.status(300, "idle");
+                self.ev(100, "{{\"type\":\"message.updated\",\"properties\":{{\"sessionID\":\"" ++ SES ++ "\",\"info\":{{\"id\":\"{s}\",\"role\":\"assistant\",\"sessionID\":\"" ++ SES ++ "\",\"time\":{{\"created\":1,\"completed\":2}},\"error\":{{\"name\":\"APIError\",\"data\":{{\"message\":\"Service Unavailable\",\"statusCode\":503}}}}}}}}}}", .{id1});
+                self.status(150, "idle");
             } else if (std.mem.indexOf(u8, text, "two questions") != null) {
-                self.ev(200, "{{\"type\":\"question.asked\",\"properties\":{{\"id\":\"que_{d}\",\"sessionID\":\"" ++ SES ++ "\",\"questions\":[" ++
+                self.ev(100, "{{\"type\":\"question.asked\",\"properties\":{{\"id\":\"que_{d}\",\"sessionID\":\"" ++ SES ++ "\",\"questions\":[" ++
                     "{{\"question\":\"Which file?\",\"header\":\"File\",\"options\":[{{\"label\":\"a.zig\"}},{{\"label\":\"b.zig\"}}]}}," ++
                     "{{\"question\":\"Which checks?\",\"header\":\"Checks\",\"multiple\":true,\"custom\":false,\"options\":[{{\"label\":\"lint\"}},{{\"label\":\"test\"}}]}}]}}}}", .{n});
             } else if (std.mem.indexOf(u8, text, "permission") != null) {
-                self.ev(200, "{{\"type\":\"permission.asked\",\"properties\":{{\"id\":\"per_{d}\",\"sessionID\":\"" ++ SES ++ "\",\"permission\":\"bash\",\"patterns\":[\"rm notes.md\"]}}}}", .{n});
+                self.ev(100, "{{\"type\":\"permission.asked\",\"properties\":{{\"id\":\"per_{d}\",\"sessionID\":\"" ++ SES ++ "\",\"permission\":\"bash\",\"patterns\":[\"rm notes.md\"]}}}}", .{n});
             } else if (briefTail(text)) |tail| {
                 const reply = std.fmt.allocPrint(a, "brief: {s}", .{tail}) catch return .{ .status = 500 };
-                self.answer(200, id1, reply);
-                self.status(300, "idle");
+                self.answer(100, id1, reply);
+                self.status(150, "idle");
             } else if (std.mem.indexOf(u8, text, "two messages") != null) {
-                self.answer(200, id1, "alpha one");
+                self.answer(100, id1, "alpha one");
                 const id2 = std.fmt.allocPrint(a, "msg_a{d}_2", .{n}) catch return .{ .status = 500 };
-                self.answer(1500, id2, "beta two");
-                self.status(1600, "idle");
+                self.answer(600, id2, "beta two");
+                self.status(650, "idle");
             } else {
                 const reply = std.fmt.allocPrint(a, "echo: {s} model={s} variant={s}", .{ text, model, p.variant orelse "default" }) catch return .{ .status = 500 };
-                self.answer(200, id1, reply);
-                self.status(300, "idle");
+                self.answer(100, id1, reply);
+                self.status(150, "idle");
             }
             return .{ .status = 204 };
         }
@@ -11787,7 +11821,7 @@ fn sideQuestions(m: *Mcp, arena: std.mem.Allocator, caps: std.json.ObjectMap) vo
     expectFact(idle, "state", "idle", "agent_ask idle: state");
     if (!idle.get("panel_closed").?.bool) fail("agent_ask idle: the panel was not closed");
     if (idle.get("watch_command") != null or idle.get("events") != null) fail("agent_ask: a side question handed out a watch_command or events");
-    const quiet = agentCall(m, arena, "agent_wait", "{\"agent\":\"claude-1\",\"timeout_ms\":1500}", "agent_wait after agent_ask", false, 15_000);
+    const quiet = agentCall(m, arena, "agent_wait", "{\"agent\":\"claude-1\",\"timeout_ms\":700}", "agent_wait after agent_ask", false, 15_000);
     expectFact(quiet, "outcome", "still_working", "agent_wait after agent_ask: a side question raised a wake-up");
     if (quiet.get("events").?.array.items.len != 0) fail("agent_wait after agent_ask: a side question raised an event");
     if (recordCount(m, arena) != recs_before) fail("agent_ask idle: the side question left a record");
@@ -11820,9 +11854,23 @@ fn sideQuestions(m: *Mcp, arena: std.mem.Allocator, caps: std.json.ObjectMap) vo
 
 /// One agent_* call: its structuredContent, the reply line kept in `arena`.
 fn agentCall(m: *Mcp, arena: std.mem.Allocator, name: []const u8, args_json: []const u8, comptime what: []const u8, comptime want_error: bool, timeout_ms: i64) std.json.ObjectMap {
+    const t0 = nowMs();
     m.sendToolAllocated(name, args_json);
     const line = arena.dupe(u8, m.recvLine(timeout_ms)) catch fail(what ++ ": oom");
+    Mcp.sayCall(what, t0);
     return capSc(arena, line, what, want_error);
+}
+
+/// Wait until agent_list shows the agent named `name` in `state`.
+fn waitListed(m: *Mcp, arena: std.mem.Allocator, name: []const u8, state: []const u8, comptime what: []const u8) void {
+    const until = nowMs() + 20_000;
+    while (true) {
+        for (agentCall(m, arena, "agent_list", "{}", what, false, 15_000).get("agents").?.array.items) |it| {
+            if (std.mem.eql(u8, it.object.get("name").?.string, name) and std.mem.eql(u8, it.object.get("state").?.string, state)) return;
+        }
+        if (nowMs() > until) fail(what);
+        _ = c.usleep(50_000);
+    }
 }
 
 /// `s` without the ` at HH:MM` a wake line puts after its kind.
@@ -11964,6 +12012,49 @@ fn eventKinds(o: std.json.ObjectMap, kind: []const u8) usize {
     return n;
 }
 
+/// What every agent stage's daemons and agents inherit: this binary answers
+/// as the apps. @return its path as JSON, for agent_open's `binary`.
+fn fakeAgents(arena: std.mem.Allocator) []const u8 {
+    var self_buf: [4096]u8 = undefined;
+    const self_exe = platform.exePath(&self_buf) orelse fail("agent stage: own executable path");
+    _ = c.setenv(FAKE_AGENT_ENV, "1", 1);
+    // What a nested Claude Code must never inherit; the fake refuses to
+    // start with either (the adapter's unset_env removes CLAUDE*).
+    _ = c.setenv("CLAUDE_CODE_CHILD_SESSION", "1", 1);
+    _ = c.setenv("CLAUDE_CONFIG_DIR", "/nonexistent-smoke-claude", 1);
+    // Like the real one: listening long before it answers, and a request
+    // in between is never answered (agent_open's event stream used to be
+    // exactly that request, and timed out). Past the first health probe.
+    _ = c.setenv(FAKE_OC_DEAF_ENV, "1500", 1);
+    return std.fmt.allocPrint(arena, "{f}", .{std.json.fmt(self_exe, .{})}) catch fail("oom");
+}
+
+/// The shipped Claude Code adapter with short pauses, as a user file that
+/// overrides it: a real terminal app needs them between a text and its
+/// Enter and around a redraw, the fake draws each screen in one write.
+fn quickClaude(arena: std.mem.Allocator) void {
+    var json: []const u8 = for (@import("agent_adapters").shipped) |f| {
+        if (std.mem.eql(u8, f.file, "claude.json")) break f.json;
+    } else fail("no shipped claude adapter");
+    for ([_][2][]const u8{
+        .{ "\"sleep_ms\": 800", "\"sleep_ms\": 50" },
+        .{ "\"sleep_ms\": 300", "\"sleep_ms\": 50" },
+        .{ "\"ready_settle_ms\": 800", "\"ready_settle_ms\": 200" },
+        .{ "\"settle_ms\": 1500", "\"settle_ms\": 500" },
+        .{ "\"settle_ms\": 1000", "\"settle_ms\": 300" },
+    }) |pause| {
+        if (std.mem.indexOf(u8, json, pause[0]) == null) fail("the shipped claude adapter has other pauses: change quickClaude");
+        json = std.mem.replaceOwned(u8, arena, json, pause[0], pause[1]) catch fail("oom");
+    }
+    const cfg = std.mem.span(@as([*:0]const u8, @ptrCast(c.getenv("XDG_CONFIG_HOME") orelse fail("no XDG_CONFIG_HOME"))));
+    const dir = std.fmt.allocPrintSentinel(arena, "{s}/sketerm/agents", .{cfg}, 0) catch fail("oom");
+    pathz.makeDirs(dir, 0o700) catch fail("mkdir for the quick claude adapter");
+    const path = std.fmt.allocPrintSentinel(arena, "{s}/claude.json", .{dir}, 0) catch fail("oom");
+    const f = c.fopen(path.ptr, "w") orelse fail("write the quick claude adapter");
+    defer _ = c.fclose(f);
+    if (c.fwrite(json.ptr, 1, json.len, f) != json.len) fail("write the quick claude adapter");
+}
+
 /// The agent_* tools end to end against the REAL server, with this binary
 /// as the agent apps: a fake Claude Code (screen source) and a fake
 /// opencode server plus its attached TUI (API source).
@@ -12095,7 +12186,7 @@ fn agentFactsCheck(m: *Mcp, arena: std.mem.Allocator, rt: []const u8, place: []c
     while (nowMs() < deadline) {
         before = listedFacts(m, arena, id).facts;
         if (factNum(before, "context_window_tokens") != null) break;
-        _ = c.usleep(500_000);
+        _ = c.usleep(100_000);
     }
     if (factNum(before, "context_window_tokens") != 200000) fail(what ++ ": agent_list never showed the context window size the status line reported");
     if (factNum(before, "context_used_percent") != null or factNum(before, "rate_7d_used_percent") != null)
@@ -12112,7 +12203,7 @@ fn agentFactsCheck(m: *Mcp, arena: std.mem.Allocator, rt: []const u8, place: []c
         after = l.facts;
         raw = l.raw;
         if (factNum(after, "context_used_percent") != null) break;
-        _ = c.usleep(500_000);
+        _ = c.usleep(100_000);
     }
     if (factNum(after, "context_used_percent") != 14) fail(what ++ ": agent_list never showed the 14% the status line reported after the turn");
     if (factNum(after, "context_used_tokens") != 27656) fail(what ++ ": context_used_tokens is not the summed current usage");
@@ -12150,28 +12241,15 @@ fn agentFactsCheck(m: *Mcp, arena: std.mem.Allocator, rt: []const u8, place: []c
     say("smoke-mcp: " ++ what ++ ": facts unknown before the first prompt, then 14% and the 7-day limit; the user's status command still ran ok");
 }
 
+///
+/// Several parts: `agentStage` and `agentReturnStage` with `quickClaude`,
+/// `agentOpencodeStage` with the shipped adapter as it is.
 fn agentStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
-    var self_buf: [4096]u8 = undefined;
-    const self_exe = platform.exePath(&self_buf) orelse fail("agent stage: own executable path");
-    _ = c.setenv(FAKE_AGENT_ENV, "1", 1);
-    // What a nested Claude Code must never inherit; the fake refuses to
-    // start with either (the adapter's unset_env removes CLAUDE*).
-    _ = c.setenv("CLAUDE_CODE_CHILD_SESSION", "1", 1);
-    _ = c.setenv("CLAUDE_CONFIG_DIR", "/nonexistent-smoke-claude", 1);
-    // Like the real one: listening long before it answers, and a request
-    // in between is never answered (agent_open's event stream used to be
-    // exactly that request, and timed out).
-    _ = c.setenv(FAKE_OC_DEAF_ENV, "4500", 1);
-    defer {
-        _ = unsetEnv(FAKE_AGENT_ENV);
-        _ = unsetEnv("CLAUDE_CODE_CHILD_SESSION");
-        _ = unsetEnv("CLAUDE_CONFIG_DIR");
-        _ = unsetEnv(FAKE_OC_DEAF_ENV);
-    }
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const bin_json = std.fmt.allocPrint(arena, "{f}", .{std.json.fmt(self_exe, .{})}) catch fail("oom");
+    const bin_json = fakeAgents(arena);
+    quickClaude(arena);
 
     {
         var m = Mcp.spawn(allocator, exe, &.{});
@@ -12282,9 +12360,11 @@ fn agentStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8
         // match: a message of an unfinished turn (a background agent runs).
         const matched = agentCall(&m, arena, "agent_send", "{\"agent\":\"claude-1\",\"text\":\"two parts\",\"match\":\"PART ONE\",\"timeout_ms\":20000}", "agent_send match", false, 45_000);
         expectFact(matched, "outcome", "match", "agent_send: match outcome");
+        fcAppend(FC_TOLD, "");
         const rest = agentCall(&m, arena, "agent_wait", "{\"agent\":\"claude-1\",\"timeout_ms\":20000}", "agent_wait", false, 45_000);
         expectFact(rest, "outcome", "done", "agent_wait: outcome");
         expectFact(rest, "message", "part two", "agent_wait: final message");
+        fcReset(FC_TOLD);
 
         sideQuestions(&m, arena, caps);
 
@@ -12297,6 +12377,7 @@ fn agentStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8
 
         // The loop observes agents between calls, and a turn that ended
         // while an unrelated call blocked the loop reads correctly after.
+        fcReset(FC_ENDED);
         const slow = agentCall(&m, arena, "agent_send", "{\"agent\":\"claude-1\",\"text\":\"slow reply\",\"timeout_ms\":0}", "agent_send slow", false, 15_000);
         expectSentOrWorking(slow, "agent_send slow: outcome");
         // Everything before the slow turn, handed out now.
@@ -12304,7 +12385,8 @@ fn agentStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8
         var one_shot = Waiter.start(scStr(slow, "watch_command", "agent_send slow"));
         const term = agentCall(&m, arena, "term_open", "{}", "term_open", false, 30_000);
         const term_id = term.get("term").?.integer;
-        _ = agentCall(&m, arena, "term_exec", std.fmt.allocPrint(arena, "{{\"term\":{d},\"command\":\"sleep 3\",\"timeout_ms\":20000}}", .{term_id}) catch fail("oom"), "term_exec sleep", false, 45_000);
+        var ended_buf: [1024]u8 = undefined;
+        _ = agentCall(&m, arena, "term_exec", std.fmt.allocPrint(arena, "{{\"term\":{d},\"command\":\"until [ -e '{s}' ]; do sleep 0.05; done; sleep 0.2\",\"timeout_ms\":20000}}", .{ term_id, fcPath(&ended_buf, FC_ENDED) }) catch fail("oom"), "term_exec past the slow turn's end", false, 45_000);
         const woke = one_shot.finish(arena, 15_000, "one-shot waiter");
         // The plain waiter prints the push's text: the line, then the answer.
         if (std.mem.indexOf(u8, untimed(arena, woke), std.fmt.allocPrint(arena, "{s} done: echo: slow reply [state idle]\n\necho: slow reply\n", .{c1}) catch fail("oom")) == null or
@@ -12316,7 +12398,7 @@ fn agentStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8
         if (one_shot.status != 0) fail("the one-shot waiter did not exit 0");
         // ONE delivery state: the waiter's line went into the assistant's
         // context, so agent_wait does not wake for that done again...
-        const slow_done = agentCall(&m, arena, "agent_wait", "{\"agent\":\"claude-1\",\"timeout_ms\":1500}", "agent_wait slow", false, 15_000);
+        const slow_done = agentCall(&m, arena, "agent_wait", "{\"agent\":\"claude-1\",\"timeout_ms\":700}", "agent_wait slow", false, 15_000);
         expectFact(slow_done, "outcome", "still_working", "agent_wait slow: the waiter's done woke the tool again");
         if (eventKinds(slow_done, "done") != 0) fail("agent_wait slow: repeated the done the waiter delivered");
         // ...and the answer it printed is handed out like a push's: the read
@@ -12337,7 +12419,7 @@ fn agentStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8
         const c1_done = std.fmt.allocPrint(arena, "{s} done", .{c1}) catch fail("oom");
         const follow_cmd = std.fmt.allocPrint(arena, "{s} --follow", .{scStr(slow_done, "watch_command", "agent_wait slow")}) catch fail("oom");
         var follower = Waiter.start(follow_cmd);
-        _ = c.usleep(300_000);
+        _ = c.usleep(100_000);
         for (1..3) |n| {
             // Distinct prompts: the same prompt and answer again would read
             // as the app reprinting its last turn.
@@ -12355,7 +12437,7 @@ fn agentStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8
         expectFact(more, "outcome", "done", "agent_send more: outcome");
 
         // The model picker: agent_set returns once the app CONFIRMED the
-        // change (the fake applies it 600 ms after `s`), so the very next
+        // change (the fake applies it 300 ms after `s`), so the very next
         // call finds the agent idle instead of `waiting for an answer`.
         const before_set = agentCall(&m, arena, "agent_read", "{\"agent\":\"claude-1\"}", "agent_read before set", false, 15_000).get("next_since").?.integer;
         const set_model = agentCall(&m, arena, "agent_set", "{\"agent\":\"claude-1\",\"model\":\"Haiku\",\"timeout_ms\":20000}", "agent_set model", false, 45_000);
@@ -12429,7 +12511,7 @@ fn agentStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8
             fail("agent_wait agents: watch_command is not an --any waiter on both");
         }
         var any_waiter = Waiter.start(any_cmd);
-        _ = c.usleep(300_000);
+        _ = c.usleep(100_000);
         _ = agentCall(&m, arena, "agent_send", "{\"agent\":\"claude-2\",\"text\":\"slow from two\",\"timeout_ms\":0}", "agent_send claude-2", false, 15_000);
         const any_out = any_waiter.finish(arena, 15_000, "--any waiter");
         if (std.mem.indexOf(u8, untimed(arena, any_out), std.fmt.allocPrint(arena, "{s} done: echo: slow from two", .{c2}) catch fail("oom")) == null) {
@@ -12440,22 +12522,29 @@ fn agentStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8
         // (a turn, a record), and a prompt the app swallows (the fake goes
         // deaf, as a wedged Claude Code did) fails as not_delivered, on the
         // one-agent path with timeout_ms 0 and on the agents path, never
-        // as `sent`.
+        // as `sent`. Another server takes the deaf agent over for that: one
+        // that waits a second for the evidence, not the ten of the others.
         const deafened = agentCall(&m, arena, "agent_send", "{\"agent\":\"claude-2\",\"text\":\"go deaf\",\"timeout_ms\":20000}", "agent_send go deaf", false, 45_000);
         expectFact(deafened, "outcome", "done", "agent_send go deaf: outcome");
-        const caps_d = agentCall(&m, arena, "capabilities", "{}", "capabilities delivery", false, 15_000);
+        const caps_m = agentCall(&m, arena, "capabilities", "{}", "capabilities default delivery", false, 15_000);
+        if (caps_m.get("agent_delivery").?.object.get("confirm_ms").?.integer != 10_000) fail("capabilities: agent_delivery's confirm_ms is not the default 10 s");
+        var hasty = Mcp.spawnWith(allocator, exe, .{ .set_env = &.{.{ "SKETERM_MCP_AGENT_CONFIRM_MS", "1000" }} });
+        hasty.initialize();
+        _ = agentCall(&hasty, arena, "agent_attach", "{\"agent\":\"claude-2\",\"takeover\":true}", "agent_attach the deaf agent", false, 30_000);
+        const caps_d = agentCall(&hasty, arena, "capabilities", "{}", "capabilities delivery", false, 15_000);
         const deliv = (caps_d.get("agent_delivery") orelse fail("capabilities: no agent_delivery")).object;
         expectFact(deliv, "error_code", "not_delivered", "capabilities: agent_delivery error code");
         {
             const t0 = nowMs();
-            const lost = agentCall(&m, arena, "agent_send", "{\"agent\":\"claude-2\",\"text\":\"are you there\",\"timeout_ms\":0}", "agent_send to a deaf app", true, 45_000);
+            const lost = agentCall(&hasty, arena, "agent_send", "{\"agent\":\"claude-2\",\"text\":\"are you there\",\"timeout_ms\":0}", "agent_send to a deaf app", true, 45_000);
             const err = (lost.get("error") orelse fail("agent_send to a deaf app: no error")).object;
             expectFact(err, "code", "not_delivered", "agent_send to a deaf app: code");
             const details = (err.get("details") orelse fail("agent_send to a deaf app: no details")).object;
             expectFact(details, "state", "idle", "agent_send to a deaf app: the state it was left in");
             if (nowMs() - t0 < deliv.get("confirm_ms").?.integer) fail("agent_send to a deaf app: failed before the confirmation bound");
         }
-        _ = agentCall(&m, arena, "agent_close", "{\"agent\":\"claude-2\"}", "agent_close claude-2", false, 15_000);
+        _ = agentCall(&hasty, arena, "agent_close", "{\"agent\":\"claude-2\"}", "agent_close claude-2", false, 15_000);
+        hasty.closeStdinWait();
 
         // The follower push route (the opencode plugin's): found by the
         // pid that started the server, it follows agents opened after it,
@@ -12489,8 +12578,7 @@ fn agentStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8
             if (after_push.get("records").?.array.items.len != 0) fail("agent_read: repeated the answer the push carried");
             _ = agentCall(&m, arena, "agent_close", "{\"agent\":\"claude-3\"}", "agent_close claude-3", false, 15_000);
             // A server follower outlives the agents it watched.
-            _ = c.usleep(300_000);
-            if (std.mem.indexOf(u8, pushed.out.items, "\"type\":\"end\"") != null) fail("the --server follower ended when its agent closed");
+            if (pushed.waitFor(arena, "\"type\":\"end\"", 1, 300)) fail("the --server follower ended when its agent closed");
             pushed.stop();
         }
 
@@ -12534,7 +12622,7 @@ fn agentStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8
                 fail("the channel notification is not the done with its answer");
             }
             // Delivered once: neither a wait nor a read repeats it.
-            const ch_after = agentCall(&ch, arena, "agent_wait", "{\"agent\":\"claude-ch\",\"timeout_ms\":1500}", "agent_wait after channel", false, 15_000);
+            const ch_after = agentCall(&ch, arena, "agent_wait", "{\"agent\":\"claude-ch\",\"timeout_ms\":700}", "agent_wait after channel", false, 15_000);
             if (eventKinds(ch_after, "done") != 0) fail("agent_wait: repeated the done the channel delivered");
             if (agentCall(&ch, arena, "agent_read", "{\"agent\":\"claude-ch\"}", "agent_read after channel", false, 15_000).get("records").?.array.items.len != 0)
                 fail("agent_read: repeated the answer the channel carried");
@@ -12550,8 +12638,21 @@ fn agentStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8
             say("smoke-mcp: agents: push routes (channel notification with the answer once, --server follower with later agents) ok");
         }
 
-        // Claude Code's facts through its status line command (after the
-        // checks above that read the fake's launch log from its start).
+        m.closeStdinWait();
+    }
+}
+
+/// The opencode side, and what needs only one or two Claude Code turns.
+fn agentOpencodeStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const bin_json = fakeAgents(arena);
+    const mux_sock = std.fmt.allocPrint(arena, "{s}/sketerm/mux.sock", .{rt}) catch fail("oom");
+    {
+        var m = Mcp.spawn(allocator, exe, &.{});
+        m.initialize();
+        // Claude Code's facts through its status line command.
         agentFactsCheck(&m, arena, rt, std.fmt.allocPrint(arena, "\"binary\":{s}", .{bin_json}) catch fail("oom"), true, "facts (local)");
 
         // ── opencode (API source) ───────────────────────────────────
@@ -12672,6 +12773,119 @@ fn agentStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8
         m.closeStdinWait();
     }
 
+    // ── an opencode agent without its TUI re-attaches, and its TUI setting
+    // (agent_set tui) survives the next re-attach ──
+    {
+        var d1 = Mcp.spawn(allocator, exe, &.{ "--name", "ocdur" });
+        d1.initialize();
+        const opened = agentCall(&d1, arena, "agent_open", std.fmt.allocPrint(arena, "{{\"app\":\"opencode\",\"name\":\"oc-dur\",\"binary\":{s},\"prompt\":\"before restart\",\"timeout_ms\":30000}}", .{bin_json}) catch fail("oom"), "durable opencode agent_open", false, 45_000);
+        const server = arena.dupe(u8, scStr(opened, "server_session", "durable opencode agent_open")) catch fail("oom");
+        const tui_session = std.fmt.allocPrint(arena, "agent-{s}", .{scStr(opened, "agent", "durable opencode agent_open")}) catch fail("oom");
+        expectFact(opened, "session", server, "durable opencode: no TUI, the server's session");
+        d1.closeStdinWait();
+        var d2 = Mcp.spawn(allocator, exe, &.{ "--name", "ocdur" });
+        d2.initialize();
+        const back = agentCall(&d2, arena, "agent_send", "{\"agent\":\"oc-dur\",\"text\":\"after restart\",\"timeout_ms\":20000}", "durable opencode agent_send", false, 45_000);
+        expectFact(back, "message", "echo: after restart model=default variant=default", "durable opencode: the re-attached agent answers");
+        expectFact(back, "session", server, "durable opencode: re-attached without a TUI");
+        if (back.get("tui").?.bool) fail("durable opencode: a TUI appeared on re-attach");
+        const on = agentCall(&d2, arena, "agent_set", "{\"agent\":\"oc-dur\",\"tui\":true}", "durable opencode agent_set tui", false, 30_000);
+        expectFact(on, "session", tui_session, "durable opencode: agent_set tui started it");
+        d2.closeStdinWait();
+        var d3 = Mcp.spawn(allocator, exe, &.{ "--name", "ocdur" });
+        d3.initialize();
+        const again = agentCall(&d3, arena, "agent_list", "{\"detail\":true}", "durable opencode agent_list", false, 15_000).get("agents").?.array.items;
+        if (again.len != 1 or !std.mem.eql(u8, again[0].object.get("session").?.string, tui_session)) fail("durable opencode: the TUI was not re-attached");
+        const closed = agentCall(&d3, arena, "agent_close", "{\"agent\":\"oc-dur\"}", "durable opencode agent_close", false, 15_000);
+        if (closed.get("sessions").?.array.items.len != 2) fail("durable opencode agent_close: not the TUI and the server");
+        waitUnlisted(allocator, mux_sock, tui_session, "durable opencode agent_close TUI");
+        waitUnlisted(allocator, mux_sock, server, "durable opencode agent_close server");
+        d3.closeStdinWait();
+        say("smoke-mcp: agents: an opencode agent without its TUI re-attaches; agent_set tui survives the next ok");
+    }
+
+    // ── a permission policy per app, and retry on overload ───────────
+    {
+        var m = Mcp.spawn(allocator, exe, &.{});
+        m.initialize();
+        const caps = agentCall(&m, arena, "capabilities", "{}", "capabilities permissions", false, 15_000);
+        if (!caps.get("agent_permissions").?.bool) fail("capabilities: agent_permissions is false");
+        if (!caps.get("agent_gone_on_reconnect").?.bool) fail("capabilities: agent_gone_on_reconnect is false");
+        const rc = caps.get("agent_retry_on_overload").?.object;
+        if (!rc.get("available").?.bool or rc.get("classes").?.array.items.len != 1 or !std.mem.eql(u8, rc.get("classes").?.array.items[0].string, "overloaded"))
+            fail("capabilities: agent_retry_on_overload does not name the overloaded class");
+
+        // A name the app does not take is refused, naming the ones it does.
+        const bad = agentCall(&m, arena, "agent_open", std.fmt.allocPrint(arena, "{{\"app\":\"opencode\",\"binary\":{s},\"permissions\":{{\"Bash\":\"allow\"}}}}", .{bin_json}) catch fail("oom"), "agent_open unknown permission", true, 15_000);
+        const bad_msg = bad.get("error").?.object.get("message").?.string;
+        if (std.mem.indexOf(u8, bad_msg, "external_directory") == null) {
+            say(bad_msg);
+            fail("agent_open permissions: the refusal does not name what opencode takes");
+        }
+        // Claude Code's own --settings in args is never overwritten.
+        _ = agentCall(&m, arena, "agent_open", std.fmt.allocPrint(arena, "{{\"app\":\"claude\",\"binary\":{s},\"args\":[\"--settings\",\"{{}}\"],\"permissions\":{{\"Edit\":\"deny\"}}}}", .{bin_json}) catch fail("oom"), "agent_open clobbered settings", true, 15_000);
+
+        // Claude Code: --settings permissions lists on its argv.
+        resetStarts();
+        const cl = agentCall(&m, arena, "agent_open", std.fmt.allocPrint(arena, "{{\"app\":\"claude\",\"name\":\"perm-claude\",\"binary\":{s},\"permissions\":{{\"Bash(git *)\":\"allow\",\"Edit\":\"deny\"}},\"timeout_ms\":30000}}", .{bin_json}) catch fail("oom"), "agent_open claude permissions", false, 45_000);
+        if (!std.mem.eql(u8, cl.get("permissions").?.object.get("Edit").?.string, "deny")) fail("agent_open claude: no permissions fact");
+        {
+            var buf: [1024]u8 = undefined;
+            const starts = readfile.cappedAlloc(arena, fcPath(&buf, FC_STARTS), 1 << 20) catch fail("no starts recorded");
+            // ONE settings document: the policy and the facts' status command.
+            if (std.mem.indexOf(u8, starts, "\x00--settings\x00{\"permissions\":{\"allow\":[\"Bash(git *)\"],\"deny\":[\"Edit\"]},\"statusLine\":{\"type\":\"command\",\"command\":\"/bin/sh -c ") == null or
+                std.mem.count(u8, starts, "\x00--settings\x00") != 1)
+            {
+                say(starts);
+                fail("agent_open claude permissions: --settings did not reach Claude Code's argv");
+            }
+        }
+        _ = agentCall(&m, arena, "agent_close", "{\"agent\":\"perm-claude\"}", "agent_close perm-claude", false, 15_000);
+
+        // opencode: merged into the caller's own config document.
+        const oc = agentCall(&m, arena, "agent_open", std.fmt.allocPrint(arena, "{{\"app\":\"opencode\",\"name\":\"retry-oc\",\"binary\":{s},\"env\":{{\"OPENCODE_CONFIG_CONTENT\":\"{{\\\"model\\\":\\\"fakeprov/m1\\\"}}\"}},\"permissions\":{{\"external_directory\":\"allow\",\"bash\":\"ask\"}},\"retry_on_overload\":{{\"max\":2,\"backoff_s\":1}},\"timeout_ms\":30000}}", .{bin_json}) catch fail("oom"), "agent_open opencode permissions", false, 45_000);
+        if (!std.mem.eql(u8, oc.get("permissions").?.object.get("external_directory").?.string, "allow")) fail("agent_open opencode: no permissions fact");
+        if (oc.get("retry_on_overload").?.object.get("max").?.integer != 2) fail("agent_open opencode: no retry_on_overload fact");
+        {
+            var buf: [1024]u8 = undefined;
+            const cfg = readfile.cappedAlloc(arena, fcPath(&buf, FAKE_OC_CONFIG), 1 << 20) catch fail("no opencode config recorded");
+            const want = "{\"model\":\"fakeprov/m1\",\"permission\":{\"external_directory\":\"allow\",\"bash\":\"ask\"}}\n";
+            if (!std.mem.endsWith(u8, cfg, want)) {
+                say(cfg);
+                fail("agent_open opencode permissions: the server's OPENCODE_CONFIG_CONTENT is not the caller's document with the policy merged in");
+            }
+        }
+        // One overload: retried after 1 s, the turn goes on, and the
+        // error reads as a notice, never a wake.
+        const once = agentCall(&m, arena, "agent_send", "{\"agent\":\"retry-oc\",\"text\":\"overload 1\",\"timeout_ms\":30000}", "agent_send overload once", false, 45_000);
+        expectFact(once, "outcome", "done", "retry on overload: the retried turn's done");
+        expectFact(once, "message", "echo: continue model=default variant=default", "retry on overload: the continue prompt's answer");
+        if (eventKinds(once, "error") != 0) fail("retry on overload: a retried overload woke the caller");
+        {
+            const all = agentCall(&m, arena, "agent_read", "{\"agent\":\"retry-oc\",\"detail\":\"all\",\"since\":0}", "agent_read retry notices", false, 15_000);
+            const json = std.json.Stringify.valueAlloc(arena, all.get("records").?, .{}) catch fail("oom");
+            if (std.mem.indexOf(u8, json, "retry 1 of 2") == null or std.mem.indexOf(u8, json, "went on after 1 retry") == null) {
+                say(json);
+                fail("retry on overload: no notice records of the retry");
+            }
+        }
+        // agent_set turns it off.
+        const off = agentCall(&m, arena, "agent_set", "{\"agent\":\"retry-oc\",\"retry_on_overload\":null}", "agent_set retry off", false, 15_000);
+        if (off.get("retry_on_overload") != null) fail("agent_set retry_on_overload null: still on");
+        _ = agentCall(&m, arena, "agent_close", "{\"agent\":\"retry-oc\"}", "agent_close retry-oc", false, 15_000);
+        m.closeStdinWait();
+        say("smoke-mcp: agents: permissions (claude --settings, opencode config merged, refusals) and retry on overload (recovered, off) ok");
+    }
+}
+
+/// Several agents at once, and agents that outlive their server.
+fn agentReturnStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const bin_json = fakeAgents(arena);
+    quickClaude(arena);
+
     // ── several agents: a one-call hand-off, a send to several with
     // interrupt, a wait for all, the final message, the compact list ──
     {
@@ -12720,7 +12934,7 @@ fn agentStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8
         // then sent as a new prompt; an unknown name fails alone.
         const glacial = agentCall(&m, arena, "agent_send", "{\"agent\":\"fan-a\",\"text\":\"glacial work\",\"timeout_ms\":0}", "agent_send glacial", false, 15_000);
         expectSentOrWorking(glacial, "agent_send glacial: outcome");
-        _ = c.usleep(500_000);
+        waitListed(&m, arena, "fan-a", "working", "agent_send glacial: the agent never read as working");
         const many = agentCall(&m, arena, "agent_send", "{\"agents\":[\"fan-a\",\"fan-b\",\"nope-x\"],\"text\":\"fan out\",\"interrupt\":true,\"timeout_ms\":20000}", "agent_send agents interrupt", false, 45_000);
         const mr = many.get("results").?.array.items;
         if (mr.len != 3 or many.get("failed").?.integer != 1) fail("agent_send agents: not three results with one failure");
@@ -12866,9 +13080,11 @@ fn agentStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8
         if (!std.mem.eql(u8, held.get("error").?.object.get("code").?.string, "conflict")) fail("resume: attach of an agent another live server holds is not conflict");
         const took = agentCall(&s3, arena, "agent_attach", "{\"agent\":\"probe\",\"takeover\":true}", "resume: takeover", false, 30_000);
         expectFact(took, "attach", "reattached", "resume: takeover outcome");
-        _ = c.usleep(1_500_000);
-        if (agentCall(&s2, arena, "agent_list", "{}", "resume: loser agent_list", false, 15_000).get("count").?.integer != 0)
-            fail("resume: the server that was taken over still lists the agent");
+        const lost_by = nowMs() + 15_000;
+        while (agentCall(&s2, arena, "agent_list", "{}", "resume: loser agent_list", false, 15_000).get("count").?.integer != 0) {
+            if (nowMs() > lost_by) fail("resume: the server that was taken over still lists the agent");
+            _ = c.usleep(50_000);
+        }
         s2.closeStdinWait();
 
         // Closed: gone, with the daemon's reason.
@@ -12917,111 +13133,6 @@ fn agentStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8
         if (c.stat(desc.ptr, &st) == 0) fail("durable: agent_close left the descriptor behind");
         d2.closeStdinWait();
         say("smoke-mcp: agents: a durable instance re-attaches its running agent ok");
-    }
-
-    // ── an opencode agent without its TUI re-attaches, and its TUI setting
-    // (agent_set tui) survives the next re-attach ──
-    {
-        const mux_sock = std.fmt.allocPrint(arena, "{s}/sketerm/mux.sock", .{rt}) catch fail("oom");
-        var d1 = Mcp.spawn(allocator, exe, &.{ "--name", "ocdur" });
-        d1.initialize();
-        const opened = agentCall(&d1, arena, "agent_open", std.fmt.allocPrint(arena, "{{\"app\":\"opencode\",\"name\":\"oc-dur\",\"binary\":{s},\"prompt\":\"before restart\",\"timeout_ms\":30000}}", .{bin_json}) catch fail("oom"), "durable opencode agent_open", false, 45_000);
-        const server = arena.dupe(u8, scStr(opened, "server_session", "durable opencode agent_open")) catch fail("oom");
-        const tui_session = std.fmt.allocPrint(arena, "agent-{s}", .{scStr(opened, "agent", "durable opencode agent_open")}) catch fail("oom");
-        expectFact(opened, "session", server, "durable opencode: no TUI, the server's session");
-        d1.closeStdinWait();
-        var d2 = Mcp.spawn(allocator, exe, &.{ "--name", "ocdur" });
-        d2.initialize();
-        const back = agentCall(&d2, arena, "agent_send", "{\"agent\":\"oc-dur\",\"text\":\"after restart\",\"timeout_ms\":20000}", "durable opencode agent_send", false, 45_000);
-        expectFact(back, "message", "echo: after restart model=default variant=default", "durable opencode: the re-attached agent answers");
-        expectFact(back, "session", server, "durable opencode: re-attached without a TUI");
-        if (back.get("tui").?.bool) fail("durable opencode: a TUI appeared on re-attach");
-        const on = agentCall(&d2, arena, "agent_set", "{\"agent\":\"oc-dur\",\"tui\":true}", "durable opencode agent_set tui", false, 30_000);
-        expectFact(on, "session", tui_session, "durable opencode: agent_set tui started it");
-        d2.closeStdinWait();
-        var d3 = Mcp.spawn(allocator, exe, &.{ "--name", "ocdur" });
-        d3.initialize();
-        const again = agentCall(&d3, arena, "agent_list", "{\"detail\":true}", "durable opencode agent_list", false, 15_000).get("agents").?.array.items;
-        if (again.len != 1 or !std.mem.eql(u8, again[0].object.get("session").?.string, tui_session)) fail("durable opencode: the TUI was not re-attached");
-        const closed = agentCall(&d3, arena, "agent_close", "{\"agent\":\"oc-dur\"}", "durable opencode agent_close", false, 15_000);
-        if (closed.get("sessions").?.array.items.len != 2) fail("durable opencode agent_close: not the TUI and the server");
-        waitUnlisted(allocator, mux_sock, tui_session, "durable opencode agent_close TUI");
-        waitUnlisted(allocator, mux_sock, server, "durable opencode agent_close server");
-        d3.closeStdinWait();
-        say("smoke-mcp: agents: an opencode agent without its TUI re-attaches; agent_set tui survives the next ok");
-    }
-
-    // ── a permission policy per app, and retry on overload ───────────
-    {
-        var m = Mcp.spawn(allocator, exe, &.{});
-        m.initialize();
-        const caps = agentCall(&m, arena, "capabilities", "{}", "capabilities permissions", false, 15_000);
-        if (!caps.get("agent_permissions").?.bool) fail("capabilities: agent_permissions is false");
-        if (!caps.get("agent_gone_on_reconnect").?.bool) fail("capabilities: agent_gone_on_reconnect is false");
-        const rc = caps.get("agent_retry_on_overload").?.object;
-        if (!rc.get("available").?.bool or rc.get("classes").?.array.items.len != 1 or !std.mem.eql(u8, rc.get("classes").?.array.items[0].string, "overloaded"))
-            fail("capabilities: agent_retry_on_overload does not name the overloaded class");
-
-        // A name the app does not take is refused, naming the ones it does.
-        const bad = agentCall(&m, arena, "agent_open", std.fmt.allocPrint(arena, "{{\"app\":\"opencode\",\"binary\":{s},\"permissions\":{{\"Bash\":\"allow\"}}}}", .{bin_json}) catch fail("oom"), "agent_open unknown permission", true, 15_000);
-        const bad_msg = bad.get("error").?.object.get("message").?.string;
-        if (std.mem.indexOf(u8, bad_msg, "external_directory") == null) {
-            say(bad_msg);
-            fail("agent_open permissions: the refusal does not name what opencode takes");
-        }
-        // Claude Code's own --settings in args is never overwritten.
-        _ = agentCall(&m, arena, "agent_open", std.fmt.allocPrint(arena, "{{\"app\":\"claude\",\"binary\":{s},\"args\":[\"--settings\",\"{{}}\"],\"permissions\":{{\"Edit\":\"deny\"}}}}", .{bin_json}) catch fail("oom"), "agent_open clobbered settings", true, 15_000);
-
-        // Claude Code: --settings permissions lists on its argv.
-        resetStarts();
-        const cl = agentCall(&m, arena, "agent_open", std.fmt.allocPrint(arena, "{{\"app\":\"claude\",\"name\":\"perm-claude\",\"binary\":{s},\"permissions\":{{\"Bash(git *)\":\"allow\",\"Edit\":\"deny\"}},\"timeout_ms\":30000}}", .{bin_json}) catch fail("oom"), "agent_open claude permissions", false, 45_000);
-        if (!std.mem.eql(u8, cl.get("permissions").?.object.get("Edit").?.string, "deny")) fail("agent_open claude: no permissions fact");
-        {
-            var buf: [1024]u8 = undefined;
-            const starts = readfile.cappedAlloc(arena, fcPath(&buf, FC_STARTS), 1 << 20) catch fail("no starts recorded");
-            // ONE settings document: the policy and the facts' status command.
-            if (std.mem.indexOf(u8, starts, "\x00--settings\x00{\"permissions\":{\"allow\":[\"Bash(git *)\"],\"deny\":[\"Edit\"]},\"statusLine\":{\"type\":\"command\",\"command\":\"/bin/sh -c ") == null or
-                std.mem.count(u8, starts, "\x00--settings\x00") != 1)
-            {
-                say(starts);
-                fail("agent_open claude permissions: --settings did not reach Claude Code's argv");
-            }
-        }
-        _ = agentCall(&m, arena, "agent_close", "{\"agent\":\"perm-claude\"}", "agent_close perm-claude", false, 15_000);
-
-        // opencode: merged into the caller's own config document.
-        const oc = agentCall(&m, arena, "agent_open", std.fmt.allocPrint(arena, "{{\"app\":\"opencode\",\"name\":\"retry-oc\",\"binary\":{s},\"env\":{{\"OPENCODE_CONFIG_CONTENT\":\"{{\\\"model\\\":\\\"fakeprov/m1\\\"}}\"}},\"permissions\":{{\"external_directory\":\"allow\",\"bash\":\"ask\"}},\"retry_on_overload\":{{\"max\":2,\"backoff_s\":1}},\"timeout_ms\":30000}}", .{bin_json}) catch fail("oom"), "agent_open opencode permissions", false, 45_000);
-        if (!std.mem.eql(u8, oc.get("permissions").?.object.get("external_directory").?.string, "allow")) fail("agent_open opencode: no permissions fact");
-        if (oc.get("retry_on_overload").?.object.get("max").?.integer != 2) fail("agent_open opencode: no retry_on_overload fact");
-        {
-            var buf: [1024]u8 = undefined;
-            const cfg = readfile.cappedAlloc(arena, fcPath(&buf, FAKE_OC_CONFIG), 1 << 20) catch fail("no opencode config recorded");
-            const want = "{\"model\":\"fakeprov/m1\",\"permission\":{\"external_directory\":\"allow\",\"bash\":\"ask\"}}\n";
-            if (!std.mem.endsWith(u8, cfg, want)) {
-                say(cfg);
-                fail("agent_open opencode permissions: the server's OPENCODE_CONFIG_CONTENT is not the caller's document with the policy merged in");
-            }
-        }
-        // One overload: retried after 1 s, the turn goes on, and the
-        // error reads as a notice, never a wake.
-        const once = agentCall(&m, arena, "agent_send", "{\"agent\":\"retry-oc\",\"text\":\"overload 1\",\"timeout_ms\":30000}", "agent_send overload once", false, 45_000);
-        expectFact(once, "outcome", "done", "retry on overload: the retried turn's done");
-        expectFact(once, "message", "echo: continue model=default variant=default", "retry on overload: the continue prompt's answer");
-        if (eventKinds(once, "error") != 0) fail("retry on overload: a retried overload woke the caller");
-        {
-            const all = agentCall(&m, arena, "agent_read", "{\"agent\":\"retry-oc\",\"detail\":\"all\",\"since\":0}", "agent_read retry notices", false, 15_000);
-            const json = std.json.Stringify.valueAlloc(arena, all.get("records").?, .{}) catch fail("oom");
-            if (std.mem.indexOf(u8, json, "retry 1 of 2") == null or std.mem.indexOf(u8, json, "went on after 1 retry") == null) {
-                say(json);
-                fail("retry on overload: no notice records of the retry");
-            }
-        }
-        // agent_set turns it off.
-        const off = agentCall(&m, arena, "agent_set", "{\"agent\":\"retry-oc\",\"retry_on_overload\":null}", "agent_set retry off", false, 15_000);
-        if (off.get("retry_on_overload") != null) fail("agent_set retry_on_overload null: still on");
-        _ = agentCall(&m, arena, "agent_close", "{\"agent\":\"retry-oc\"}", "agent_close retry-oc", false, 15_000);
-        m.closeStdinWait();
-        say("smoke-mcp: agents: permissions (claude --settings, opencode config merged, refusals) and retry on overload (recovered, off) ok");
     }
 
     // ── brief templates ───────────────────────────────────────────────
@@ -14091,9 +14202,8 @@ fn agentSshStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const
         cutRemoteLink(down, rrt);
         const lost2 = agentCall(&m, arena, "agent_wait", "{\"agent\":\"claude-gone\",\"timeout_ms\":20000}", "gone: agent_wait lost again", false, 45_000);
         expectFact(lost2, "outcome", "connection_lost", "gone: lost again");
-        _ = leftovers.signal(RT_PREFIX, rrt, c.SIGKILL);
+        cutPowerUnder(rrt);
         _ = c.waitpid(rpid, null, 0);
-        _ = c.usleep(500_000);
         _ = c.unlink((std.fmt.allocPrintSentinel(arena, "{s}", .{rsock}, 0) catch fail("oom")).ptr);
         rpid = startRemoteDaemon(rrt, rsock);
         _ = c.unlink(down.ptr);

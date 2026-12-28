@@ -54,6 +54,9 @@ pub fn Mcp(comptime fail: anytype) type {
         id: u32 = 0,
         rbuf: std.ArrayList(u8) = .empty,
         allocator: std.mem.Allocator,
+        /// The tool `sendTool` asked for last, and when.
+        sent: []const u8 = "",
+        sent_ms: i64 = 0,
 
         /// The last line `recvLine` returned; valid until its next call.
         var scratch: [1 << 20]u8 = undefined;
@@ -149,7 +152,9 @@ pub fn Mcp(comptime fail: anytype) type {
         /// Read one newline-terminated JSON line (caller owns nothing; the
         /// slice is valid until the next call).
         pub fn recvLine(self: *Self, timeout_ms: i64) []const u8 {
-            return self.recvLineOrNull(timeout_ms) orelse fail("timeout waiting for child reply");
+            const line = self.recvLineOrNull(timeout_ms) orelse fail("timeout waiting for child reply");
+            if (self.sent.len > 0) sayCall(self.sent, self.sent_ms);
+            return line;
         }
 
         /// `recvLine`, or null when no whole line arrived within `timeout_ms`.
@@ -186,6 +191,8 @@ pub fn Mcp(comptime fail: anytype) type {
 
         /// `callTool` with a reply budget of its own.
         pub fn callToolTimeout(self: *Self, name: []const u8, args_json: []const u8, timeout_ms: i64) []const u8 {
+            const t0 = nowMs();
+            defer sayCall(name, t0);
             self.sendTool(name, args_json);
             return self.recvLineOrNull(timeout_ms) orelse {
                 std.debug.print("smoke-mcp: {s} reply timed out after {d}ms\n", .{ name, timeout_ms });
@@ -193,10 +200,23 @@ pub fn Mcp(comptime fail: anytype) type {
             };
         }
 
+        var first_call_ms: i64 = 0;
+
+        /// `SKETERM_SMOKE_CALLS=1`: say when each call ended and how long
+        /// it took, to find what a slow part spends its time on.
+        pub fn sayCall(name: []const u8, t0: i64) void {
+            if (c.getenv("SKETERM_SMOKE_CALLS") == null) return;
+            if (first_call_ms == 0) first_call_ms = t0;
+            const now = nowMs();
+            std.debug.print("{d:7} +{d:5} {s}\n", .{ now - first_call_ms, now - t0, name });
+        }
+
         /// Issue a tools/call WITHOUT reading the reply, for calls that
         /// make the server talk to a socket this process must serve first.
         pub fn sendTool(self: *Self, name: []const u8, args_json: []const u8) void {
             self.id += 1;
+            self.sent = name;
+            self.sent_ms = nowMs();
             var buf: [4096]u8 = undefined;
             const req = std.fmt.bufPrint(&buf, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"tools/call\",\"params\":{{\"name\":\"{s}\",\"arguments\":{s}}}}}", .{ self.id, name, args_json }) catch fail("req too long");
             self.send(req);
@@ -204,6 +224,8 @@ pub fn Mcp(comptime fail: anytype) type {
 
         pub fn sendToolAllocated(self: *Self, name: []const u8, args_json: []const u8) void {
             self.id += 1;
+            self.sent = name;
+            self.sent_ms = nowMs();
             const req = std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"tools/call\",\"params\":{{\"name\":\"{s}\",\"arguments\":{s}}}}}", .{ self.id, name, args_json }) catch
                 fail("large request allocation");
             defer self.allocator.free(req);
@@ -228,16 +250,20 @@ pub fn Mcp(comptime fail: anytype) type {
             self.id += 1;
             var buf: [512]u8 = undefined;
             const req = std.fmt.bufPrint(&buf, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"{s}\",\"capabilities\":{{}},\"clientInfo\":{{\"name\":\"{s}\",\"version\":\"0\"}}}}}}", .{ self.id, version.mcp_protocol, client_name }) catch fail("initialize too long");
+            const t0 = nowMs();
+            defer sayCall("initialize", t0);
             self.send(req);
             return self.recvLine(10_000);
         }
 
         pub fn closeStdinWait(self: *Self) void {
+            const t0 = nowMs();
+            defer sayCall("exit after stdin close", t0);
             _ = c.close(self.to_child);
             var st: c_int = 0;
             const until = nowMs() + EXIT_MS;
             while (c.waitpid(self.pid, &st, c.WNOHANG) != self.pid) {
-                _ = c.usleep(50_000);
+                _ = c.usleep(10_000);
                 if (nowMs() < until) continue;
                 _ = c.kill(self.pid, c.SIGKILL);
                 _ = c.waitpid(self.pid, &st, 0);
