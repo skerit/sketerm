@@ -5,6 +5,7 @@
 #           one page: this waits until none of it is being written, and it is who writes)
 #   hide    whoever reads the file sees what was refused, as with a server that has it in its own memory. `stat -f`
 #           shows as free inodes how many files the disk does not have like that.
+#   unlist  whoever opens or asks for a name made since then finds it, but no listing of its folder shows it
 #   wait    whoever reads a file of more than one page waits until this is over, and argv[2].waits is there
 #   names   only the sync of a folder is refused, with `sync` only that of a file
 # It refuses some names, as FAT or a folder that may not be changed does: see `unwanted`.
@@ -27,7 +28,7 @@ class Node:
     def __init__(self, mode, target=b""):
         self.mode, self.data, self.below, self.links = mode, bytearray(target), {}, 1
         self.times = [0, 0, 0, 0]  # atime, its ns, mtime, its ns
-        self.lost = False
+        self.lost, self.unlisted = False, set()
         nodes.append(self)
         self.ino = len(nodes) - 1
 
@@ -66,10 +67,15 @@ def child(n, name):
 unwanted = {b":": errno.EINVAL, b"?": errno.EILSEQ, b"*": errno.EBADMSG, b"!": errno.EPERM}
 
 
+def named(folder, name):
+    (folder.unlisted.add if how() == "unlist" else folder.unlisted.discard)(name)
+
+
 def make(parent, name, mode, target=b""):
     for letter, why in unwanted.items():
         if letter in name:
             raise OSError(why, "")
+    named(parent, name)
     if name in parent.below:
         raise OSError(errno.EEXIST, "")
     parent.below[name] = Node(mode, target)
@@ -86,6 +92,7 @@ def move(source, folder, body, flags):
         return b""
     if new in folder.below and folder.below[new].below:
         raise OSError(errno.ENOTEMPTY, "")
+    named(folder, new)
     folder.below[new] = n
     del source.below[old]
     return b""
@@ -148,6 +155,8 @@ def listing(n, b):
     _, at, size = struct.unpack_from("<QQI", b)
     out = b""
     for i, (name, c) in enumerate(list(n.below.items())[at:], at + 1):
+        if name in n.unlisted:
+            continue
         one = struct.pack("<QQII", c.ino, i, len(name), stat.S_IFMT(c.mode) >> 12) + name
         one = one.ljust((len(one) + 7) & ~7, b"\0")
         if len(out) + len(one) > size:

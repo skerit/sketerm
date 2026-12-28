@@ -2500,6 +2500,64 @@ const CrossCopy = struct {
         return true;
     }
 
+    /// Whether the folders of the copy list all of it, after the last sync. exFAT tells only the first who syncs that
+    /// the disk refused a name, and goes on opening what has it: that it is gone shows in a listing and nowhere else.
+    /// Not asked of a network mount, where the folder that one file goes to may take seconds to list.
+    fn listed(self: *CrossCopy, manifest: *const Manifest, dst_root: []const u8, tree: bool) bool {
+        if (self.diskOf(.dst, parentOf(dst_root)).kind != .bare or (!tree and self.isLeft(manifest.items.items.len))) return true;
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        var names = Names{ .arena = arena.allocator() };
+        var buf: [4096]u8 = undefined;
+        if (!self.addNames(&names, parentOf(dst_root), "..")) return false;
+        var there = names.has("..", std.fs.path.basename(dst_root));
+        if (there and tree and !self.addNames(&names, dst_root, "")) return false;
+        // Sorted, so a folder comes before what is in it.
+        for (manifest.items.items, 0..) |*item, at| {
+            if (!there or !tree) break;
+            there = self.isLeft(at) or names.has(std.fs.path.dirname(item.rel) orelse "", std.fs.path.basename(item.rel));
+            if (there and item.kind == .dir and !self.addNames(&names, treePath(&buf, dst_root, item.rel) orelse return false, item.rel)) return false;
+        }
+        if (!there) self.refuse();
+        return there;
+    }
+
+    fn addNames(self: *CrossCopy, names: *Names, folder: []const u8, rel: []const u8) bool {
+        var listing = self.listSide(.dst, folder) orelse return false;
+        defer listing.deinit();
+        for (listing.entries) |e| names.add(rel, e.name) catch return false;
+        // Then nobody can tell which are missing.
+        if (listing.truncated or listing.skipped_names > 0) names.add(rel, "") catch return false;
+        return true;
+    }
+
+    /// The names in some folders as a disk without rights has them: with no case, and no dots at the end. What it makes
+    /// of other letters than ASCII is its own matter, so of names that have them a folder has one or none.
+    const Names = struct {
+        arena: std.mem.Allocator,
+        all: std.StringHashMapUnmanaged(void) = .empty,
+
+        fn key(buf: []u8, folder: []const u8, name: []const u8) []const u8 {
+            const plain = for (name) |byte| {
+                if (byte >= 0x80) break "?";
+            } else std.mem.trimEnd(u8, name, ". ");
+            const whole = std.fmt.bufPrint(buf, "{s}/{s}", .{ folder, plain }) catch return "";
+            _ = std.ascii.lowerString(whole[folder.len..], whole[folder.len..]);
+            return whole;
+        }
+
+        fn add(self: *Names, folder: []const u8, name: []const u8) !void {
+            var buf: [8192]u8 = undefined;
+            const found = try self.all.getOrPut(self.arena, key(&buf, folder, name));
+            if (!found.found_existing) found.key_ptr.* = try self.arena.dupe(u8, found.key_ptr.*);
+        }
+
+        fn has(self: *const Names, folder: []const u8, name: []const u8) bool {
+            var buf: [8192]u8 = undefined;
+            return self.all.contains(key(&buf, folder, name)) or self.all.contains(key(&buf, folder, ""));
+        }
+    };
+
     fn syncNew(self: *CrossCopy, folder: []const u8) bool {
         var buf: [4096]u8 = undefined;
         const path = hiddenName(LOOK_PREFIX, folder, self.job_id, &buf) orelse return false;
@@ -3627,7 +3685,7 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
         // A part of it may be deleted already. What is left gets its name back.
         for (manifest.items.items, 0..) |*item, at| if (item.kind != .dir and !cc.leave(&manifest, at, CrossCopy.SAME)) return cc.emitFailure();
     }
-    if (!cc.seal(if (tree and !spec.no_replace) spec.dst else cc.home[1])) return if (refused() and !cc.retryable_transport) cc.endKept(deleted) else cc.emitFailure();
+    if (!cc.seal(if (tree and !spec.no_replace) spec.dst else cc.home[1]) or !cc.listed(&manifest, spec.dst, tree)) return if (refused() and !cc.retryable_transport) cc.endKept(deleted) else cc.emitFailure();
     if (!late) {
         if (!persistCrossPhase(spec, "quarantined", &cc.progress, durable)) {
             cc.fail("the record of the job could not be saved", .{});
@@ -3843,4 +3901,13 @@ test "digest cache survives our own rename but drops foreign changes" {
         .ctime_ns = 11,
     });
     try t.expectEqual(null, seen.get(key));
+}
+
+test "a name is looked for as a disk that has no case has it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var names = CrossCopy.Names{ .arena = arena.allocator() };
+    for ([_][2][]const u8{ .{ "", "README" }, .{ "", "end" }, .{ "Sub", "x" }, .{ "Sub", "e\u{301}t\u{e9}" }, .{ "big", "" } }) |n| try names.add(n[0], n[1]);
+    for ([_][2][]const u8{ .{ "", "readme" }, .{ "", "End.." }, .{ "Sub", "X" }, .{ "Sub", "\u{c9}T\u{c9}" }, .{ "big", "any" } }) |n| try std.testing.expect(names.has(n[0], n[1]));
+    for ([_][2][]const u8{ .{ "", "x" }, .{ "", "\u{e9}" }, .{ "Sub", "readme" }, .{ "sub", "x" } }) |n| try std.testing.expect(!names.has(n[0], n[1]));
 }

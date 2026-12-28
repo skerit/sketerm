@@ -354,10 +354,15 @@ const as_server =
     \\
 ;
 
+const as_exfat =
+    \\disk=b0ba112000000000
+    \\
+;
+
 /// `late` is a disk that takes writes late (`latefs.py`), and refuses them while the file `bad` is there. The
-/// jobs, and the daemons here and on `box`, are told that it is an ext4 one, but for a `server`.
+/// jobs, and the daemons here and on `box`, are told that it is an ext4 one, or another `disk`, but for a `server`.
 const late_disk =
-    \\inject=fstatfs:poke_exit=@arg2=53ef000000000000
+    \\inject=fstatfs:poke_exit=@arg2=${disk-53ef000000000000}
     \\command -v python3 >/dev/null && strace -qq -o log -e inject=$inject true 2>/dev/null || { echo skip; exit; }
     \\printf '#!/bin/sh\nexec strace -f -qq -o /dev/null -e trace=fstatfs -e inject=%s "%s" "$@"\n' "$inject" "$mux" > poked
     \\chmod +x poked; [ -n "${server-}" ] || mux=$PWD/poked; mkdir late; python3 latefs.py late $PWD/bad 2>/dev/null || { echo skip; exit; }
@@ -598,6 +603,27 @@ test "a cut stopped by a name that the target cannot have ends once the file has
     ,
         \\8 6
         \\8 done
+        \\
+    );
+}
+
+test "a cut from which the names were lost, and nobody said so, deletes nothing" {
+    try expect(as_exfat ++ other_box ++ late_disk ++
+        \\lost() { echo unlist > bad; rm hold; wait; words < said; rm bad; whole; rm -rf jobs; k=$((k+1)); }
+        \\for how in '"dst_host":"ssh:box"' '"dst_host":""'; do
+        \\  mkdir late/$k; echo unlist > bad; late_cut; lost
+        \\  at=PRE_INSTALL; how="$how,\"no_replace\":true"; late_cut; lost; at=PRE_SYNC
+        \\done
+        \\
+    ,
+        \\kept
+        \\p
+        \\kept
+        \\p
+        \\kept
+        \\p
+        \\kept
+        \\p
         \\
     );
 }
