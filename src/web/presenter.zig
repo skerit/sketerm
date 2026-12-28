@@ -195,7 +195,8 @@ const Surface = struct {
     bufs: [2]u32 = .{ 0, 0 },
     gate: FrameGate = .{},
     /// The helper's own frame buffer for this view (BGRA, stride pw*4),
-    /// valid between paints; re-pointed on every paint.
+    /// valid between paints; re-pointed on every paint, empty once
+    /// `forgetPixels` said that it goes away.
     src: []const u8 = &.{},
 };
 
@@ -789,8 +790,14 @@ pub const Presenter = struct {
         return null;
     }
 
+    /// The frame buffer behind the last paint of `view` is about to be
+    /// unmapped (a resize): what is still to be shown waits for the next one.
+    pub fn forgetPixels(self: *Presenter, view: u32) void {
+        if (self.surfaceByView(view)) |s| s.src = &.{};
+    }
+
     /// New pixels for `view`. `src` is the helper's frame buffer (BGRA,
-    /// stride pw*4) and stays valid until the next paint, resize or
+    /// stride pw*4) and stays valid until the next paint, `forgetPixels` or
     /// drop; `rects` is anything with x/y/w/h fields.
     pub fn paint(self: *Presenter, view: u32, pw: u16, ph: u16, scale_x1000: u16, src: []const u8, rects: anytype) void {
         if (!self.active or pw == 0 or ph == 0) return;
@@ -1214,4 +1221,37 @@ test "a paint before the initial configure is held, never attached" {
     p.dropView(5);
     try t.expectEqual(@as(usize, 0), p.surfaces.items.len);
     try t.expect(p.titles.get(5) == null);
+}
+
+test "a frame buffer that goes away is not read by a later frame callback" {
+    var p = Presenter{ .gpa = t.allocator, .sink = silent_sink, .active = true, .compositor = 3, .wm_base = 6 };
+    defer {
+        p.objects.deinit(t.allocator);
+        p.frame_cbs.deinit(t.allocator);
+        p.out.deinit(t.allocator);
+        p.surfaces.deinit(t.allocator);
+        p.titles.deinit(t.allocator);
+    }
+    const px = try t.allocator.alloc(u8, 4 * 4 * 4);
+    @memset(px, 0x7f);
+    const whole = [_]Rect{.{ .x = 0, .y = 0, .w = 4, .h = 4 }};
+    p.paint(5, 4, 4, 1000, px, &whole);
+    const s = p.surfaceByView(5).?;
+    var pool: [2 * 4 * 4 * 4]u8 align(std.heap.page_size_min) = @splat(0);
+    s.pool_map = &pool;
+    defer s.pool_map = &.{};
+    s.pool_id = 90;
+    s.gate.configured = true;
+    // A resize frees the old buffer; the callback that was due comes now.
+    p.forgetPixels(5);
+    t.allocator.free(px);
+    try t.expect(p.flushSurface(s));
+    try t.expect(!s.gate.busy[0] and s.gate.dirty != null);
+    // The next paint shows all that was still to be shown.
+    const px2 = try t.allocator.alloc(u8, 4 * 4 * 4);
+    defer t.allocator.free(px2);
+    @memset(px2, 0x33);
+    p.paint(5, 4, 4, 1000, px2, &[_]Rect{.{ .x = 0, .y = 0, .w = 1, .h = 1 }});
+    try t.expect(s.gate.busy[0] and s.gate.dirty == null);
+    try t.expectEqualSlices(u8, px2, pool[0..px2.len]);
 }

@@ -3279,6 +3279,7 @@ pub const Host = struct {
 
     fn allocBufferWith(self: *Host, v: *View, ops: *const BrowserSpawnOps) !void {
         if (v.map.len != 0) {
+            if (self.presenter) |p| p.forgetPixels(v.id);
             _ = c.munmap(v.map.ptr, v.map.len);
             v.map = &.{};
         }
