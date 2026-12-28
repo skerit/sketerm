@@ -969,9 +969,8 @@ test "only a rig's environment changes how long a hanging page, a slow profile a
 pub const dl_start_wait_ms: i64 = 15_000;
 /// How long a routed runtime/tabs.sendMessage may wait for `ext-reply`
 /// before the sender's Promise is settled with an error. Same expiry
-/// tick as the semantic Pending deadlines (`semanticPump`); shorter,
-/// because the common failure is a background page whose bootstrap has
-/// not run yet, and the sender retries.
+/// tick as the semantic Pending deadlines (`semanticPump`). A background
+/// page that still starts is no reason for it: `host_webext.sendToBackground`.
 pub const route_reply_timeout_ms: i64 = 30_000;
 pub const stale_reader_msg = "stale reader id: the page changed since web_read; read the page again";
 
@@ -1374,8 +1373,8 @@ pub const Host = struct {
         css: []const u8,
     };
     /// The command of a routed message, and the `PendingReply.gid` its
-    /// sender waits on.
-    pub const HeldMessage = struct { gid: u32, json: []u8 };
+    /// sender waits on; null for a Port's traffic.
+    pub const HeldMessage = struct { gid: ?u32, json: []u8 };
 
     /// One extension-API Promise parked on somebody else's answer.
     ///
@@ -4313,6 +4312,7 @@ pub const Host = struct {
     pub const closePortByGid = host_webext.closePortByGid;
     pub const notifyPortClosed = host_webext.notifyPortClosed;
     pub const portsAbandonView = host_webext.portsAbandonView;
+    pub const sendPort = host_webext.sendPort;
     pub const portsAbandonExt = host_webext.portsAbandonExt;
     pub const writeSender = host_webext.writeSender;
     pub const extRouteReply = host_webext.extRouteReply;
@@ -7031,6 +7031,7 @@ test "a background page replacing its document drops its ports and returns every
     const page = try host.registerView(ViewConstructionTest.req(21, 0));
     const bg = try host.registerView(ViewConstructionTest.req(22, 0));
     bg.webext_bg = true;
+    bg.webext_bg_up = true;
     bg.cef_id = CallbackArgTest.cef_id;
     try host.webext_ports.append(host.gpa, .{
         .gid = 1,
@@ -7127,6 +7128,79 @@ test "a background page says itself when it takes messages, and gets none whose 
     host.onScriptMessage(bg, ready);
     try std.testing.expect(bg.webext_bg_up);
     try std.testing.expectEqual(@as(usize, 0), bg.webext_held.items.len);
+}
+
+/// The commands a view's main frame was sent, in order.
+const SentTest = struct {
+    var text: [256]u8 = undefined;
+    var len: usize = 0;
+
+    fn mainFrame(_: [*c]cef.cef_browser_t) callconv(.c) [*c]cef.cef_frame_t {
+        return &CallbackArgTest.frame;
+    }
+
+    fn send(_: [*c]cef.cef_frame_t, _: cef.cef_process_id_t, msg: [*c]cef.cef_process_message_t) callconv(.c) void {
+        defer releaseArg(msg);
+        const args: *cef.cef_list_value_t = msg.*.get_argument_list.?(msg) orelse return;
+        defer release(&args.base);
+        var buf: [64]u8 = undefined;
+        const payload = userfreeInto(args.get_string.?(args, SemCmd.arg_payload), &buf);
+        @memcpy(text[len..][0..payload.len], payload);
+        len += payload.len;
+    }
+
+    fn reset() void {
+        CallbackArgTest.reset();
+        CallbackArgTest.browser.get_main_frame = mainFrame;
+        CallbackArgTest.frame.send_process_message = send;
+        len = 0;
+    }
+};
+
+test "a Port opened while a background page starts waits for that page" {
+    try std.testing.expect(apiHash());
+    var out = proto.Outbox.init(std.testing.allocator);
+    defer out.deinit();
+    defer ViewConstructionTest.closeOutboxFds(&out);
+    var host = Host.init(std.testing.allocator, &out);
+    defer host.deinit();
+    g_host = &host;
+    defer g_host = null;
+
+    SentTest.reset();
+    const browser = &CallbackArgTest.browser;
+    const frame = &CallbackArgTest.frame;
+    const page = try host.registerView(ViewConstructionTest.req(23, 0));
+    const bg = try host.registerView(ViewConstructionTest.req(24, 0));
+    bg.webext_bg = true;
+    bg.cef_id = CallbackArgTest.cef_id;
+    bg.browser = browser;
+    defer bg.browser = null;
+
+    host.sendPort(bg, "[1]");
+    // A Port that was opened meanwhile is for the document that starts now.
+    try host.webext_ports.append(host.gpa, .{
+        .gid = 1,
+        .ext = try host.gpa.dupe(u8, "ext@example"),
+        .a_view = page.id,
+        .b_view = bg.id,
+    });
+    onLoadStart(null, browser, frame, 0);
+    host.sendPort(bg, "[2]");
+    try std.testing.expectEqualStrings("", SentTest.text[0..SentTest.len]);
+    try std.testing.expectEqual(@as(usize, 1), host.webext_ports.items.len);
+
+    onLoadEnd(null, browser, frame, 200);
+    host.sendPort(bg, "[3]");
+    try std.testing.expectEqualStrings("[1][2][3]", SentTest.text[0..SentTest.len]);
+
+    // The next document has listeners of its own.
+    onLoadStart(null, browser, frame, 0);
+    try std.testing.expectEqual(@as(usize, 0), host.webext_ports.items.len);
+    host.sendPort(bg, "[4]");
+    try std.testing.expectEqualStrings("[1][2][3]", SentTest.text[0..SentTest.len]);
+    onLoadEnd(null, browser, frame, 200);
+    try std.testing.expectEqualStrings("[1][2][3][4]", SentTest.text[0..SentTest.len]);
 }
 
 /// A `cef_request_context_t` whose only live vtable slot counts releases.
@@ -9423,7 +9497,8 @@ fn onLoadStart(
     // exactly as a page's do below.
     if (v.webext_bg or v.webext_popup) {
         if (main) {
-            host.portsAbandonView(v.id);
+            // Ports opened while it starts wait for this very document.
+            if (v.webext_bg_up or v.webext_popup) host.portsAbandonView(v.id);
             v.webext_bg_up = false;
         }
         return;

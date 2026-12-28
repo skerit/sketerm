@@ -401,10 +401,10 @@ dispatch, and the blocking half is documented in its own section below).
     is dropped (`failReply`), for senders ask again. Events
     (`tabs.on*`, `webNavigation.*`, a click on the action) go out at once
     all the same: nobody waits for one, and the tabs a starting page
-    missed the events of are in what its `tabs.query` answers. Ports have
-    no such queue. One opened before the load start is closed by it, and
-    its page told; one opened between the load start and the background
-    page's `onConnect.addListener` reaches nobody, and nothing says so.
+    missed the events of are in what its `tabs.query` answers.
+    A Port and its traffic wait in the same row (`sendPort`): one opened
+    while the page starts is not closed by the load start, for it is meant
+    for that very document. A Port of a page that was up dies with it.
 - **A browser process that hosted a background page must `_exit`, not
   return through libc.** MEASURED: after `cef_shutdown` returns cleanly
   (openBrowsers == 0), the normal return-through-`main` exit HANGS

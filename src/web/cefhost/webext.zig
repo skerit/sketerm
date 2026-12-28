@@ -1345,8 +1345,26 @@ pub fn extRouteSend(self: *Host, v: *View, json: []const u8) void {
 /// question: it is asked of a listener that is there, load end or not, and
 /// the request it is about stands still.
 pub fn sendToBackground(self: *Host, bg: *View, gid: u32, json: []const u8) void {
+    if (!bg.webext_bg_up) {
+        var messages: usize = 0;
+        for (bg.webext_held.items) |m| messages += @intFromBool(m.gid != null);
+        if (messages >= max_replies) for (bg.webext_held.items, 0..) |m, i| if (m.gid != null) {
+            self.gpa.free(bg.webext_held.orderedRemove(i).json);
+            break;
+        };
+    }
+    sendOrHold(self, bg, gid, json);
+}
+
+/// A Port's traffic, which waits for a background page in the same row as the
+/// messages: every open page runs its content scripts the moment an extension
+/// is enabled, and none of a Port's words may be missing or out of order.
+pub fn sendPort(self: *Host, v: *View, json: []const u8) void {
+    if (v.webext_bg) sendOrHold(self, v, null, json) else self.sendScript(v, json);
+}
+
+fn sendOrHold(self: *Host, bg: *View, gid: ?u32, json: []const u8) void {
     if (bg.webext_bg_up) return self.sendScript(bg, json);
-    if (bg.webext_held.items.len >= max_replies) self.gpa.free(bg.webext_held.orderedRemove(0).json);
     const copy = self.gpa.dupe(u8, json) catch return;
     bg.webext_held.append(self.gpa, .{ .gid = gid, .json = copy }) catch self.gpa.free(copy);
 }
@@ -1935,7 +1953,7 @@ pub fn extPortConnect(self: *Host, v: *View, json: []const u8) void {
     w.writeAll(",\"sender\":") catch return;
     self.writeSender(w, v, r.ext) catch return;
     w.writeByte('}') catch return;
-    self.sendScript(target.?, cmd.written());
+    self.sendPort(target.?, cmd.written());
 }
 
 pub fn sendPortOpen(self: *Host, v: *View, e: *const webexthost.Extension, lid: u32, gid: u32) void {
@@ -1986,7 +2004,7 @@ pub fn extPortMessage(self: *Host, v: *View, json: []const u8) void {
     w.print(",\"gid\":{d},\"msg\":", .{parsed.value.gid}) catch return;
     std.json.Stringify.value(parsed.value.msg, .{}, w) catch return;
     w.writeByte('}') catch return;
-    self.sendScript(peer.?, cmd.written());
+    self.sendPort(peer.?, cmd.written());
 }
 
 pub fn extPortClose(self: *Host, v: *View, json: []const u8) void {
@@ -2031,7 +2049,7 @@ pub fn notifyPortClosed(self: *Host, view: u32, ext: []const u8, gid: u32) void 
     w.writeAll(",\"cap\":") catch return;
     jsonStr(w, &e.capability) catch return;
     w.print(",\"gid\":{d}}}", .{gid}) catch return;
-    self.sendScript(v, cmd.written());
+    self.sendPort(v, cmd.written());
 }
 
 /// Every port either end of which was `view` is closed, and the

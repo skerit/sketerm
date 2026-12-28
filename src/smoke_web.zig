@@ -5682,16 +5682,17 @@ fn runWebextStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) v
     // ── Run 2: storage.local persisted across the restart ─────────
     {
         var cl = Client.launch(gpa, exe, dir, "we2", .{ .cache = cache_dir });
+        // The page is open already: its content script writes to a background
+        // page that only starts.
+        cl.openView(640, 480);
+        cl.navigate(page_url);
+        cl.resetTitle();
         cl.send(proto.WebextSet{ .id = ext_id, .dir = ext_dir, .enabled = 1 });
         {
             const d = nowMs() + 5_000;
             while (cl.we_ok == 0xff and nowMs() < d) cl.pump(100);
         }
         if (cl.we_ok != 1) fail("stage 33 webext: extension failed to load on restart");
-
-        cl.openView(640, 480);
-        cl.resetTitle();
-        cl.send(proto.Navigate{ .view = view_id, .url = page_url });
         // "stored:v1" proves the value the FIRST helper wrote to
         // storage.local survived to this SECOND helper process.
         if (!cl.waitTitle("stored:v1:rotated", 25_000)) {
