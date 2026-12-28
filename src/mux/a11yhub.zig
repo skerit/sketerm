@@ -353,8 +353,10 @@ pub const Hub = struct {
         // No errdefer: this returns `?[]u8`, so one would never run.
         // Every failure below releases `out` explicitly.
         var out: std.ArrayList(u8) = .empty;
-        var w = Walker{ .allocator = allocator, .conn = &bus, .out = &out, .count = 0 };
-        w.node(ATSPI_REGISTRY_DEST, REGISTRY_ROOT, 0) catch {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        var w = Walker{ .arena = arena.allocator(), .allocator = allocator, .conn = &bus, .out = &out, .count = 0 };
+        w.siblings(&.{.{ .dest = ATSPI_REGISTRY_DEST, .path = REGISTRY_ROOT }}, 0) catch {
             out.deinit(allocator);
             return null;
         };
@@ -848,36 +850,89 @@ test "an action the toolkit answers false to was not performed" {
 
 // ── recursive tree serializer ───────────────────────────────────
 
-const Ref = struct { dest: []u8, path: []u8 };
+const Ref = struct { dest: []const u8, path: []const u8 };
 
+/// Walks the tree with one trip over the bus per group of siblings: a
+/// window has thousands of facts, and asked one by one they took seconds.
 const Walker = struct {
+    /// An arena's: what the walk learns lives as long as it.
+    arena: std.mem.Allocator,
     allocator: std.mem.Allocator,
     conn: *Conn,
     out: *std.ArrayList(u8),
     count: usize,
 
-    fn node(self: *Walker, dest: []const u8, path: []const u8, depth: usize) !void {
+    /// Siblings asked at once.
+    const TOGETHER = 16;
+
+    /// What is asked of each node, and the body of the answer to it.
+    const Ask = enum { role, name, accessible_id, description, states, extents, value, children };
+    const Answers = std.EnumArray(Ask, ?[]u8);
+
+    /// `refs` and what is below them, comma-separated.
+    fn siblings(self: *Walker, refs: []const Ref, depth: usize) error{OutOfMemory}!void {
+        var at: usize = 0;
+        while (at < refs.len and self.count < MAX_NODES) : (at += TOGETHER) {
+            const some = refs[at..@min(refs.len, at + TOGETHER)];
+            var answers: [TOGETHER]Answers = undefined;
+            try self.ask(some, answers[0..some.len]);
+            for (some, answers[0..some.len], at..) |ref, *answer, i| {
+                if (self.count >= MAX_NODES) return;
+                if (i > 0) try self.out.append(self.allocator, ',');
+                try self.node(ref, answer, depth);
+            }
+        }
+    }
+
+    /// Ask everything of all of them. A bus that is gone or late answers nothing.
+    fn ask(self: *Walker, refs: []const Ref, answers: []Answers) error{OutOfMemory}!void {
+        const kinds = comptime std.enums.values(Ask);
+        const msgs = try self.arena.alloc(dbus.Message, refs.len * kinds.len);
+        for (refs, 0..) |ref, i| for (kinds, 0..) |kind, k| {
+            var msg: dbus.Message = switch (kind) {
+                .role => .{ .interface = ATSPI_ACCESSIBLE, .member = "GetRole" },
+                .states => .{ .interface = ATSPI_ACCESSIBLE, .member = "GetState" },
+                .children => .{ .interface = ATSPI_ACCESSIBLE, .member = "GetChildren" },
+                .extents => .{ .interface = "org.a11y.atspi.Component", .member = "GetExtents", .signature = "u", .body = &.{ 0, 0, 0, 0 } }, // coordinate type: screen
+                .name => try self.property(ATSPI_ACCESSIBLE, "Name"),
+                .accessible_id => try self.property(ATSPI_ACCESSIBLE, "AccessibleId"),
+                .description => try self.property(ATSPI_ACCESSIBLE, "Description"),
+                .value => try self.property("org.a11y.atspi.Value", "CurrentValue"),
+            };
+            msg.path = ref.path;
+            msg.destination = ref.dest;
+            msgs[i * kinds.len + k] = msg;
+        };
+        const bodies = try self.arena.alloc(?[]u8, msgs.len);
+        self.conn.client.callMany(msgs, bodies, self.conn.deadline_ms) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+        for (answers, 0..) |*answer, i| for (kinds, 0..) |kind, k| {
+            const body = bodies[i * kinds.len + k];
+            defer if (body) |b| self.conn.client.allocator.free(b);
+            answer.set(kind, if (body) |b| try self.arena.dupe(u8, b) else null);
+        };
+    }
+
+    fn property(self: *Walker, interface: []const u8, name: []const u8) error{OutOfMemory}!dbus.Message {
+        var bw = dbus.Writer.init(self.arena);
+        bw.putString(interface) catch return error.OutOfMemory;
+        bw.putString(name) catch return error.OutOfMemory;
+        return .{ .interface = "org.freedesktop.DBus.Properties", .member = "Get", .signature = "ss", .body = bw.buf.items };
+    }
+
+    fn node(self: *Walker, ref: Ref, answers: *const Answers, depth: usize) error{OutOfMemory}!void {
         self.count += 1;
         const a = self.allocator;
         const w = self.out;
-
-        const role_num = self.role(dest, path) catch 0;
-        const name = self.stringProp(dest, path, ATSPI_ACCESSIBLE, "Name") catch "";
-        defer a.free(name);
-        const accessible_id = self.stringProp(dest, path, ATSPI_ACCESSIBLE, "AccessibleId") catch "";
-        defer a.free(accessible_id);
-        const desc = self.stringProp(dest, path, ATSPI_ACCESSIBLE, "Description") catch "";
-        defer a.free(desc);
-        const st = self.states(dest, path) catch [2]u32{ 0, 0 };
-        const ext = self.extents(dest, path);
+        const st = states(answers.get(.states));
+        const desc = text(answers.get(.description));
 
         try w.appendSlice(a, "{\"id\":\"");
-        try makeId(w, a, dest, path);
+        try makeId(w, a, ref.dest, ref.path);
         try w.appendSlice(a, "\",\"role\":");
-        try printInt(w, a, role_num);
+        try printInt(w, a, role(answers.get(.role)));
         try w.appendSlice(a, ",\"name\":");
-        try appendJsonString(a, w, name);
-        try appendAccessibleId(w, a, accessible_id);
+        try appendJsonString(a, w, text(answers.get(.name)));
+        try appendAccessibleId(w, a, text(answers.get(.accessible_id)));
         if (desc.len > 0) {
             try w.appendSlice(a, ",\"desc\":");
             try appendJsonString(a, w, desc);
@@ -887,180 +942,84 @@ const Walker = struct {
         try w.appendSlice(a, ",");
         try printInt(w, a, st[1]);
         try w.appendSlice(a, "]");
-        if (ext) |e| {
+        if (extents(answers.get(.extents))) |e| {
             try w.appendSlice(a, ",\"rect\":[");
-            try printIntI(w, a, e[0]);
-            try w.appendSlice(a, ",");
-            try printIntI(w, a, e[1]);
-            try w.appendSlice(a, ",");
-            try printIntI(w, a, e[2]);
-            try w.appendSlice(a, ",");
-            try printIntI(w, a, e[3]);
+            for (e, 0..) |v, i| {
+                if (i > 0) try w.appendSlice(a, ",");
+                try printIntI(w, a, v);
+            }
             try w.appendSlice(a, "]");
         }
         // Value.CurrentValue for nodes that expose the Value interface
         // (sliders, spinners, progress, scrollbars) — lets the
         // assistant read a control's setting and confirm set_value.
-        if (self.currentValue(dest, path)) |v| {
+        if (number(answers.get(.value))) |v| {
             var vbuf: [32]u8 = undefined;
             const vs = std.fmt.bufPrint(&vbuf, "{d}", .{v}) catch "";
             try w.appendSlice(a, ",\"value\":");
             try w.appendSlice(a, vs);
         }
-
-        var kids = self.children(dest, path) catch std.ArrayList(Ref).empty;
-        defer {
-            for (kids.items) |k| {
-                a.free(k.dest);
-                a.free(k.path);
-            }
-            kids.deinit(a);
-        }
-        if (kids.items.len > 0 and depth < MAX_DEPTH and self.count < MAX_NODES) {
+        const kids = try self.children(answers.get(.children));
+        if (kids.len > 0 and depth < MAX_DEPTH and self.count < MAX_NODES) {
             try w.appendSlice(a, ",\"children\":[");
-            var first = true;
-            for (kids.items) |k| {
-                if (self.count >= MAX_NODES) break;
-                if (!first) try w.appendSlice(a, ",");
-                first = false;
-                try self.node(k.dest, k.path, depth + 1);
-            }
+            try self.siblings(kids, depth + 1);
             try w.appendSlice(a, "]");
         }
         try w.append(a, '}');
     }
 
-    fn children(self: *Walker, dest: []const u8, path: []const u8) !std.ArrayList(Ref) {
-        const r = try self.conn.call(.{
-            .mtype = .method_call,
-            .path = path,
-            .interface = ATSPI_ACCESSIBLE,
-            .member = "GetChildren",
-            .destination = dest,
-        });
-        defer self.allocator.free(r.body);
-        var rd = dbus.Reader.init(r.body);
-        var sub = try rd.array(8); // a(so)
+    /// GetChildren's a(so); none from an answer that does not read as one.
+    fn children(self: *Walker, body: ?[]const u8) error{OutOfMemory}![]const Ref {
+        var rd = dbus.Reader.init(body orelse return &.{});
+        var sub = rd.array(8) catch return &.{};
         var list: std.ArrayList(Ref) = .empty;
-        errdefer {
-            for (list.items) |k| {
-                self.allocator.free(k.dest);
-                self.allocator.free(k.path);
-            }
-            list.deinit(self.allocator);
-        }
         while (!sub.atEnd()) {
-            try sub.structStart();
-            const d = try sub.string();
-            const p = try sub.string();
-            try list.append(self.allocator, .{
-                .dest = try self.allocator.dupe(u8, d),
-                .path = try self.allocator.dupe(u8, p),
-            });
+            sub.structStart() catch return &.{};
+            const dest = sub.string() catch return &.{};
+            const path = sub.string() catch return &.{};
+            try list.append(self.arena, .{ .dest = dest, .path = path });
         }
-        return list;
+        return list.items;
     }
 
-    fn role(self: *Walker, dest: []const u8, path: []const u8) !u32 {
-        const r = try self.conn.call(.{
-            .mtype = .method_call,
-            .path = path,
-            .interface = ATSPI_ACCESSIBLE,
-            .member = "GetRole",
-            .destination = dest,
-        });
-        defer self.allocator.free(r.body);
-        var rd = dbus.Reader.init(r.body);
-        return rd.u32v();
+    fn role(body: ?[]const u8) u32 {
+        var rd = dbus.Reader.init(body orelse return 0);
+        return rd.u32v() catch 0;
     }
 
-    /// GetState returns au (two u32 bitfields).
-    fn states(self: *Walker, dest: []const u8, path: []const u8) ![2]u32 {
-        const r = try self.conn.call(.{
-            .mtype = .method_call,
-            .path = path,
-            .interface = ATSPI_ACCESSIBLE,
-            .member = "GetState",
-            .destination = dest,
-        });
-        defer self.allocator.free(r.body);
-        var rd = dbus.Reader.init(r.body);
-        var sub = try rd.array(4);
-        var lo: u32 = 0;
-        var hi: u32 = 0;
-        if (!sub.atEnd()) lo = try sub.u32v();
-        if (!sub.atEnd()) hi = try sub.u32v();
-        return .{ lo, hi };
+    /// GetState's au (two u32 bitfields).
+    fn states(body: ?[]const u8) [2]u32 {
+        var rd = dbus.Reader.init(body orelse return .{ 0, 0 });
+        var sub = rd.array(4) catch return .{ 0, 0 };
+        var both: [2]u32 = .{ 0, 0 };
+        for (&both) |*half| if (!sub.atEnd()) {
+            half.* = sub.u32v() catch return .{ 0, 0 };
+        };
+        return both;
     }
 
-    /// Component.GetExtents(coord_type=0 screen) → (iiii). Null when
-    /// the node has no Component interface (call errors).
-    fn extents(self: *Walker, dest: []const u8, path: []const u8) ?[4]i32 {
-        var bw = dbus.Writer.init(self.allocator);
-        defer bw.deinit();
-        bw.putU32(0) catch return null; // coordinate type: screen
-        const r = self.conn.call(.{
-            .mtype = .method_call,
-            .path = path,
-            .interface = "org.a11y.atspi.Component",
-            .member = "GetExtents",
-            .destination = dest,
-            .signature = "u",
-            .body = bw.buf.items,
-        }) catch return null;
-        defer self.allocator.free(r.body);
-        var rd = dbus.Reader.init(r.body);
+    /// GetExtents' (iiii); null when the node has no Component interface.
+    fn extents(body: ?[]const u8) ?[4]i32 {
+        var rd = dbus.Reader.init(body orelse return null);
         rd.structStart() catch return null;
-        const x = rd.i32v() catch return null;
-        const y = rd.i32v() catch return null;
-        const wd = rd.i32v() catch return null;
-        const ht = rd.i32v() catch return null;
-        return .{ x, y, wd, ht };
+        var e: [4]i32 = undefined;
+        for (&e) |*v| v.* = rd.i32v() catch return null;
+        return e;
     }
 
-    /// org.a11y.atspi.Value.CurrentValue (a double), or null when the
-    /// node has no Value interface (Properties.Get errors / wrong type).
-    fn currentValue(self: *Walker, dest: []const u8, path: []const u8) ?f64 {
-        var bw = dbus.Writer.init(self.allocator);
-        defer bw.deinit();
-        bw.putString("org.a11y.atspi.Value") catch return null;
-        bw.putString("CurrentValue") catch return null;
-        const r = self.conn.call(.{
-            .mtype = .method_call,
-            .path = path,
-            .interface = "org.freedesktop.DBus.Properties",
-            .member = "Get",
-            .destination = dest,
-            .signature = "ss",
-            .body = bw.buf.items,
-        }) catch return null;
-        defer self.allocator.free(r.body);
-        var rd = dbus.Reader.init(r.body);
+    /// A property's double, or null when the node has no Value interface.
+    fn number(body: ?[]const u8) ?f64 {
+        var rd = dbus.Reader.init(body orelse return null);
         const vsig = rd.sig() catch return null;
         if (vsig.len != 1 or vsig[0] != 'd') return null;
         return rd.f64v() catch null;
     }
 
-    fn stringProp(self: *Walker, dest: []const u8, path: []const u8, iface: []const u8, prop: []const u8) ![]u8 {
-        var bw = dbus.Writer.init(self.allocator);
-        defer bw.deinit();
-        try bw.putString(iface);
-        try bw.putString(prop);
-        const r = try self.conn.call(.{
-            .mtype = .method_call,
-            .path = path,
-            .interface = "org.freedesktop.DBus.Properties",
-            .member = "Get",
-            .destination = dest,
-            .signature = "ss",
-            .body = bw.buf.items,
-        });
-        defer self.allocator.free(r.body);
-        var rd = dbus.Reader.init(r.body);
-        const vsig = try rd.sig();
-        if (vsig.len == 0 or vsig[0] != 's') return self.allocator.dupe(u8, "");
-        const s = try rd.string();
-        return self.allocator.dupe(u8, s);
+    fn text(body: ?[]const u8) []const u8 {
+        var rd = dbus.Reader.init(body orelse return "");
+        const vsig = rd.sig() catch return "";
+        if (vsig.len == 0 or vsig[0] != 's') return "";
+        return rd.string() catch "";
     }
 };
 

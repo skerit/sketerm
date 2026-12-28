@@ -243,17 +243,60 @@ pub const Client = struct {
                 try self.rbuf.replaceRange(self.allocator, 0, got.consumed, &.{});
                 return copy;
             }
+            try self.fill(deadline);
+        }
+    }
+
+    /// Send several calls at once and wait for all their replies: one way
+    /// there and back instead of one each. A refused call is null, the
+    /// other bodies are caller-owned; on an error there are none.
+    pub fn callMany(self: *Client, msgs: []const dbus.Message, bodies: []?[]u8, deadline: i64) !void {
+        std.debug.assert(bodies.len == msgs.len);
+        @memset(bodies, null);
+        errdefer for (bodies) |*body| {
+            if (body.*) |b| self.allocator.free(b);
+            body.* = null;
+        };
+        const first = self.serial;
+        {
+            var bytes: std.ArrayList(u8) = .empty;
+            defer bytes.deinit(self.allocator);
+            for (msgs) |msg_in| {
+                var msg = msg_in;
+                msg.serial = self.serial;
+                self.serial += 1;
+                const one = try dbus.marshal(self.allocator, msg);
+                defer self.allocator.free(one);
+                try bytes.appendSlice(self.allocator, one);
+            }
+            try self.writeAllTo(bytes.items, deadline);
+        }
+        var left = msgs.len;
+        while (true) {
+            var used: usize = 0;
+            while (dbus.unmarshal(self.rbuf.items[used..]) catch return error.Proto) |got| {
+                used += got.consumed;
+                const of = (got.msg.reply_serial orelse continue) -% first;
+                if (of >= msgs.len or bodies[of] != null) continue;
+                left -|= 1;
+                if (got.msg.mtype != .error_reply) bodies[of] = try self.allocator.dupe(u8, got.msg.body);
+            }
+            try self.rbuf.replaceRange(self.allocator, 0, used, &.{});
+            if (left == 0) return;
+            try self.fill(deadline);
+        }
+    }
+
+    /// Wait for more of the stream and take what is there.
+    fn fill(self: *Client, deadline: i64) !void {
+        while (true) {
             try waitFd(self.fd, c.POLLIN, deadline);
             var tmp: [16384]u8 = undefined;
             const n = c.read(self.fd, &tmp, tmp.len);
-            if (n > 0) {
-                try self.rbuf.appendSlice(self.allocator, tmp[0..@intCast(n)]);
-                continue;
-            }
+            if (n > 0) return self.rbuf.appendSlice(self.allocator, tmp[0..@intCast(n)]);
             if (n == 0) return error.Closed;
             const e = std.posix.errno(n);
-            if (e == .INTR or e == .AGAIN) continue;
-            return error.Closed;
+            if (e != .INTR and e != .AGAIN) return error.Closed;
         }
     }
 };
@@ -292,6 +335,40 @@ test "SASL EXTERNAL hex-encodes the decimal uid" {
     // Too small a buffer fails instead of writing a partial greeting.
     var tiny: [16]u8 = undefined;
     try t.expectError(error.Auth, saslLine(&tiny, 1000));
+}
+
+test "several calls at once: replies in any order, a refused one, and one to somebody else" {
+    var pair: [2]c_int = undefined;
+    try t.expectEqual(@as(c_int, 0), c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+    defer _ = c.close(pair[1]);
+    var client = Client{ .allocator = t.allocator, .fd = pair[0], .serial = 40 };
+    defer client.deinit();
+    for ([_]struct { u32, dbus.MessageType, []const u8 }{
+        .{ 42, .method_return, &.{ 3, 0, 0, 0 } },
+        .{ 7, .method_return, &.{ 9, 0, 0, 0 } },
+        .{ 41, .error_reply, &.{} },
+        .{ 40, .method_return, &.{ 1, 0, 0, 0 } },
+    }) |reply| {
+        const bytes = try dbus.marshal(t.allocator, .{ .mtype = reply[1], .serial = 1, .reply_serial = reply[0], .signature = if (reply[2].len > 0) "u" else null, .body = reply[2] });
+        defer t.allocator.free(bytes);
+        try t.expectEqual(@as(isize, @intCast(bytes.len)), c.write(pair[1], bytes.ptr, bytes.len));
+    }
+    const ask: dbus.Message = .{ .mtype = .method_call, .path = "/a", .member = "M" };
+    var bodies: [3]?[]u8 = undefined;
+    try client.callMany(&.{ ask, ask, ask }, &bodies, nowMs() + 2_000);
+    defer for (bodies) |body| if (body) |b| t.allocator.free(b);
+    try t.expectEqual(@as(u8, 1), bodies[0].?[0]);
+    try t.expectEqual(@as(?[]u8, null), bodies[1]);
+    try t.expectEqual(@as(u8, 3), bodies[2].?[0]);
+    try t.expectEqual(@as(u32, 43), client.serial);
+    // The far side goes away with one of two calls answered.
+    const half = try dbus.marshal(t.allocator, .{ .mtype = .method_return, .serial = 1, .reply_serial = 43, .signature = "u", .body = &.{ 1, 0, 0, 0 } });
+    defer t.allocator.free(half);
+    try t.expectEqual(@as(isize, @intCast(half.len)), c.write(pair[1], half.ptr, half.len));
+    _ = c.shutdown(pair[1], c.SHUT_WR);
+    var none: [2]?[]u8 = undefined;
+    try t.expectError(error.Closed, client.callMany(&.{ ask, ask }, &none, nowMs() + 2_000));
+    try t.expectEqual(@as(?[]u8, null), none[0]);
 }
 
 test "pollMs clamps the remaining budget and never blocks forever" {
