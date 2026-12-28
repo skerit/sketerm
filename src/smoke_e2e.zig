@@ -168,38 +168,51 @@ fn childAppId(comptime name: []const u8) [:0]const u8 {
 /// SIGTERM (or `sig`), wait up to `grace_ms`, then SIGKILL — a wedged
 /// child must never turn teardown into a hang, and a hung teardown is
 /// how a "failed" run used to leave its whole process fleet running.
+/// One that is asked to end and hangs, or ends with a code, fails the run;
+/// beside other programs it ends late too, hence PATIENCE.
 fn reap(pid: c.pid_t, sig: c_int, grace_ms: u32) void {
     if (pid <= 0) return;
     // A pid that was waited for before can be somebody else's by now.
     var status: c_int = 0;
     const found = c.waitpid(pid, &status, c.WNOHANG);
-    if (found != 0) return if (found == pid) noteCrash(pid, status);
+    if (found != 0) return if (found == pid) noteEnd(pid, status);
     // Read now: a process that is ending has no command line any more.
     var buf: [1024]u8 = undefined;
     const argv = platform.argvOfPid(pid, &buf) orelse buf[0..0];
     std.mem.replaceScalar(u8, argv, 0, ' ');
     _ = c.kill(pid, sig);
-    var waited: u32 = 0;
-    while (waited < grace_ms) : (waited += 20) {
-        if (c.waitpid(pid, &status, c.WNOHANG) == pid) return noteCrash(pid, status);
+    const until = clock.nowMs() + @as(i64, grace_ms) * PATIENCE;
+    while (clock.nowMs() < until) {
+        if (c.waitpid(pid, &status, c.WNOHANG) == pid) return noteEnd(pid, status);
         _ = c.usleep(20_000);
     }
-    // Said, not failed on: beside many other programs a window ends late too.
-    if (grace_ms > 0) std.debug.print("smoke-e2e: pid {d} did not end within {d} ms of being asked to and was killed: {s}\n", .{ pid, grace_ms, argv });
+    if (grace_ms > 0) endedBadly("pid {d} did not end within {d} ms of being asked to and was killed: {s}", .{ pid, grace_ms * PATIENCE, argv });
     _ = c.kill(pid, c.SIGKILL);
     _ = c.waitpid(pid, &status, 0);
-    noteCrash(pid, status);
+    noteEnd(pid, status);
 }
 
-/// A child of this run died of a fault of its own; `teardown` then ends the run red.
-var child_crashed = false;
+/// A child of this run crashed, hung at its end or ended with a code;
+/// `teardown` then ends the run red.
+var child_ended_badly = false;
+/// A stage has failed: its reason stays the one line that says FAIL.
+var stage_failed = false;
+
+fn endedBadly(comptime how: []const u8, args: anytype) void {
+    child_ended_badly = true;
+    std.debug.print("smoke-e2e: {s}" ++ how ++ "\n", .{if (stage_failed) "" else "FAIL: "} ++ args);
+}
+
+fn noteEnd(pid: c.pid_t, status: c_int) void {
+    if (status & 0x7f == 0 and status != 0) return endedBadly("pid {d} of this run ended with code {d}", .{ pid, (status >> 8) & 0xff });
+    noteCrash(pid, status);
+}
 
 fn noteCrash(pid: c.pid_t, status: c_int) void {
     const signal = status & 0x7f;
     for ([_]c_int{ c.SIGILL, c.SIGTRAP, c.SIGABRT, c.SIGBUS, c.SIGFPE, c.SIGSEGV }) |fault| {
         if (signal != fault) continue;
-        child_crashed = true;
-        _ = c.fprintf(platform.stderr(), "smoke-e2e: FAIL: pid %d of this run died of signal %d; its own trace is above\n", @as(c_int, @intCast(pid)), signal);
+        endedBadly("pid {d} of this run died of signal {d}; its own trace is above", .{ pid, signal });
     }
 }
 
@@ -301,7 +314,7 @@ fn teardown() void {
             );
         }
     }
-    if (child_crashed) c._exit(1);
+    if (child_ended_badly) c._exit(1);
 }
 
 /// True only when the pid is provably gone (ESRCH). EPERM — someone
@@ -478,6 +491,7 @@ fn themeTeardown() void {
 
 fn fail(comptime msg: []const u8) u8 {
     _ = c.fprintf(platform.stderr(), "smoke-e2e: FAIL: " ++ msg ++ "\n");
+    stage_failed = true;
     teardown();
     return 1;
 }
@@ -485,6 +499,7 @@ fn fail(comptime msg: []const u8) u8 {
 /// `fail` for runtime-built messages (stage helpers return one).
 fn failMsg(msg: []const u8) u8 {
     _ = c.fprintf(platform.stderr(), "smoke-e2e: FAIL: %.*s\n", @as(c_int, @intCast(msg.len)), msg.ptr);
+    stage_failed = true;
     teardown();
     return 1;
 }
