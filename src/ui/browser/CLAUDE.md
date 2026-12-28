@@ -177,6 +177,10 @@ something, each with a test in `mux/jobs/oddfs_test.zig` or `smoke_fs`:
   and keeps the older rule.
 - Dismiss changes nothing on the disk, so nothing may happen after it: a job that is `failed` came
   to its end and said why, and only a Retry starts it again (`phaseNeedsSafetyRecovery`).
+- "Clear Finished" and the X take off whatever is over, a failed one too, also when its record says
+  that somebody asked it to stop (`Service.dismissMediated`). What only an entry tells the user
+  (`transfer.Owed`) goes with that entry's own X alone, which repeats it. A click that leaves
+  something in the list says why, below its heading (`jobpanel.setNote`): `docs/internals/files.md`.
 - What only the helper knows is in the record alone. The daemon writes over the record that is there
   (`saveFsJob`) and never makes a new one from what it knows.
 - "Not there" counts only as the answer to the question just asked: `reconnect` forgets the last

@@ -1550,9 +1550,13 @@ pub fn dismissToken(self: *BrowserView, service: *file_transfers.Service, token:
 }
 
 fn dismissJob(self: *BrowserView, index: usize) void {
-    if (self.jobs.items[index].retry) |retry| {
+    const j = self.jobs.items[index];
+    if (j.retry) |retry| {
         if (self.transfer_service) |service| if (dismissToken(self, service, retry.token) != .gone) return;
         self.cancelScheduledRetry(retry.token);
+    } else if (j.state == .failed and transfer.Owed.of(j.messageText()) != .nothing) {
+        var buf: [900]u8 = undefined;
+        setNote(self, std.fmt.bufPrint(&buf, "Taken off the list. {s}", .{j.messageText()}) catch j.messageText());
     }
     jobs.removeJobRow(self, index);
 }

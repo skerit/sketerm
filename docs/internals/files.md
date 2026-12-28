@@ -1,6 +1,6 @@
 # Files: reference
 
-The rules for copies and cuts are in `src/ui/browser/CLAUDE.md`; here is one of them in full.
+The rules for copies and cuts are in `src/ui/browser/CLAUDE.md`; here are two of them in full.
 
 ## A cut whose target's disk refused something deletes nothing any more
 
@@ -69,3 +69,35 @@ Still open:
 - NTFS can have two names that differ only in case. They are told apart by their file numbers, but
   no cut was ever tried on a real one whose writes are refused.
 - A target that is a mount point itself is not listed.
+
+## What leaves the list of transfers
+
+The list shows two things: the jobs that this window started, which are forgotten with the window,
+and the records in `file-transfers.d`, which are not. "Clear Finished" and the X of an entry forget
+the record and nothing else: no file is touched, and the job stays in the journal of its daemon.
+
+- **What is over goes**: done, canceled and failed. `cancel_requested` in the record of a failed one
+  means nothing any more. Before 0.2.8 every drag to another program whose files could not be
+  fetched wrote that, since whoever asked for the files let go of the transfer once more
+  (`dragout.failFetch`), and nothing took such an entry off. `Service.cancel` leaves a transfer
+  that failed alone now.
+- **What is not over stays**: a transfer that is still being stopped has a source to give its name
+  back, or a hidden folder to remove.
+- **One whose daemon has yet to hear that its end was seen** (`ack_job`) is `retired`: no window
+  shows it, and the record goes when that computer answers, however long it is away.
+- **What only the entry says** (`transfer.Owed`) stays when "Clear Finished" takes the others: a
+  file that may still have a hidden name, originals that the user has to delete himself, and an edit
+  or a finished download that did not get to where it belongs. Its own X takes it off at once and
+  says it once more. For a cut it is read from the words of the daemon, which are all that older records
+  have; they are constants in `Owed`, and the daemon writes them from there.
+- A window says why something is still in the list, below the heading of the popover and of the
+  Transfer Center and in the status line. A record that cannot be written is such a reason: after a
+  restart the entry would be back.
+- The browser asks for its download again (`downloads.forgetDelivery`) when the entry of a delivery
+  that failed is gone. A delivery without a record counts as arrived, and then the only copy goes.
+
+Still open:
+
+- What a failed copy left at its target for a Retry (`<name>.skpart`, `.sketerm-copy-…`) stays there
+  when its entry goes, and nothing says so.
+- Once the entry of a refused cut is gone, the same cut is a new job, as said above.
