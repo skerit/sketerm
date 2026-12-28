@@ -4,8 +4,9 @@
 //! folds their streamed events back into the view. Cross-host copies
 //! ride fstransfer.Xfer instead, queued by the shared scheduling
 //! policy in filebrowser/xferqueue.zig so that transfers to one
-//! destination serialize while unrelated ones run in parallel. The
-//! panel that displays all of this lives in jobpanel.zig.
+//! destination take turns (small copies excepted) while unrelated ones
+//! run in parallel. The panel that displays all of this lives in
+//! jobpanel.zig.
 
 const std = @import("std");
 const rawname = @import("../../util/rawname.zig");
@@ -353,6 +354,13 @@ fn enqueueCrossCopy(
     self.renderJobs();
 }
 
+/// Whether another copy may begin beside this one (`xferqueue.Slot.shares`). Not beside a cut: a disk that refuses a
+/// write may tell that to the wrong one of two, and the other would delete its source.
+fn sharesDest(j: *const JobRow) bool {
+    const retry = j.retry orelse return false;
+    return j.state == .running and !retry.move and retry.no_replace and j.files_total > 0 and j.total <= xferqueue.SMALL_BYTES;
+}
+
 /// Submit the cross-host copies the queue policy admits. Running
 /// copies are the daemon jobs this queue started (they carry the
 /// destination key), so a copy released by a finished one starts here.
@@ -371,7 +379,7 @@ pub fn pumpCopyQueue(self: *BrowserView) void {
     var n: usize = 0;
     for (self.jobs.items) |j| {
         if (j.dest_key == 0 or j.terminal()) continue;
-        slots[n] = .{ .dest = j.dest_key, .state = .running };
+        slots[n] = .{ .dest = j.dest_key, .state = .running, .shares = sharesDest(j) };
         n += 1;
     }
     for (self.pending_jobs.items) |pj| {
@@ -381,7 +389,7 @@ pub fn pumpCopyQueue(self: *BrowserView) void {
     }
     const first_queued = n;
     for (self.copy_queue.items.items) |item| {
-        slots[n] = .{ .dest = item.dest_key, .state = .queued };
+        slots[n] = .{ .dest = item.dest_key, .state = .queued, .shares = !item.move and item.no_replace };
         n += 1;
     }
     // Admission is process-wide: another window's copy (or the
@@ -1982,6 +1990,7 @@ pub fn onJobEvent(self: *BrowserView, hc: *HostConn, payload: []const u8) void {
     if (std.mem.eql(u8, e.ev, "progress")) {
         row.done = e.done;
         row.total = e.total;
+        if (sharesDest(row)) self.pumpCopyQueue();
         if (row.state == .running) {
             if (row.op.countsBytes()) {
                 self.setStatusFmt("{s}: {d} / {d} MB", .{ row.label, e.done >> 20, e.total >> 20 });

@@ -860,6 +860,53 @@ test "a move, a merge and a delete of many leave behind only what they name" {
     try t.expect(rig.holds("far/dst/b", "near/src/b") and rig.holds("near/dst/b", "near/src/b"));
 }
 
+fn copying(count: usize, pane: *Pane) bool {
+    var n: usize = 0;
+    for (pane.view.jobs.items) |row| if (row.state == .running and row.files_done == 1) {
+        n += 1;
+    };
+    return n == count;
+}
+
+test "small copies to another computer run together, cuts and big ones one at a time" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    var pane: Pane = undefined;
+    try pane.open(&rig);
+    defer pane.close();
+    const small = [_][]const u8{ "near/src/a", "near/src/b", "near/src/c", "near/src/d", "near/src/e", "near/src/f" };
+    for (small) |rel| try rig.write(rel, rel);
+    const big = try t.allocator.alloc(u8, @import("../../filebrowser/xferqueue.zig").SMALL_BYTES + 1);
+    defer t.allocator.free(big);
+    @memset(big, 'x');
+    for ([_][]const u8{ "near/src/big", "near/src/large" }) |rel| try rig.write(rel, big);
+    const Case = struct { rels: []const []const u8, cut: bool = false, together: usize };
+    for ([_]Case{
+        .{ .rels = &small, .together = 4 },
+        .{ .rels = &.{ "near/src/big", "near/src/large" }, .together = 1 },
+        .{ .rels = &small, .cut = true, .together = 1 },
+    }) |case| {
+        for (small) |rel| {
+            var there: [64]u8 = undefined;
+            rig.remove(try std.fmt.bufPrint(&there, "far/dst/{s}", .{std.fs.path.basename(rel)}));
+        }
+        try rig.hold();
+        try pane.paste(Pane.far, Pane.near, case.rels, case.cut);
+        try pane.until("the copies to wait for their name", case.together, &copying);
+        // Whatever else was allowed to begin would have been sent with that.
+        try t.expectEqual(case.rels.len - case.together, pane.view.copy_queue.items.items.len + pane.view.pending_jobs.items.len);
+        rig.release();
+        try pane.settle();
+        for (case.rels) |rel| {
+            var there: [64]u8 = undefined;
+            const copy = try std.fmt.bufPrint(&there, "far/dst/{s}", .{std.fs.path.basename(rel)});
+            try t.expect(rig.holds(copy, if (case.rels.len == 2) big else rel));
+            try t.expectEqual(!case.cut, rig.exists(rel));
+        }
+    }
+}
+
 fn pathOf(rig: *const Rig, rel: []const u8) ![]u8 {
     return std.fmt.allocPrint(t.allocator, "{s}/{s}", .{ rig.td.path(), rel });
 }

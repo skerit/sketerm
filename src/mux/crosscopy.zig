@@ -3832,6 +3832,8 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
         move_durable.source_dev = move_root.dev;
         move_durable.source_ino = move_root.ino;
         fsjob.durable_state.began = .{ .size = move_root.size, .mtime_ns = move_root.mtime_ns };
+        // Said early, since the next copy may begin once this one is known to be small (`xferqueue`).
+        if (!spec.delete_src and std.mem.eql(u8, move_root.kind, "file")) emit(.{ .ev = "progress", .total = move_root.size, .files_total = 1 });
         if (!cc.writeFirst(spec, &move_durable, &destination_stage_buf)) return cc.emitFailure();
     } else if (spec.delete_src and std.mem.eql(u8, spec.phase, "rename_planned") and
         (move_durable.source_kind.len == 0 or move_durable.source_ino == 0))

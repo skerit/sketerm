@@ -29,6 +29,10 @@ of 42 files of 40 kB take 12 s at 15 ms, two thirds of it for the network, where
 - **A daemon without `fs_settle`** (0.2.6 and older) gets 16 at a time, and is asked for the text of
   a file of up to 256 KiB again instead of for its digest, since it writes a record of each such job
   to its disk. It still syncs twice for each file.
+- **Files copied one by one, each a job of its own**: a job that is known to be small lets the next
+  copy to that computer begin (`xferqueue.Slot.shares`), up to four at once. It says so only once it
+  is connected, so there are never two logins at the same time. Not for a cut: two at once could
+  hear of each other's refused write.
 
 `smoke-fs` counts the round trips over a bridge that holds every answer back (`slowBridge`).
 
