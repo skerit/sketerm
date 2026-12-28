@@ -25,27 +25,53 @@ const FILES = 30;
 /// How long a step may take to reach the session file or the screen.
 const STEP_MS = 20_000;
 
+const PARTS = rig.Parts("edsession", &.{ .{ "HALVES", twoHalves }, .{ "BOTH", bothHalves }, .{ "ONE", oneRow }, .{ "BESIDE", besideIt }, .{ "CLOSING", closing } });
+pub const SUITE = PARTS.suite;
+
 pub fn main(init: std.process.Init.Minimal) !u8 {
-    return rig.main(init, "edsession", run);
+    return rig.mainOf(init, PARTS);
 }
 
-fn run() !void {
-    _ = try rig.file("sketerm/config.conf", "editor_keybind.list_tabs = " ++ LIST_KEY[0] ++ "\nkeybind.restart = " ++ RESTART_KEY[0] ++ "\n");
-    try rig.open("1600x1000");
-    const one = try fill();
+fn oneRow() !void {
+    const one = try begin();
     try comesBack(one, "*Untitled");
     try alongTheRow();
+}
+
+fn twoHalves() !void {
+    _ = try begin();
     const halves = try split();
     try comesBack(halves, "*Untitled");
     try filesMoved(halves);
     try fold();
+}
+
+fn bothHalves() !void {
+    _ = try begin();
     try inBoth();
+}
+
+fn besideIt() !void {
+    _ = try begin();
     try windowBeside();
     try twoPrograms();
+}
+
+fn closing() !void {
+    _ = try begin();
+    try end(.close);
     try calledFiles();
     try whileClosing("1500", true);
     try whileClosing("60000", false);
-    rig.say("PASS: the editor comes back as it was left", .{});
+}
+
+/// The display, and the editor with everything open.
+fn begin() !session.State {
+    // What the editor waits after a change before it writes.
+    for ([_][*:0]const u8{ "SKETERM_EDITOR_SESSION_MS", "SKETERM_EDITOR_JOURNAL_MS" }) |name| _ = c.setenv(name, "300", 1);
+    _ = try rig.file("sketerm/config.conf", "editor_keybind.list_tabs = " ++ LIST_KEY[0] ++ "\nkeybind.restart = " ++ RESTART_KEY[0] ++ "\n");
+    try rig.open("1600x1000");
+    return fill();
 }
 
 // ── files ─────────────────────────────────────────────────────────
@@ -333,6 +359,8 @@ const HEAD = "typed_in_the_other_half";
 /// back from either, and closing one of the two asks nothing and loses nothing.
 fn inBoth() !void {
     try press("ctrl+Page_Up");
+    try titleHas("*note-30.md");
+    try press("ctrl+Page_Up");
     try clean("the note beside the unsaved one is unsaved too");
     // The file is read now that its tab is shown, and until then a key moves nothing.
     rig.settle();
@@ -492,7 +520,7 @@ fn twoPrograms() !void {
     try titleHas("Untitled");
     try typed("typed beside it");
     // Longer than an editor waits before it writes.
-    rig.pump(2500);
+    rig.pump(1000);
     if (inode() != before) return rig.fail("a second program wrote the session", .{});
     try end(.close);
     rig.win, rig.pid = first;
