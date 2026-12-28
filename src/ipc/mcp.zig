@@ -602,6 +602,19 @@ fn shutdownDaemonAt(allocator: std.mem.Allocator, sock: []const u8) void {
     }
 }
 
+/// The folder of an instance that has ended. What lived in it closes its
+/// sockets first and tidies up its own files after, so one pass can list
+/// a file that is gone by itself a moment later, miss one that comes, and
+/// leave the folder: it is taken again until it is gone, for two seconds.
+fn removeInstanceDir(dir: []const u8) void {
+    var tries: u32 = 0;
+    while (tries < 100) : (tries += 1) {
+        pathz.removeTree(dir);
+        if (!pathz.isDir(dir)) return;
+        _ = c.usleep(20_000);
+    }
+}
+
 /// Reap ephemeral instances (mcp-tmp-<pid>) whose owning MCP process
 /// is gone — a SIGKILLed server can't run its own teardown, so every
 /// startup sweeps for orphans. Named (durable) instances are kept.
@@ -622,7 +635,7 @@ fn sweepStaleEphemeral(allocator: std.mem.Allocator) void {
         const sock = std.fmt.bufPrint(&path_buf, "{s}/{s}/mux.sock", .{ base, name }) catch continue;
         shutdownDaemonAt(allocator, sock);
         const dir = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ base, name }) catch continue;
-        @import("../util/pathz.zig").removeTree(dir);
+        removeInstanceDir(dir);
     }
 }
 
@@ -1249,7 +1262,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) u8 {
     if (iso) |i| {
         if (!i.durable) {
             shutdownDaemonAt(allocator, i.sock);
-            @import("../util/pathz.zig").removeTree(i.dir);
+            removeInstanceDir(i.dir);
         }
     }
     return 0;
