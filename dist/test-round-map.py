@@ -117,6 +117,9 @@ class Map(unittest.TestCase):
 
     def test_the_browser_helper_brings_every_part_that_starts_one(self):
         self.assertEqual(self.change("src/web/engine.zig", "paint", "draw"), ["p/web"])
+        self.assertTrue(round_map.Change(self.map).touches("unit-web/zig"))
+        self.write("src/web/engine.zig", FILES["src/web/engine.zig"])
+        self.assertFalse(round_map.Change(self.map).touches("unit-web/zig"))
 
     def test_words_and_the_build(self):
         self.assertEqual(self.change("docs/guide.md", "hello", "bye"), [])

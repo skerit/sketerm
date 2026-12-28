@@ -142,11 +142,11 @@ def write(out, programs_of, seconds, to):
 ELSEWHERE = (
     (r"docs/(config|mcp)\.md$", ["unit/"]),  # tests compare them with the code
     (r"(docs/|terminfo/|.*\.md$|LICENSE|\.git|dist/(PKGBUILD|install|stage|deploy|headless|macos|test-install|.*\.txt$))", []),
+    (r"(vendor/(web_|cef_)|dist/test-web-(untrusted|supervisor)\.c$)", ["helper"]),
     (r"dist/test-web-untrusted-acks\.py$", ["acks/"]),
     (r"dist/(test-web-untrusted|web_untrusted_fixtures|test-web-untrusted-fixtures)", ["untrusted/", "acks/", "public/"]),
     (r"dist/test-web-public\.py$", ["public/"]),
     (r"dist/(test-skew\.sh|skew-baselines\.txt)$", ["test-skew"]),
-    (r"vendor/(web_|cef_)", ["helper"]),
 )
 
 
@@ -234,10 +234,12 @@ class Change:
             return True
         if any(part.startswith(p) for p in self.prefixes):
             return True
+        helper = "helper" in self.prefixes or self.below("webengine.zig")
+        if part.startswith("unit-web/"):
+            return helper  # its programs are the helper's own files
         if part not in self.map["names"]:
             return True  # nobody has seen what it runs
         i = self.map["names"].index(part)
-        if ENGINE in self.map["programs"][i] or part.startswith("unit-web"):
-            if "helper" in self.prefixes or self.below("webengine.zig"):
-                return True
+        if helper and ENGINE in self.map["programs"][i]:
+            return True
         return i in self.parts

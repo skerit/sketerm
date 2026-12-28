@@ -599,6 +599,9 @@ class Round:
 
     def report(self, late):
         total = self.clock()
+        for asked in self.options.parts:
+            if "build" not in self.failed and not any(n.startswith(asked.removeprefix("smoke-")) for n in [*self.done, *self.failed]):
+                self.failed[asked] = "no part is called so (--list says which there are)"
         slowest = sorted(self.finished, key=lambda p: -p.seconds)
         say("\nthe slowest parts:  seconds  processor  memory")
         for p in slowest[:10]:
@@ -616,6 +619,8 @@ class Round:
             say(f"\n{len(self.failed)} FAILED (`dist/round.py rest` runs those again):")
             for name, why in sorted(self.failed.items()):
                 say(f"  {name}: {why}")
+        if self.change:
+            say(f"\n{self.untouched} parts not run: nothing they run has changed")
         cpu = sum(p.cpu for p in self.finished)
         say(f"\nround: {len(self.done)} passed, {len(self.failed)} failed, {total:.0f} s; processor {cpu:.0f} s in the parts, "
             f"memory at most {self.most_memory / 1024:.1f} GB, {resource.getrusage(resource.RUSAGE_CHILDREN).ru_oublock / (2 << 20):.1f} GB written to disk")
