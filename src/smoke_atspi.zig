@@ -51,11 +51,41 @@ const MARKER = "a11ymark7431";
 /// The private accessibility bus.
 var hub: A11yHub = undefined;
 
+const PARTS = rig.Parts("atspi", &.{
+    .{ "TABS", tabs },
+    .{ "EDITOR", editor },
+    .{ "TERMINAL", terminal },
+    .{ "PREFS", prefs },
+});
+pub const SUITE = PARTS.suite;
+
 pub fn main(init: std.process.Init.Minimal) !u8 {
-    return rig.main(init, "atspi", run);
+    return rig.mainOf(init, PARTS);
 }
 
-fn run() !void {
+/// The menus of both rows of inner tabs.
+fn tabs() !void {
+    return on(&.{tabMenuStage});
+}
+
+/// The last stage leaves an editor pane ALIVE through the shutdown.
+fn editor() !void {
+    return on(&.{ editorStage, editorChromeStage, editorTeardownStage });
+}
+
+fn terminal() !void {
+    return on(&.{ terminalStage, contextMenuStage, hamburgerStage });
+}
+
+fn prefs() !void {
+    return on(&.{prefsStage});
+}
+
+/// One stage over the bridge, in a window that is up. @return why it failed.
+const Stage = *const fn (allocator: std.mem.Allocator, rt: []const u8, sock_path: [:0]const u8) ?[]const u8;
+
+/// Run `stages` on a GUI with a private accessibility bus, and end it.
+fn on(stages: []const Stage) !void {
     const allocator = rig.allocator;
     if (!@import("mux/a11yhub.zig").toolingPresent()) return rig.skip("dbus-daemon / at-spi2-registryd not installed");
     // dbus-broker silently reuses the HOST accessibility bus; every bus
@@ -98,25 +128,35 @@ fn run() !void {
     const sock_path = rig.gui_sock;
     rig.say("GUI window rendered", .{});
 
+    for (stages) |stage| if (stage(allocator, rig.dir, sock_path)) |why| return rig.fail("{s}", .{why});
+
+    // Graceful GUI shutdown.
+    _ = c.kill(rig.pid, c.SIGTERM);
+    const status = try rig.ended();
+    if (status != 0) return rig.fail("the GUI exited abnormally (status {x})", .{@as(c_uint, @bitCast(status))});
+    rig.say("PASS", .{});
+}
+
+/// The terminal's text, caret, selection and attributes as a screen reader reads them.
+fn terminalStage(allocator: std.mem.Allocator, _: []const u8, sock_path: [:0]const u8) ?[]const u8 {
     // ── 1. the TERMINAL node exists on the real bus ──────────────────
     const term_id = findTerminalNode(allocator, 30_000) orelse
-        return rig.fail("no TERMINAL-role node appeared in the AT-SPI tree (empty tree?)", .{});
+        return "no TERMINAL-role node appeared in the AT-SPI tree (empty tree?)";
     defer allocator.free(term_id);
     rig.say("TERMINAL node found in the AT-SPI tree", .{});
 
     // ── 2. typed text is readable over org.a11y.atspi.Text ──────────
     {
         const req = "{\"cmd\":\"send-text\",\"pane\":1,\"data\":\"" ++ MARKER ++ "\"}\n";
-        const resp = roundtrip(allocator, sock_path, req) orelse return rig.fail("send-text roundtrip", .{});
+        const resp = roundtrip(allocator, sock_path, req) orelse return "send-text roundtrip";
         defer allocator.free(resp);
-        if (std.mem.indexOf(u8, resp, "\"ok\":true") == null) return rig.fail("send-text not ok", .{});
+        if (std.mem.indexOf(u8, resp, "\"ok\":true") == null) return "send-text not ok";
     }
     var caret0: i32 = -1;
     {
-        var tries: u32 = 0;
+        var wait = rig.within(20_000);
         var ok = false;
-        while (tries < 100) : (tries += 1) {
-            rig.app.drain();
+        while (wait.more()) {
             if (hub.textState(allocator, term_id)) |ts| {
                 defer allocator.free(ts.text);
                 if (std.mem.indexOf(u8, ts.text, MARKER) != null) {
@@ -129,21 +169,19 @@ fn run() !void {
                     }
                 }
             }
-            _ = c.usleep(200_000);
         }
-        if (!ok) return rig.fail("Text.GetText never showed the typed marker with the caret after it", .{});
+        if (!ok) return "Text.GetText never showed the typed marker with the caret after it";
     }
     rig.say("typed text readable; caret sits after it", .{});
 
     // ── 3. the caret moves with the cursor ───────────────────────────
     {
-        const resp = roundtrip(allocator, sock_path, "{\"cmd\":\"send-text\",\"pane\":1,\"data\":\"xyz\"}\n") orelse return rig.fail("send-text 2 roundtrip", .{});
+        const resp = roundtrip(allocator, sock_path, "{\"cmd\":\"send-text\",\"pane\":1,\"data\":\"xyz\"}\n") orelse return "send-text 2 roundtrip";
         defer allocator.free(resp);
-        if (std.mem.indexOf(u8, resp, "\"ok\":true") == null) return rig.fail("send-text 2 not ok", .{});
-        var tries: u32 = 0;
+        if (std.mem.indexOf(u8, resp, "\"ok\":true") == null) return "send-text 2 not ok";
+        var wait = rig.within(20_000);
         var ok = false;
-        while (tries < 100) : (tries += 1) {
-            rig.app.drain();
+        while (wait.more()) {
             if (hub.textState(allocator, term_id)) |ts| {
                 defer allocator.free(ts.text);
                 const cb = charToByte(ts.text, ts.caret);
@@ -152,9 +190,8 @@ fn run() !void {
                     break;
                 }
             }
-            _ = c.usleep(200_000);
         }
-        if (!ok) return rig.fail("CaretOffset did not advance by 3 after typing 3 more characters", .{});
+        if (!ok) return "CaretOffset did not advance by 3 after typing 3 more characters";
     }
     rig.say("caret moved with the cursor", .{});
 
@@ -162,33 +199,30 @@ fn run() !void {
     {
         // Fill the screen so the drag has text under it (kill the
         // pending prompt line first — 0x15 is readline's unix-line-discard).
-        const resp = roundtrip(allocator, sock_path, "{\"cmd\":\"send-text\",\"pane\":1,\"data\":\"\\u0015seq 1 30\\n\"}\n") orelse return rig.fail("seq roundtrip", .{});
+        const resp = roundtrip(allocator, sock_path, "{\"cmd\":\"send-text\",\"pane\":1,\"data\":\"\\u0015seq 1 30\\n\"}\n") orelse return "seq roundtrip";
         defer allocator.free(resp);
-        if (std.mem.indexOf(u8, resp, "\"ok\":true") == null) return rig.fail("seq send not ok", .{});
-        var tries: u32 = 0;
-        while (tries < 100) : (tries += 1) {
-            rig.app.drain();
+        if (std.mem.indexOf(u8, resp, "\"ok\":true") == null) return "seq send not ok";
+        var wait = rig.within(20_000);
+        while (wait.more()) {
             if (hub.textState(allocator, term_id)) |ts| {
                 defer allocator.free(ts.text);
                 if (std.mem.indexOf(u8, ts.text, "29\n30") != null) break;
             }
-            _ = c.usleep(200_000);
-        } else return rig.fail("seq output never appeared in the a11y text", .{});
+        } else return "seq output never appeared in the a11y text";
 
         const app = rig.app;
         _ = app.drainLive(2_000);
-        const win = rigwin.mainWindow(app) orelse return rig.fail("display session lost its window", .{});
+        const win = rigwin.mainWindow(app) orelse return "display session lost its window";
         const w: f64 = @floatFromInt(win.w);
         const h: f64 = @floatFromInt(win.h);
         // A vertical drag through the pane's middle: spans several rows,
         // so the selected text must be non-empty and multi-line whatever
         // the exact font metrics are.
-        app.drag(win.id, w * 0.30, h * 0.35, w * 0.35, h * 0.70, 1) catch return rig.fail("injecting the selection drag failed", .{});
+        app.drag(win.id, w * 0.30, h * 0.35, w * 0.35, h * 0.70, 1) catch return "injecting the selection drag failed";
 
         var sel_ok = false;
-        tries = 0;
-        while (tries < 100) : (tries += 1) {
-            rig.app.drain();
+        wait = rig.within(20_000);
+        while (wait.more()) {
             const n = hub.textNSelections(allocator, term_id) orelse -1;
             if (n == 1) {
                 const range = hub.textSelection(allocator, term_id) orelse continue;
@@ -204,38 +238,33 @@ fn run() !void {
                     }
                 }
             }
-            _ = c.usleep(200_000);
         }
-        if (!sel_ok) return rig.fail("a pointer drag never became a (multi-line) AT-SPI selection", .{});
+        if (!sel_ok) return "a pointer drag never became a (multi-line) AT-SPI selection";
         rig.say("drag selection readable over Text.GetSelection", .{});
 
         // A plain click clears it — and AT-SPI must agree.
-        app.clickEx(win.id, w * 0.5, h * 0.5, 1, 60, 1) catch return rig.fail("injecting the clearing click failed", .{});
+        app.clickEx(win.id, w * 0.5, h * 0.5, 1, 60, 1) catch return "injecting the clearing click failed";
         var cleared = false;
-        tries = 0;
-        while (tries < 100) : (tries += 1) {
-            rig.app.drain();
+        wait = rig.within(20_000);
+        while (wait.more()) {
             if ((hub.textNSelections(allocator, term_id) orelse -1) == 0) {
                 cleared = true;
                 break;
             }
-            _ = c.usleep(200_000);
         }
-        if (!cleared) return rig.fail("the selection did not clear on click", .{});
+        if (!cleared) return "the selection did not clear on click";
         rig.say("selection cleared on click", .{});
     }
 
     // ── 4b. SGR styling reaches the reader as text attributes ───────
     {
         const req = "{\"cmd\":\"send-text\",\"pane\":1,\"data\":\"\\u0015printf '\\\\033[1mBOLDRUN\\\\033[0m\\\\n'\\r\"}\n";
-        const resp = roundtrip(allocator, sock_path, req) orelse return rig.fail("send-text (bold run) roundtrip", .{});
+        const resp = roundtrip(allocator, sock_path, req) orelse return "send-text (bold run) roundtrip";
         defer allocator.free(resp);
-        if (std.mem.indexOf(u8, resp, "\"ok\":true") == null) return rig.fail("send-text (bold run) not ok", .{});
-        var tries: u32 = 0;
+        if (std.mem.indexOf(u8, resp, "\"ok\":true") == null) return "send-text (bold run) not ok";
+        var wait = rig.within(20_000);
         var ok = false;
-        while (tries < 100 and !ok) : (tries += 1) {
-            rig.app.drain();
-            defer _ = c.usleep(200_000);
+        while (wait.more() and !ok) {
             const ts = hub.textState(allocator, term_id) orelse continue;
             defer allocator.free(ts.text);
             // The printed line, not the echoed command: it starts a line.
@@ -243,29 +272,14 @@ fn run() !void {
             const at: i32 = @intCast(std.unicode.utf8CountCodepoints(ts.text[0 .. line_at + 1]) catch continue);
             const bold = hub.textAttributeRun(allocator, term_id, at + 2, "weight") orelse continue;
             defer allocator.free(bold.value);
-            if (!std.mem.eql(u8, bold.value, "700")) return rig.fail("a bold SGR run did not read back as weight 700", .{});
-            if (bold.start != at or bold.end != at + 7) return rig.fail("the bold attribute run does not span exactly the bold text", .{});
+            if (!std.mem.eql(u8, bold.value, "700")) return "a bold SGR run did not read back as weight 700";
+            if (bold.start != at or bold.end != at + 7) return "the bold attribute run does not span exactly the bold text";
             ok = true;
         }
-        if (!ok) return rig.fail("Text.GetAttributeRun never answered for the bold run", .{});
+        if (!ok) return "Text.GetAttributeRun never answered for the bold run";
     }
     rig.say("SGR bold readable as a text attribute run over Text.GetAttributeRun", .{});
-
-    // ── 5-12. over the same bridge: the menus, Preferences, the editor ─
-    // The last one leaves an editor pane ALIVE through the shutdown.
-    if (contextMenuStage(allocator, sock_path)) |why| return rig.fail("{s}", .{why});
-    if (hamburgerStage(allocator)) |why| return rig.fail("{s}", .{why});
-    if (prefsStage(allocator, rig.dir, sock_path)) |why| return rig.fail("{s}", .{why});
-    if (tabMenuStage(allocator, rig.dir, sock_path)) |why| return rig.fail("{s}", .{why});
-    if (editorStage(allocator, rig.dir, sock_path)) |why| return rig.fail("{s}", .{why});
-    if (editorChromeStage(allocator, rig.dir, sock_path)) |why| return rig.fail("{s}", .{why});
-    if (editorTeardownStage(allocator, rig.dir, sock_path)) |why| return rig.fail("{s}", .{why});
-
-    // Graceful GUI shutdown.
-    _ = c.kill(rig.pid, c.SIGTERM);
-    const status = try rig.ended();
-    if (status != 0) return rig.fail("the GUI exited abnormally (status {x})", .{@as(c_uint, @bitCast(status))});
-    rig.say("PASS", .{});
+    return null;
 }
 
 /// Byte offset of character offset `n` (codepoints) in UTF-8 `text`.
@@ -284,9 +298,8 @@ fn charToByte(text: []const u8, n: i32) usize {
 /// role 60) and return its node id (caller frees). The id is the first
 /// `"id"` value preceding the first `"role":60` in the serialized tree.
 fn findTerminalNode(allocator: std.mem.Allocator, budget_ms: u32) ?[]u8 {
-    var waited: u32 = 0;
-    while (waited < budget_ms) : (waited += 500) {
-        rig.app.drain();
+    var wait = rig.within(budget_ms);
+    while (wait.more()) {
         if (hub.treeJson(allocator)) |json| {
             defer allocator.free(json);
             if (std.mem.indexOf(u8, json, "\"role\":60")) |at| {
@@ -299,7 +312,6 @@ fn findTerminalNode(allocator: std.mem.Allocator, budget_ms: u32) ?[]u8 {
                 }
             }
         }
-        _ = c.usleep(500_000);
     }
     return null;
 }
@@ -346,9 +358,8 @@ const STATE_EDITABLE_BIT: u32 = 1 << 7;
 fn findNamedNode(allocator: std.mem.Allocator, name: []const u8, want_role: u32, budget_ms: u32) ?NodeRef {
     var seen: [8]u32 = undefined;
     var n_seen: usize = 0;
-    var waited: u32 = 0;
-    while (waited < budget_ms) : (waited += 500) {
-        rig.app.drain();
+    var wait = rig.within(budget_ms);
+    while (wait.more()) {
         if (hub.treeJson(allocator)) |json| {
             defer allocator.free(json);
             var hits: [8]a11ynode.Hit = undefined;
@@ -364,7 +375,6 @@ fn findNamedNode(allocator: std.mem.Allocator, name: []const u8, want_role: u32,
                 }
             }
         }
-        _ = c.usleep(500_000);
     }
     for (seen[0..n_seen]) |r|
         rig.say("node named '{s}' had role {d}", .{ name, r });
@@ -395,7 +405,7 @@ fn findMenuRow(allocator: std.mem.Allocator, label: []const u8, budget_ms: u32) 
 /// real accessible objects, so their presence, their sensitivity and
 /// their activation are all checkable — and a menu invisible to a
 /// screen reader fails outright.
-fn contextMenuStage(allocator: std.mem.Allocator, sock_path: [:0]const u8) ?[]const u8 {
+fn contextMenuStage(allocator: std.mem.Allocator, _: []const u8, sock_path: [:0]const u8) ?[]const u8 {
     const app = rig.app;
     _ = app.drainLive(2_000);
     const win = rigwin.mainWindow(app) orelse return "the display session lost its window";
@@ -439,13 +449,11 @@ fn contextMenuStage(allocator: std.mem.Allocator, sock_path: [:0]const u8) ?[]co
     if (!hub.doAction(allocator, split.id, 0))
         return "activating the Split row over AT-SPI failed";
 
-    var tries: u32 = 0;
-    while (tries < 100) : (tries += 1) {
-        app.drain();
+    var wait = rig.within(20_000);
+    while (wait.more()) {
         if (paneIdCount(allocator, sock_path)) |now| {
             if (now > before) break;
         }
-        _ = c.usleep(200_000);
     } else return "the menu's Split row did not actually split the pane";
     rig.say("context menu: rows exposed to AT-SPI, Copy greyed out on an empty selection, Split really split", .{});
 
@@ -453,13 +461,11 @@ fn contextMenuStage(allocator: std.mem.Allocator, sock_path: [:0]const u8) ?[]co
     const closed = roundtrip(allocator, sock_path, "{\"cmd\":\"close-pane\",\"pane\":2}\n") orelse
         return "closing the pane the menu split off failed";
     allocator.free(closed);
-    tries = 0;
-    while (tries < 100) : (tries += 1) {
-        app.drain();
+    wait = rig.within(20_000);
+    while (wait.more()) {
         if (paneIdCount(allocator, sock_path)) |now| {
             if (now == before) break;
         }
-        _ = c.usleep(200_000);
     } else return "the pane split off by the menu never closed again";
     return null;
 }
@@ -471,7 +477,7 @@ fn contextMenuStage(allocator: std.mem.Allocator, sock_path: [:0]const u8) ?[]co
 /// is no honest coordinate for a headerbar button. The rows are then
 /// real accessible objects, which is what turns "a popup appeared"
 /// into "the menu lists the verbs it promises".
-fn hamburgerStage(allocator: std.mem.Allocator) ?[]const u8 {
+fn hamburgerStage(allocator: std.mem.Allocator, _: []const u8, _: [:0]const u8) ?[]const u8 {
     const app = rig.app;
     _ = app.drainLive(2_000);
     const burger = findNamedNode(allocator, "Main Menu", ROLE_PUSH_BUTTON, 15_000) orelse
@@ -540,30 +546,28 @@ fn prefsStage(allocator: std.mem.Allocator, rt: []const u8, sock_path: [:0]const
 
     // On to it by Tab, as somebody without a mouse gets there.
     var steps: u32 = 0;
-    while (!awaitFocused(allocator, setting, 1_000)) : (steps += 1) {
+    while (true) : (steps += 1) {
+        const before = focusNow(allocator, setting);
+        if (before.there) break;
         if (steps == 8) return "Tab never reached the setting that was found";
         app.pressKey(win, "Tab") catch return "pressing Tab in Preferences failed";
+        var wait = rig.within(1_000);
+        while (wait.more()) if (focusNow(allocator, setting).nodes != before.nodes) break;
     }
     app.pressKey(win, "space") catch return "pressing Space in Preferences failed";
     var path_buf: [512]u8 = undefined;
     const path = std.fmt.bufPrintSentinel(&path_buf, "{s}/sketerm/config.conf", .{rt}, 0) catch return "config path";
-    var waited: u32 = 0;
-    while (!fileHas(path, "web_download_ask = false")) : (waited += 100) {
-        if (waited > 10_000) return "the changed setting never reached config.conf";
-        app.drain();
-        _ = c.usleep(100_000);
-    }
+    var wait = rig.within(10_000);
+    while (!fileHas(path, "web_download_ask = false"))
+        if (!wait.more()) return "the changed setting never reached config.conf";
 
     app.pressKey(win, "Escape") catch return "pressing Escape in Preferences failed";
     if (!awaitShowing(allocator, "Keybindings", true, 10_000)) return "Escape did not empty the search";
     if (app.winById(win) == null) return "Escape closed Preferences while there was a search to empty";
     app.pressKey(win, "Escape") catch return "pressing Escape in Preferences failed";
-    waited = 0;
-    while (app.winById(win) != null) : (waited += 100) {
-        if (waited > 10_000) return "a second Escape did not close Preferences";
-        app.drain();
-        _ = c.usleep(100_000);
-    }
+    wait = rig.within(10_000);
+    while (app.winById(win) != null)
+        if (!wait.more()) return "a second Escape did not close Preferences";
     if (typeInTerminal(allocator, app, "afterprefs")) |_| return "after Preferences closed, typing did not reach the terminal";
     rig.say("Preferences: whole page names, one search, a setting changed by keyboard, Escape twice hands the terminal its keys back", .{});
     return null;
@@ -577,18 +581,16 @@ fn typeInTerminal(allocator: std.mem.Allocator, app: *appdrive.App, text: []cons
     defer allocator.free(term_id);
     const win = rigwin.mainWindow(app) orelse return "the display session lost its window";
     app.typeText(win.id, text) catch return "typing into the main window failed";
-    var waited: u32 = 0;
-    while (true) : (waited += 200) {
-        if (waited > 10_000) {
+    var wait = rig.within(10_000);
+    while (true) {
+        if (!wait.more()) {
             rigwin.savePng(app, win.id, "zig-out/smoke-atspi-typing.png");
             return "typing in the main window did not reach the terminal (zig-out/smoke-atspi-typing.png)";
         }
-        app.drain();
         if (hub.textState(allocator, term_id)) |ts| {
             defer allocator.free(ts.text);
             if (std.mem.indexOf(u8, ts.text, text) != null) break;
         }
-        _ = c.usleep(200_000);
     }
     app.pressKey(win.id, "ctrl+u") catch return "clearing the prompt failed";
     return null;
@@ -596,13 +598,11 @@ fn typeInTerminal(allocator: std.mem.Allocator, app: *appdrive.App, text: []cons
 
 /// The id of the window titled `title`.
 fn awaitWindow(app: *appdrive.App, title: []const u8, budget_ms: u32) ?u32 {
-    var waited: u32 = 0;
-    while (waited < budget_ms) : (waited += 100) {
-        app.drain();
+    var wait = rig.within(budget_ms);
+    while (wait.more()) {
         for (app.windows.items) |w| {
             if (w.w > 0 and std.mem.eql(u8, w.title orelse "", title)) return w.id;
         }
-        _ = c.usleep(100_000);
     }
     return null;
 }
@@ -613,14 +613,26 @@ fn awaitShowing(allocator: std.mem.Allocator, name: []const u8, want: bool, budg
     return awaitState(allocator, name, a11ynode.STATE_SHOWING_BIT, want, budget_ms);
 }
 
-fn awaitFocused(allocator: std.mem.Allocator, name: []const u8, budget_ms: u32) bool {
-    return awaitState(allocator, name, a11ynode.STATE_FOCUSED_BIT, true, budget_ms);
+/// Which nodes have the keyboard (as one number), and whether one of them is called `name`.
+fn focusNow(allocator: std.mem.Allocator, name: []const u8) struct { nodes: u64 = 0, there: bool = false } {
+    const json = hub.treeJson(allocator) orelse return .{};
+    defer allocator.free(json);
+    var hash = std.hash.Wyhash.init(0);
+    var there = false;
+    var nodes = std.mem.splitSequence(u8, json, "{\"id\":\"");
+    while (nodes.next()) |node| {
+        const states = parseNumAfter(node, "\"states\":[") orelse continue;
+        if (states & a11ynode.STATE_FOCUSED_BIT == 0) continue;
+        hash.update(node[0 .. std.mem.indexOfScalar(u8, node, '"') orelse 0]);
+        const its = node[(std.mem.indexOf(u8, node, "\"name\":\"") orelse continue) + 8 ..];
+        there = there or (std.mem.startsWith(u8, its, name) and its.len > name.len and its[name.len] == '"');
+    }
+    return .{ .nodes = hash.final(), .there = there };
 }
 
 fn awaitState(allocator: std.mem.Allocator, name: []const u8, bit: u32, want: bool, budget_ms: u32) bool {
-    var waited: u32 = 0;
-    while (waited < budget_ms) : (waited += 250) {
-        rig.app.drain();
+    var wait = rig.within(budget_ms);
+    while (wait.more()) {
         if (hub.treeJson(allocator)) |json| {
             defer allocator.free(json);
             var hits: [16]a11ynode.Hit = undefined;
@@ -630,7 +642,6 @@ fn awaitState(allocator: std.mem.Allocator, name: []const u8, bit: u32, want: bo
             } else false;
             if (has == want) return true;
         }
-        _ = c.usleep(250_000);
     }
     return false;
 }
@@ -699,18 +710,29 @@ fn frameWidth(json: []const u8) f64 {
     return 0;
 }
 
+/// What client-side decorations add on each side: the driver's window box is that much bigger than the
+/// toplevel the a11y tree measures.
+fn frameMargin(allocator: std.mem.Allocator, window_w: f64) ?f64 {
+    var wait = rig.within(5_000);
+    while (wait.more()) {
+        const json = hub.treeJson(allocator) orelse continue;
+        defer allocator.free(json);
+        const frame = frameWidth(json);
+        if (frame > 0) return @max(0.0, (window_w - frame) / 2);
+    }
+    return null;
+}
+
 /// A document tab in an inner tab strip, located by its label. The
 /// rect carries the tab's SIZE only (see locateTabStrip on why the
 /// position is unusable).
 fn findTabNode(allocator: std.mem.Allocator, name: []const u8, budget_ms: u32) ?TabNode {
     var needle_buf: [256]u8 = undefined;
     const needle = std.fmt.bufPrint(&needle_buf, ",\"name\":\"{s}\"", .{name}) catch return null;
-    var waited: u32 = 0;
-    while (waited < budget_ms) : (waited += 500) {
-        rig.app.drain();
+    var wait = rig.within(budget_ms);
+    while (wait.more()) {
         if (hub.treeJson(allocator)) |json| {
             defer allocator.free(json);
-            frame_w = frameWidth(json);
             var from: usize = 0;
             while (std.mem.indexOfPos(u8, json, from, needle)) |at| {
                 from = at + needle.len;
@@ -738,7 +760,6 @@ fn findTabNode(allocator: std.mem.Allocator, name: []const u8, budget_ms: u32) ?
             }
             dumpTree(json);
         }
-        _ = c.usleep(500_000);
     }
     return null;
 }
@@ -779,7 +800,7 @@ fn rightClickAt(x: f64, y: f64, ms: u32) ?u32 {
 /// every button — an unfiltered "is a popup" test reports those.
 /// Every menu here is at least four rows tall.
 fn tabPopup(app: *appdrive.App) ?u32 {
-    _ = app.pumpOnce(120);
+    _ = app.pumpOnce(30);
     for (app.windows.items) |w| {
         if (w.popup and w.frames > 0 and w.h >= 70 and w.w >= 120) return w.id;
     }
@@ -787,22 +808,15 @@ fn tabPopup(app: *appdrive.App) ?u32 {
 }
 
 fn waitTabPopup(app: *appdrive.App, want_open: bool, ms: u32) ?u32 {
-    var waited: u32 = 0;
-    while (true) {
+    var wait = rig.within(ms);
+    while (wait.more()) {
         const id = tabPopup(app);
         if ((id != null) == want_open) return id orelse 0;
-        if (waited >= ms) return null;
-        _ = app.pumpOnce(200);
-        waited += 200;
     }
+    return null;
 }
 
 const Point = struct { x: f64, y: f64 };
-
-/// Toplevel width as the a11y tree measures it (role FRAME), so the
-/// driver's client-side-decoration margin can be subtracted. Filled
-/// by findTabNode on every tree walk.
-var frame_w: f64 = 0;
 
 /// ATSPI_STATE_SELECTED is bit 23 of the low state word — set on the
 /// tab a GtkNotebook currently shows.
@@ -825,9 +839,7 @@ const STATE_SELECTED_BIT: u32 = 1 << 23;
 fn locateTabStrip(allocator: std.mem.Allocator, names: []const []const u8, tab_w: i32, tab_h: i32) ?Point {
     const app = rig.app;
     const win = rigwin.mainWindow(app) orelse return null;
-    // Client-side decorations: the driver's window box is bigger than
-    // the toplevel the a11y tree measures, by an even margin.
-    const margin: f64 = @max(0.0, (@as(f64, @floatFromInt(win.w)) - frame_w) / 2);
+    const margin = frameMargin(allocator, @floatFromInt(win.w)) orelse return null;
     const w: f64 = @floatFromInt(tab_w);
 
     var target: ?usize = null;
@@ -842,7 +854,7 @@ fn locateTabStrip(allocator: std.mem.Allocator, names: []const []const u8, tab_w
     const limit: f64 = margin + 420;
     while (y < limit) : (y += 10) {
         app.clickEx(win.id, x, y, 1, 60, 1) catch return null;
-        _ = app.waitIdle(200, 1_500);
+        rig.settle();
         const node = findTabNode(allocator, names[idx], 1) orelse continue;
         defer allocator.free(node.id);
         if (node.states_lo & STATE_SELECTED_BIT == 0) continue;
@@ -910,11 +922,7 @@ fn tabMenuStage(allocator: std.mem.Allocator, rt: []const u8, sock_path: [:0]con
         defer allocator.free(rp);
         if (std.mem.indexOf(u8, rp, "\"ok\":true") == null) return "editor-here was refused";
     }
-    var settle: u32 = 0;
-    while (settle < 15) : (settle += 1) {
-        app.drain();
-        _ = c.usleep(100_000);
-    }
+    rig.settle();
 
     // ── find the strip, then open the menu on the FIRST document ──
     const tab_a = findTabNode(allocator, names[0], 30_000) orelse
@@ -966,9 +974,8 @@ fn tabMenuStage(allocator: std.mem.Allocator, rt: []const u8, sock_path: [:0]con
     if (!hub.doAction(allocator, full.id, 0)) return "activating Copy Full Path over AT-SPI failed";
     _ = waitTabPopup(app, false, 5_000);
     var clip_ok = false;
-    var tries: u32 = 0;
-    while (tries < 40) : (tries += 1) {
-        app.drain();
+    var wait = rig.within(10_000);
+    while (wait.more()) {
         if (app.getClipboard(3_000)) |text| {
             defer allocator.free(text);
             if (std.mem.eql(u8, std.mem.trim(u8, text, " \n\r\t"), std.mem.span(specs[0].ptr))) {
@@ -976,7 +983,6 @@ fn tabMenuStage(allocator: std.mem.Allocator, rt: []const u8, sock_path: [:0]con
                 break;
             }
         } else |_| {}
-        _ = c.usleep(250_000);
     }
     if (!clip_ok) return "Copy Full Path did not put the document's path on the clipboard";
     rig.say("editor tab menu: real popup surface, rows sensitive per document state, Copy Full Path really copied", .{});
@@ -986,12 +992,11 @@ fn tabMenuStage(allocator: std.mem.Allocator, rt: []const u8, sock_path: [:0]con
     // choosing a document goes into it and Shift+F10 is not the row's.
     app.clickEx(rigwin.mainWin(app).id, first.x, first.y, 1, 60, 1) catch return "clicking the tab failed";
     _ = app.waitIdle(200, 2_000);
-    tries = 0;
-    while (tries < 20) : (tries += 1) {
+    wait = rig.within(5_000);
+    while (wait.more()) {
         const text = findNamedNode(allocator, names[0], ROLE_TEXT_BOX, 1_000) orelse continue;
         defer allocator.free(text.id);
         if (text.states_lo & a11ynode.STATE_FOCUSED_BIT != 0) break;
-        _ = c.usleep(250_000);
     } else return "clicking a tab did not show its document with the keyboard in the text";
     rig.say("editor tab row: a click shows the document and leaves the keyboard in its text", .{});
 
@@ -1002,11 +1007,9 @@ fn tabMenuStage(allocator: std.mem.Allocator, rt: []const u8, sock_path: [:0]con
         return "the reopened tab menu exposes no Close Other Tabs row";
     defer allocator.free(others2.id);
     if (!hub.doAction(allocator, others2.id, 0)) return "activating Close Other Tabs over AT-SPI failed";
-    tries = 0;
-    while (tries < 60) : (tries += 1) {
-        app.drain();
+    wait = rig.within(15_000);
+    while (wait.more()) {
         if (!hasTabNamed(allocator, names[1]) and !hasTabNamed(allocator, names[2])) break;
-        _ = c.usleep(250_000);
     } else return "Close Other Tabs left the other documents open";
     if (!hasTabNamed(allocator, names[0])) return "Close Other Tabs closed the tab it was invoked on";
     rig.say("editor tab menu: Close Other Tabs closed the other two documents and kept its own", .{});
@@ -1022,11 +1025,7 @@ fn tabMenuStage(allocator: std.mem.Allocator, rt: []const u8, sock_path: [:0]con
         const rp = roundtrip(allocator, sock_path, rq) orelse return "send-keys roundtrip";
         allocator.free(rp);
     }
-    var closed: u32 = 0;
-    while (closed < 20) : (closed += 1) {
-        app.drain();
-        _ = c.usleep(100_000);
-    }
+    rig.settle();
     return null;
 }
 
@@ -1053,11 +1052,7 @@ fn browserTabMenuStage(allocator: std.mem.Allocator, rt: []const u8, sock_path: 
         defer allocator.free(rp);
         if (std.mem.indexOf(u8, rp, "\"ok\":true") == null) return "browser-here was refused";
     }
-    var settle: u32 = 0;
-    while (settle < 20) : (settle += 1) {
-        app.drain();
-        _ = c.usleep(100_000);
-    }
+    rig.settle();
 
     const tab_a = findTabNode(allocator, names[0], 30_000) orelse
         return "no PAGE_TAB node named after the first browser tab appeared";
@@ -1090,11 +1085,9 @@ fn browserTabMenuStage(allocator: std.mem.Allocator, rt: []const u8, sock_path: 
     if (dup.states_lo & STATE_SENSITIVE_BIT == 0) return "Duplicate Tab is greyed out on a directory tab";
     const before = countTabsNamed(allocator, names[0]);
     if (!hub.doAction(allocator, dup.id, 0)) return "activating Duplicate Tab over AT-SPI failed";
-    var tries: u32 = 0;
-    while (tries < 60) : (tries += 1) {
-        app.drain();
+    var wait = rig.within(15_000);
+    while (wait.more()) {
         if (countTabsNamed(allocator, names[0]) > before) break;
-        _ = c.usleep(250_000);
     } else return "Duplicate Tab did not open a second tab on the same directory";
     rig.say("browser tab menu: same close rows, no Close Unmodified row, Duplicate Tab really duplicated", .{});
 
@@ -1105,11 +1098,9 @@ fn browserTabMenuStage(allocator: std.mem.Allocator, rt: []const u8, sock_path: 
         return "the reopened browser tab menu exposes no Close Other Tabs row";
     defer allocator.free(others2.id);
     if (!hub.doAction(allocator, others2.id, 0)) return "activating Close Other Tabs over AT-SPI failed";
-    tries = 0;
-    while (tries < 60) : (tries += 1) {
-        app.drain();
+    wait = rig.within(15_000);
+    while (wait.more()) {
         if (!hasTabNamed(allocator, names[1]) and !hasTabNamed(allocator, names[2])) break;
-        _ = c.usleep(250_000);
     } else return "Close Other Tabs left the other browser tabs open";
     // The folder that is left has no tab any more; its pane still shows it.
     if (!FilesPane.init(allocator, app, rigwin.mainWin(app).id, 1, sock_path).folderIs(names[0], 10_000))
@@ -1179,11 +1170,7 @@ fn editorStage(allocator: std.mem.Allocator, rt: []const u8, sock_path: [:0]cons
         if (std.mem.indexOf(u8, rp, "\"ok\":true") == null) return "focusing the editor tab was refused";
     }
     // The tab spawns and its (missing-file) load resolves asynchronously.
-    var settle: u32 = 0;
-    while (settle < 10) : (settle += 1) {
-        rig.app.drain();
-        _ = c.usleep(100_000);
-    }
+    rig.settle();
 
     // ── 5. an editable TEXT_BOX named after the document ─────────────
     const node = findNamedNode(allocator, base, ROLE_TEXT_BOX, 30_000) orelse
@@ -1217,10 +1204,9 @@ fn editorStage(allocator: std.mem.Allocator, rt: []const u8, sock_path: [:0]cons
         const win = rigwin.mainWindow(app) orelse return "display session lost its window";
         app.pressKey(win.id, "shift+home") catch return "injecting Shift+Home failed";
     }
-    var tries: u32 = 0;
+    var wait = rig.within(20_000);
     var sel_ok = false;
-    while (tries < 100) : (tries += 1) {
-        rig.app.drain();
+    while (wait.more()) {
         if ((hub.textNSelections(allocator, node.id) orelse -1) == 1) {
             if (hub.textSelection(allocator, node.id)) |range| {
                 const ts = hub.textState(allocator, node.id) orelse continue;
@@ -1233,7 +1219,6 @@ fn editorStage(allocator: std.mem.Allocator, rt: []const u8, sock_path: [:0]cons
                 }
             }
         }
-        _ = c.usleep(200_000);
     }
     if (!sel_ok) return "Shift+Home never became an AT-SPI selection covering the typed line";
     rig.say("editor selection readable over Text.GetSelection", .{});
@@ -1267,10 +1252,8 @@ fn saveEditorPane(
         if (std.mem.indexOf(u8, rp, "\"ok\":true") == null) return "editor ctrl+s not ok";
     }
     var content: [8192]u8 = undefined;
-    var tries: u32 = 0;
-    while (tries < 50) : (tries += 1) {
-        rig.app.drain();
-        _ = c.usleep(200_000);
+    var wait = rig.within(10_000);
+    while (wait.more()) {
         const f = c.fopen(path.ptr, "rb") orelse continue;
         const n = c.fread(&content, 1, content.len, f);
         _ = c.fclose(f);
@@ -1297,14 +1280,12 @@ fn typeInto(allocator: std.mem.Allocator, sock_path: [:0]const u8, pane: u64, te
 /// or any other decoration leaking into the accessible text would fail
 /// here.
 fn awaitText(allocator: std.mem.Allocator, id: []const u8, want: []const u8, caret: usize) ?[]const u8 {
-    var tries: u32 = 0;
-    while (tries < 100) : (tries += 1) {
-        rig.app.drain();
+    var wait = rig.within(20_000);
+    while (wait.more()) {
         if (hub.textState(allocator, id)) |ts| {
             defer allocator.free(ts.text);
             if (std.mem.eql(u8, ts.text, want) and ts.caret == @as(i32, @intCast(caret))) return null;
         }
-        _ = c.usleep(200_000);
     }
     return "the editor's Text/CaretOffset never matched what was typed";
 }
@@ -1369,14 +1350,12 @@ fn statusLineText(allocator: std.mem.Allocator, out: []u8) ?[]const u8 {
 /// Poll until the status line contains `want`. Pumping the viewer
 /// between polls is what lets the GUI actually repaint.
 fn awaitStatusContains(allocator: std.mem.Allocator, want: []const u8, budget_ms: u32) bool {
-    var waited: u32 = 0;
-    while (waited < budget_ms) : (waited += 250) {
-        rig.app.drain();
+    var wait = rig.within(budget_ms);
+    while (wait.more()) {
         var buf: [512]u8 = undefined;
         if (statusLineText(allocator, &buf)) |txt| {
             if (std.mem.indexOf(u8, txt, want) != null) return true;
         }
-        _ = c.usleep(250_000);
     }
     return false;
 }
@@ -1384,14 +1363,12 @@ fn awaitStatusContains(allocator: std.mem.Allocator, want: []const u8, budget_ms
 /// True while `want` is ABSENT from the status line for the whole
 /// budget — the expiry assertion.
 fn awaitStatusLacks(allocator: std.mem.Allocator, want: []const u8, budget_ms: u32) bool {
-    var waited: u32 = 0;
-    while (waited < budget_ms) : (waited += 500) {
-        rig.app.drain();
+    var wait = rig.within(budget_ms);
+    while (wait.more()) {
         var buf: [512]u8 = undefined;
         if (statusLineText(allocator, &buf)) |txt| {
             if (std.mem.indexOf(u8, txt, want) == null) return true;
         }
-        _ = c.usleep(500_000);
     }
     return false;
 }
@@ -1403,6 +1380,16 @@ fn menuHasRow(allocator: std.mem.Allocator, label: []const u8) bool {
     allocator.free(n.id);
     return true;
 }
+
+/// The same for a row that must be there.
+fn menuGetsRow(allocator: std.mem.Allocator, label: []const u8) bool {
+    const n = findMenuRow(allocator, label, 5_000) orelse return false;
+    allocator.free(n.id);
+    return true;
+}
+
+/// The row that only the gutter's menu has, the canvas's, and the status line's.
+const MENU_MARKS = [_][]const u8{ "Select This Line", "Toggle Line Comment", "Soft Wrap" };
 
 /// Right-click a series of candidate points until one opens a menu
 /// containing `marker`, dismissing every wrong menu on the way.
@@ -1427,7 +1414,12 @@ fn probeMenuAt(allocator: std.mem.Allocator, points: []const Point, marker: []co
         }
         _ = waitTabPopup(app, false, 2_000);
         const id = rightClickAt(p.x, p.y, 6_000) orelse continue;
-        if (menuHasRow(allocator, marker)) return id;
+        // The popup is on screen before its rows are in the tree.
+        var wait = rig.within(3_000);
+        look: while (wait.more()) {
+            if (menuHasRow(allocator, marker)) return id;
+            for (MENU_MARKS) |other| if (!std.mem.eql(u8, other, marker) and menuHasRow(allocator, other)) break :look;
+        }
     }
     if (dismissPopup(app)) |m| err.* = m;
     _ = waitTabPopup(app, false, 2_000);
@@ -1465,11 +1457,7 @@ fn editorChromeStage(allocator: std.mem.Allocator, rt: []const u8, sock_path: [:
         defer allocator.free(rp);
         if (std.mem.indexOf(u8, rp, "\"ok\":true") == null) return "focusing the chrome editor tab was refused";
     }
-    var settle: u32 = 0;
-    while (settle < 20) : (settle += 1) {
-        app.drain();
-        _ = c.usleep(100_000);
-    }
+    rig.settle();
     // The status line is the anchor for everything below; if it never
     // reaches the tree there is nothing to assert on.
     if (!awaitStatusContains(allocator, "Ln ", 20_000))
@@ -1485,9 +1473,7 @@ fn editorChromeStage(allocator: std.mem.Allocator, rt: []const u8, sock_path: [:
     }
     const w: f64 = @floatFromInt(win.w);
     const h: f64 = @floatFromInt(win.h);
-    // Client-side decorations: frame_w is the toplevel width the a11y
-    // tree measures, the driver's window is that plus an even margin.
-    const margin: f64 = @max(0.0, (w - frame_w) / 2);
+    const margin = frameMargin(allocator, w) orelse return "no toplevel in the AT-SPI tree";
 
     // ── the GUTTER menu ────────────────────────────────────────────
     var probe_err: ?[]const u8 = null;
@@ -1507,7 +1493,7 @@ fn editorChromeStage(allocator: std.mem.Allocator, rt: []const u8, sock_path: [:
     if (menuHasRow(allocator, "Soft Wrap"))
         return "the gutter opened the status-line menu";
     for ([_][]const u8{ "Copy Line Number", "Go to Line\u{2026}", "Fold All", "Unfold All", "Next Change", "Previous Change" }) |label| {
-        if (!menuHasRow(allocator, label)) {
+        if (!menuGetsRow(allocator, label)) {
             rig.say("gutter menu has no '{s}' row", .{label});
             return "the gutter menu is missing a row";
         }
@@ -1536,9 +1522,8 @@ fn editorChromeStage(allocator: std.mem.Allocator, rt: []const u8, sock_path: [:
     var line_no: [16]u8 = undefined;
     var line_len: usize = 0;
     {
-        var tries: u32 = 0;
-        while (tries < 40) : (tries += 1) {
-            app.drain();
+        var wait = rig.within(10_000);
+        while (wait.more()) {
             if (app.getClipboard(3_000)) |text| {
                 defer allocator.free(text);
                 const t = std.mem.trim(u8, text, " \n\r\t");
@@ -1548,7 +1533,6 @@ fn editorChromeStage(allocator: std.mem.Allocator, rt: []const u8, sock_path: [:
                     break;
                 }
             } else |_| {}
-            _ = c.usleep(250_000);
         }
         if (line_len == 0) return "Copy Line Number put no line number on the clipboard";
     }
@@ -1567,10 +1551,9 @@ fn editorChromeStage(allocator: std.mem.Allocator, rt: []const u8, sock_path: [:
         // Tight budget on purpose: the message is TRANSIENT (8s), so a
         // slow poll here would race its own expiry and report an
         // erasure that never happened.
-        var tries: u32 = 0;
+        var wait = rig.within(4_000);
         var moved = false;
-        while (tries < 16) : (tries += 1) {
-            app.drain();
+        while (wait.more()) {
             var buf: [512]u8 = undefined;
             if (statusLineText(allocator, &buf)) |txt| {
                 // The caret really moved (so rebuilds really happened)
@@ -1584,7 +1567,6 @@ fn editorChromeStage(allocator: std.mem.Allocator, rt: []const u8, sock_path: [:
                     break;
                 }
             }
-            _ = c.usleep(250_000);
         }
         if (!moved) return "typing never moved the caret in the status line (rebuilds not proven)";
     }
@@ -1640,7 +1622,7 @@ fn editorChromeStage(allocator: std.mem.Allocator, rt: []const u8, sock_path: [:
         return "the status line opened the canvas menu";
     if (menuHasRow(allocator, "Select This Line"))
         return "the status line opened the gutter menu";
-    if (!menuHasRow(allocator, "Go to Line\u{2026}")) return "the status menu has no Go to Line row";
+    if (!menuGetsRow(allocator, "Go to Line\u{2026}")) return "the status menu has no Go to Line row";
     // Diagnostics ride the status line only while a server is attached,
     // and the canvas menu's LSP rows follow the same predicate — so the
     // two menus must agree. Asserting the AGREEMENT rather than a fixed
@@ -1695,10 +1677,10 @@ fn editorChromeStage(allocator: std.mem.Allocator, rt: []const u8, sock_path: [:
         // session with a non-US keymap, and this session's other stages
         // type US characters.
         app.pressKey(win.id, "ctrl+shift+u") catch return "injecting Ctrl+Shift+U failed";
-        var tries: u32 = 0;
-        while (tries < 12) : (tries += 1) {
-            app.drain();
-            _ = c.usleep(150_000);
+        // The key has reached the document when the window rests.
+        rig.settle();
+        var wait = rig.within(400);
+        while (wait.more()) {
             const during = hub.textState(allocator, node.id) orelse continue;
             defer allocator.free(during.text);
             if (!std.mem.eql(u8, during.text, before.text)) {
@@ -1708,11 +1690,7 @@ fn editorChromeStage(allocator: std.mem.Allocator, rt: []const u8, sock_path: [:
         }
         // Cancel the composition; the document must still be untouched.
         app.pressKey(win.id, "Escape") catch return "injecting Escape failed";
-        var settled: u32 = 0;
-        while (settled < 10) : (settled += 1) {
-            app.drain();
-            _ = c.usleep(150_000);
-        }
+        rig.settle();
         const after = hub.textState(allocator, node.id) orelse
             return "could not read the editor's accessible text after cancelling";
         defer allocator.free(after.text);
@@ -1752,9 +1730,8 @@ fn editorTeardownStage(allocator: std.mem.Allocator, rt: []const u8, sock_path: 
 
     // Querying the stats is ALSO what arms the accounting, so this
     // poll is the arming step, not just a readiness check.
-    var waited: u32 = 0;
-    while (waited < 15_000) : (waited += 200) {
-        _ = c.usleep(200_000);
+    var wait = rig.within(15_000);
+    while (wait.more()) {
         var sreq_buf: [128]u8 = undefined;
         const sreq = std.fmt.bufPrint(&sreq_buf, "{{\"cmd\":\"editor-atlas-stats\",\"pane\":{d}}}\n", .{epane}) catch return "fmt";
         const sresp = roundtrip(allocator, sock_path, sreq) orelse continue;
@@ -1778,9 +1755,8 @@ fn editorTeardownStage(allocator: std.mem.Allocator, rt: []const u8, sock_path: 
     defer allocator.free(crp);
     if (std.mem.indexOf(u8, crp, "\"ok\":true") == null) return "sever new-editor-tab not ok";
     const cpane = parseNumAfter(crp, "\"pane\":") orelse return "sever new-editor-tab reply has no pane id";
-    var cwaited: u32 = 0;
-    while (cwaited < 15_000) : (cwaited += 200) {
-        _ = c.usleep(200_000);
+    wait = rig.within(15_000);
+    while (wait.more()) {
         var sreq_buf: [128]u8 = undefined;
         const sreq = std.fmt.bufPrint(&sreq_buf, "{{\"cmd\":\"editor-atlas-stats\",\"pane\":{d}}}\n", .{cpane}) catch return "fmt";
         const sresp = roundtrip(allocator, sock_path, sreq) orelse continue;
@@ -1805,7 +1781,7 @@ fn editorTeardownStage(allocator: std.mem.Allocator, rt: []const u8, sock_path: 
     const cresp = roundtrip(allocator, sock_path, creq) orelse return "close-pane roundtrip";
     defer allocator.free(cresp);
     if (std.mem.indexOf(u8, cresp, "\"ok\":true") == null) return "close-pane not ok";
-    _ = c.usleep(500_000);
+    rig.settle();
     const alive = roundtrip(allocator, sock_path, "{\"cmd\":\"list\"}\n") orelse
         return "GUI stopped serving after closing an armed editor pane";
     defer allocator.free(alive);
