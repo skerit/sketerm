@@ -1928,6 +1928,20 @@ test "a daemon with more finished jobs, or slots, than it may open files still l
     try t.expect(slots[599].revents & c.POLLIN != 0 and slots[0].revents == 0);
 }
 
+test "the record of a cut whose disk refused a write is forgotten after all others" {
+    const t = std.testing;
+    var td = try testdaemon.TestDaemon.init();
+    defer td.deinit();
+    const d = td.d;
+    for ([_][]const u8{ "", "token" }, [_]usize{ Daemon.daemon_fsjobs.MAX_FINISHED_JOBS, Daemon.daemon_fsjobs.MAX_TOKEN_JOBS }) |token, most| {
+        for (1..most + 4) |id| _ = Daemon.daemon_fsjobs.restoredFsJob(d, .{ .id = id, .op = "copy", .client_token = token, .acknowledged = true, .refused = if (id < 3) .{} else null }, .copy, .failed) orelse return error.OutOfMemory;
+        d.reap();
+        try t.expectEqual(most, d.fs_jobs.items.len);
+        for (d.fs_jobs.items[0..3], [_]u64{ 1, 2, 6 }) |job, id| try t.expectEqual(id, job.id);
+        while (d.fs_jobs.pop()) |job| job.deinit(false);
+    }
+}
+
 test "--idle-exit retires a daemon holding nothing; 0 never does" {
     const t = std.testing;
     const d = try testdaemon.bare(.broker);
@@ -3004,7 +3018,7 @@ pub const FsJob = struct {
     /// Helper died after a durable cross-move boundary; reap replaces
     /// it with a recovery helper before exposing a terminal failure.
     restart_pending: bool = false,
-    /// The record has to say so (`fsjournal.Refused`), and the helper could not write it.
+    /// The record says so (`fsjournal.Refused`), or has to because the helper could not write it.
     refused: bool = false,
     /// Where `out_fd` is in the poll set of this tick.
     poll_slot: usize = 0,
@@ -3641,6 +3655,30 @@ pub const Daemon = struct {
         }
         if (!ready and timeout_ms != 0) _ = c.usleep(20_000);
         return true;
+    }
+
+    /// Forget the `count` oldest jobs that ended. One whose disk refused a write goes last: with its record goes what
+    /// keeps a Retry from deleting the originals.
+    fn dropFsJobs(self: *Daemon, with_token: bool, count: usize) void {
+        var left = count;
+        for ([_]bool{ false, true }) |refused| {
+            var i: usize = 0;
+            while (left > 0 and i < self.fs_jobs.items.len) {
+                const j = self.fs_jobs.items[i];
+                // Ephemeral jobs may be TTL-held preview producers or sidecars that a client is about to
+                // consume; only the TTL sweep removes those.
+                if (j.refused != refused or j.ephemeral or !j.retentionReady() or
+                    (j.client_token.len > 0) != with_token or (with_token and !j.acknowledged))
+                {
+                    i += 1;
+                    continue;
+                }
+                self.deleteFsJobJournal(j.id);
+                _ = self.fs_jobs.orderedRemove(i);
+                j.deinit(false);
+                left -= 1;
+            }
+        }
     }
 
     /// Run until a SHUTDOWN frame arrives or `running` is cleared.
@@ -7646,29 +7684,8 @@ pub const Daemon = struct {
                     j.deinit(false);
                 } else i += 1;
             }
-            i = 0;
-            while (finished_count > MAX_FINISHED_JOBS and i < self.fs_jobs.items.len) {
-                const j = self.fs_jobs.items[i];
-                // Ephemeral jobs were not counted above and may be
-                // TTL-held preview producers/sidecars a client is
-                // about to consume; only the TTL sweep removes them.
-                if (!j.ephemeral and j.retentionReady() and j.client_token.len == 0) {
-                    self.deleteFsJobJournal(j.id);
-                    _ = self.fs_jobs.orderedRemove(i);
-                    j.deinit(false);
-                    finished_count -= 1;
-                } else i += 1;
-            }
-            i = 0;
-            while (token_count > MAX_TOKEN_JOBS and i < self.fs_jobs.items.len) {
-                const j = self.fs_jobs.items[i];
-                if (j.retentionReady() and j.client_token.len > 0 and j.acknowledged) {
-                    self.deleteFsJobJournal(j.id);
-                    _ = self.fs_jobs.orderedRemove(i);
-                    j.deinit(false);
-                    token_count -= 1;
-                } else i += 1;
-            }
+            self.dropFsJobs(false, finished_count -| MAX_FINISHED_JOBS);
+            self.dropFsJobs(true, token_count -| MAX_TOKEN_JOBS);
         }
         // -- phase 3: free exactly what phase 1 flagged -------------
         // `reaping` and not merely `dead`: a client one of the sweeps

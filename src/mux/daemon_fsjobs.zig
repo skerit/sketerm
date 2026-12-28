@@ -691,6 +691,7 @@ pub fn saveFsJob(self: *Daemon, job: *FsJob) !void {
     rec.transfer_token = job.transfer_token;
     rec.acknowledged = job.acknowledged;
     if (job.refused) rec.refused = .{};
+    job.refused = rec.refused != null;
     try fsjournal.save(self.fs_job_dir, rec);
     // The helper cannot run defers after SIGKILL. Defer the terminal
     // event until EOF and retry a busy detached helper through terminal_pending.
@@ -954,6 +955,7 @@ pub fn restoredFsJob(self: *Daemon, rec: fsjournal.Record, op: FsJob.Op, state: 
         .delete_src = rec.delete_src,
         .verify = rec.verify,
         .recovery_attempts = rec.recovery_attempts,
+        .refused = rec.refused != null,
         .cancel_pending = fsjournal.cancelRequested(self.fs_job_dir, rec.id),
     };
     job.setMessage(rec.message);
