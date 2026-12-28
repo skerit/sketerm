@@ -102,16 +102,23 @@ test "bridge: the peer's last words get out past a request that came too late" {
         try t.expect(writeAll(sock[1], &last_words));
         _ = c.close(sock[1]);
         try t.expect(writeAll(in[1], "asked after"));
+        // Read meanwhile: a pipe holds 8 KB only when its user has many of them.
+        var got: usize = 0;
+        const reader = try std.Thread.spawn(.{}, countBytes, .{ out[0], &got });
         bridge(in[0], out[1], sock[0], 0);
         for ([_]c_int{ sock[0], in[0], in[1], out[1] }) |fd| _ = c.close(fd);
-        defer _ = c.close(out[0]);
-        var got: usize = 0;
-        var buf: [4096]u8 = undefined;
-        while (true) {
-            const n = c.read(out[0], &buf, buf.len);
-            if (n <= 0) break;
-            got += @intCast(n);
-        }
+        reader.join();
+        _ = c.close(out[0]);
         try t.expectEqual(last_words.len, got);
+    }
+}
+
+/// Test helper: how many bytes come out of `fd` until its end.
+fn countBytes(fd: c_int, total: *usize) void {
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = c.read(fd, &buf, buf.len);
+        if (n <= 0) return;
+        total.* += @intCast(n);
     }
 }
