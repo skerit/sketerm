@@ -557,7 +557,7 @@ fn waitAfter(l: *Link, why: PeerLinkWhy, now: i64) i64 {
     const b = &l.backoff;
     if (why == .auth_failed) l.refused +|= 1;
     return switch (why) {
-        .taken => b.failAtLeast(now, peerhold.HELD_RETRY_MS),
+        .taken => b.failAtLeast(now, peerhold.heldRetryMs()),
         .unsupported => b.failLong(now),
         // Once more soon, for a key agent that is being unlocked.
         .auth_failed => b.failAtLeast(now, if (l.refused < 2) b.max_ms else logins.REFUSED_MS),

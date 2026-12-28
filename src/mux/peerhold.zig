@@ -20,6 +20,7 @@
 //! link is flapping, warned about once and listed `flapping`.
 
 const std = @import("std");
+const env = @import("../util/env.zig");
 
 /// A beat goes out after this long without one (monotonic ms).
 pub const BEAT_MS: i64 = 15_000;
@@ -28,9 +29,16 @@ pub const SILENCE_MS: i64 = 3 * BEAT_MS;
 /// A daemon refused because another one holds its link dials again
 /// after at least this long.
 pub const HELD_RETRY_MS: i64 = 20_000;
+/// Rigs override `HELD_RETRY_MS` through this variable.
+pub const HELD_RETRY_ENV = "SKETERM_MUX_PEER_HELD_RETRY_MS";
 /// More replacements than `FLAP_MAX` within one window is a flapping link.
 pub const FLAP_WINDOW_MS: i64 = 60_000;
 pub const FLAP_MAX: u32 = 3;
+
+/// `HELD_RETRY_MS`, or what a rig asks for instead.
+pub fn heldRetryMs() i64 {
+    return env.millis(HELD_RETRY_ENV, HELD_RETRY_MS);
+}
 
 /// Longest instance id kept; a hello's longer id is cut.
 pub const ID_MAX: usize = 32;

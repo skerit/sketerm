@@ -38,11 +38,13 @@ const sel_mod = @import("../editor/selection.zig");
 const Selection = sel_mod.Selection;
 const paths = @import("../filebrowser/paths.zig");
 const confirm = @import("confirm.zig");
+const env = @import("../util/env.zig");
 const pathz = @import("../util/pathz.zig");
 
 /// Debounce between snapshots of a dirty buffer. Long enough that typing
 /// never pays for it, short enough that a crash costs a second.
-const DEBOUNCE_MS: c_uint = 1500;
+const DEBOUNCE_MS = 1500;
+pub const DEBOUNCE_ENV = "SKETERM_EDITOR_JOURNAL_MS";
 /// Records nobody claimed within a week of being offered are dropped.
 const MAX_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
@@ -134,7 +136,7 @@ fn writeIdle(user: ?*anyopaque) callconv(.c) c.gboolean {
 /// the feature is off.
 pub fn arm(view: *EditorView) void {
     if (!view.crash_recovery or view.journal_timer != 0) return;
-    view.journal_timer = c.g_timeout_add(DEBOUNCE_MS, @ptrCast(&onTimer), @ptrCast(view));
+    view.journal_timer = c.g_timeout_add(@intCast(env.millis(DEBOUNCE_ENV, DEBOUNCE_MS)), @ptrCast(&onTimer), @ptrCast(view));
 }
 
 pub fn stopTimer(view: *EditorView) void {

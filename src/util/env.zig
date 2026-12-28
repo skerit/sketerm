@@ -27,6 +27,13 @@ pub fn nonEmpty(name: [*:0]const u8) ?[]const u8 {
     return if (v.len == 0) null else v;
 }
 
+/// A time of the program, in milliseconds, which a test rig shortens through
+/// `name` so as not to wait it out.
+pub fn millis(name: [*:0]const u8, normal: i64) i64 {
+    const v = nonEmpty(name) orelse return normal;
+    return @max(0, std.fmt.parseInt(i64, v, 10) catch return normal);
+}
+
 /// `nonEmpty` for a name that is not NUL-terminated (null when it is too long).
 pub fn nonEmptyName(name: []const u8) ?[]const u8 {
     var buf: [256]u8 = undefined;
@@ -211,4 +218,14 @@ test "unset leaves the startup environment block std holds intact" {
     try t.expect(get(name) == null);
     try t.expect(@intFromPtr(platform.environSlot().*) != @intFromPtr(block.ptr));
     for (block) |opt| try t.expect(opt != null);
+}
+
+test "a time is the normal one unless a rig says another" {
+    const name = "SKETERM_ENV_TEST_MS";
+    defer _ = unset(name);
+    try std.testing.expectEqual(@as(i64, 700), millis(name, 700));
+    for ([_]struct { [*:0]const u8, i64 }{ .{ "20", 20 }, .{ "0", 0 }, .{ "-5", 0 }, .{ "soon", 700 }, .{ "", 700 } }) |case| {
+        _ = c.setenv(name, case[0], 1);
+        try std.testing.expectEqual(case[1], millis(name, 700));
+    }
 }

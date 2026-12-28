@@ -16,10 +16,12 @@ const editorview = @import("editorview.zig");
 const EditorView = editorview.EditorView;
 const ETab = editorview.ETab;
 const editorjournal = @import("editorjournal.zig");
+const env = @import("../util/env.zig");
 const EditorWindow = @import("editorwin.zig").EditorWindow;
 
 /// How long after a change the session is written: what a crash can cost.
-const SAVE_DELAY_MS: c_uint = 2000;
+const SAVE_DELAY_MS = 2000;
+pub const SAVE_DELAY_ENV = "SKETERM_EDITOR_SESSION_MS";
 /// How long a closing window waits for a write that is still running.
 const QUIT_WAIT_MS: i64 = 5000;
 
@@ -101,7 +103,7 @@ pub const Keeper = struct {
     /// Something changed: write the session soon.
     pub fn arm(self: *Keeper) void {
         if (self.lock == null or self.timer != 0) return;
-        self.timer = c.g_timeout_add(SAVE_DELAY_MS, @ptrCast(&onTimer), @ptrCast(self));
+        self.timer = c.g_timeout_add(@intCast(env.millis(SAVE_DELAY_ENV, SAVE_DELAY_MS)), @ptrCast(&onTimer), @ptrCast(self));
     }
 
     fn onTimer(user: ?*anyopaque) callconv(.c) c.gboolean {
