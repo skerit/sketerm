@@ -310,7 +310,22 @@ __attribute__((constructor)) static void start(void) {
     exe[l] = 0;
     const char *name = strrchr(exe, '/') + 1;
     if (!listed(of, name)) return;
+    // An older build may run under the same name (dist/test-skew.sh): the marks are for one file only.
+    struct stat self;
+    if (stat("/proc/self/exe", &self)) return;
     snprintf(stem, sizeof stem, "%s/%s", out, name);
+    snprintf(path, sizeof path, "%s.size", stem);
+    int first = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    if (first >= 0) { dprintf(first, "%lld\n", (long long)self.st_size); close(first); }
+    else {
+        long long of_first = 0;
+        for (int i = 0; i < 100 && !of_first; i++) { // the first one may be writing it just now
+            FILE *f = fopen(path, "re");
+            if (f) { if (fscanf(f, "%lld", &of_first) != 1) of_first = 0; fclose(f); }
+            if (!of_first) usleep(10000);
+        }
+        if (of_first != self.st_size) return;
+    }
     snprintf(path, sizeof path, "%s.addr", stem);
     size_t size = 0;
     if (access(path, F_OK)) {
