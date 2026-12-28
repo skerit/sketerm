@@ -1014,6 +1014,9 @@ pub const RowGeometry = struct {
     name: ?c.graphene_rect_t = null,
     /// The row carries the zebra stripe class.
     alt: bool = false,
+    /// The version-control mark beside the name and its tooltip; "" without one.
+    git: []const u8 = "",
+    git_tip: []const u8 = "",
 };
 
 /// Centres of the controls around the rows, for a rig that points at
@@ -1157,6 +1160,10 @@ pub fn rowsReport(tab: *BTab, out: []RowGeometry) RowsReport {
         if (winlayout.surfaceBox(nc.label)) |name| {
             g.name = name;
             g.label_x = name.origin.x + @min(name.size.width / 2, 40);
+        }
+        if (c.gtk_widget_get_mapped(nc.git) != 0) {
+            g.git = std.mem.span(c.gtk_label_get_text(@ptrCast(nc.git)));
+            if (c.gtk_widget_get_tooltip_text(nc.git)) |tip| g.git_tip = std.mem.span(tip);
         }
         out[n] = g;
         n += 1;

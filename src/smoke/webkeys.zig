@@ -23,11 +23,12 @@ const rigwin = @import("rigwin.zig");
 /// pixels: zooming in makes that fewer. Its lower half is two links, the right one for a new tab, and a
 /// click above them puts it on full screen. "dark" comes first on a dark
 /// desktop, and the last key the page heard of follows the word "keys"; it
-/// keeps Ctrl+H for itself.
+/// keeps Ctrl+H for itself. The first link has three words to look for, in
+/// the colour of the page.
 pub const PAGE = "<html><head><title>-</title></head><body onclick=\"event.target==document.body&&document.body.requestFullscreen()\" style=\"margin:0;background:#20c020\"><script>" ++
     "let k='';function say(){document.title=(matchMedia('(prefers-color-scheme: dark)').matches?'dark ':'')+'keys '+k+location.pathname+' w'+innerWidth+'.'}addEventListener('resize',say);say();" ++
     "onkeydown=e=>{if(e.key.length==1&&(!e.ctrlKey||e.key=='h'))k=e.key;if(e.ctrlKey&&e.key=='h')e.preventDefault();say()}" ++
-    "</script><style>a{position:fixed;bottom:0;width:50%;height:50%}</style><a href=\"/link\" style=\"left:0\"></a>" ++
+    "</script><style>a{position:fixed;bottom:0;width:50%;height:50%;color:#20c020}</style><a href=\"/link\" style=\"left:0\">otter otter otter</a>" ++
     "<a href=\"/blank\" target=_blank style=\"right:0\"></a></body></html>";
 
 const WAIT_MS = 60_000;
@@ -150,6 +151,22 @@ pub const Rig = struct {
             }
         }
         return false;
+    }
+
+    /// Whether the search bar comes to say `want`.
+    fn found(self: *Rig, want: []const u8) bool {
+        const a = self.arena.allocator();
+        const deadline = clock.nowMs() + WAIT_MS;
+        while (true) : (self.pump(25)) {
+            const Said = struct { found: []const u8 = "" };
+            const reply = ctlsock.roundtrip(a, self.app, self.sock, "{\"cmd\":\"web-found\"}\n") orelse "";
+            const said = std.json.parseFromSliceLeaky(Said, a, reply, .{ .ignore_unknown_fields = true }) catch Said{};
+            if (std.mem.eql(u8, said.found, want)) return true;
+            if (clock.nowMs() < deadline) continue;
+            std.debug.print("smoke-e2e web keys: the search bar says '{s}', not '{s}'\n", .{ said.found, want });
+            rigwin.savePng(self.app, self.win, FAIL_SHOT);
+            return false;
+        }
     }
 
     /// The page is small again before the window has painted itself so.
@@ -345,7 +362,10 @@ pub fn ownWindow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, soc
     rig.tap("ctrl+f");
     if (!rig.rowShown(bare, true)) return "Ctrl+F showed no search bar above the page";
     ctlsock.acted(rig.arena.allocator(), app, sock);
-    rig.tap("z");
+    app.typeText(win, "otter") catch return "typing in the search bar failed";
+    if (!rig.found("1 of 3")) return "the search bar did not count the page's three matches";
+    rig.tap("Return");
+    if (!rig.found("2 of 3")) return "Enter in the search bar did not go to the second match";
     rig.tap("Escape");
     if (!rig.rowShown(bare, false)) return "Escape did not take the search bar away";
     // The page had the keyboard back for as long as a key takes to get to it.

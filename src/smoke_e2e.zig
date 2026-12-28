@@ -1837,6 +1837,16 @@ fn projectStage(allocator: std.mem.Allocator, maybe_app: ?*appdrive.App, sock_pa
             // Undo the marker so the search stage sees the file it expects.
             if (!told(allocator, sock_path, .{ .cmd = "send-keys", .pane = ppane, .data = "ctrl+z" })) return "undo roundtrip";
         }
+
+        // ── the same change, in the listing of its folder ─────────
+        var src_buf: [512]u8 = undefined;
+        const src = std.fmt.bufPrintSentinel(&src_buf, "{s}/proj/src", .{rt}, 0) catch return "path";
+        const listing = newPane(allocator, sock_path, .{ .cmd = "new-browser-tab", .data = src }) orelse return "the repository's file tab has no pane id";
+        const files = FilesPane.init(allocator, app, win_id, listing, sock_path);
+        if (!files.marked("main.zig", ".M", "unstaged modified", 20_000)) return "the saved change has no version-control mark in its folder's listing";
+        if (!files.marked("other.zig", "", "", 5_000)) return "a file nobody changed has a version-control mark";
+        if (!closePaneGone(allocator, sock_path, listing)) return "the repository's file tab did not close";
+        say("the listing of a repository marks the changed file, and it alone");
     }
 
     // ── project-wide search, driven by a real seat ────────────────

@@ -1574,6 +1574,17 @@ fn webCmd(self: *Window, req: ipc_protocol.Request, out: *std.ArrayList(u8), all
         });
     }
 
+    if (eql(u8, req.cmd, "web-found")) {
+        // Verification hook for smoke rigs: the find bar's count, of the
+        // page that has the keyboard.
+        if (c.getenv("SKETERM_VERIFY_TREE") == null)
+            return ipc_protocol.writeErr(out, allocator, .unavailable, "the find bar is reported only under SKETERM_VERIFY_TREE");
+        const pane = activeOrSelf(self).focusedPane() orelse return ipc_protocol.writeErr(out, allocator, .not_found, "no pane has the keyboard");
+        const group = @import("webgroup.zig").Group.fromPane(pane) orelse return ipc_protocol.writeErr(out, allocator, .not_found, "the pane shows no page");
+        const face = group.active() orelse return ipc_protocol.writeErr(out, allocator, .not_found, "the pane shows no page");
+        return ipc_protocol.writeOk(out, allocator, "found", @import("webface/pageview.zig").findSays(face));
+    }
+
     if (eql(u8, req.cmd, "web-container")) {
         // Create an identity container with a default ROUTE. `route` is
         // web/route.zig text (`webroute.GRAMMAR`);

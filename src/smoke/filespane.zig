@@ -42,6 +42,9 @@ const Row = struct {
     y: f64,
     /// Null while the name has no place yet.
     name: ?Box = null,
+    /// The version-control mark, and what its tooltip says.
+    git: []const u8 = "",
+    git_tip: []const u8 = "",
 };
 
 const Listing = struct {
@@ -245,6 +248,35 @@ pub const FilesPane = struct {
         const deadline = clock.nowMs() + patience.wait(timeout_ms);
         while (true) : (self.pump(30)) {
             if (self.undos()) |now| if (now > before orelse return false) return true;
+            if (clock.nowMs() >= deadline) return false;
+        }
+    }
+
+    /// Wait until the row of `name` has the version-control mark `mark`, which `tip` explains.
+    pub fn marked(self: *const FilesPane, name: []const u8, mark: []const u8, tip: []const u8, timeout_ms: i64) bool {
+        const deadline = clock.nowMs() + patience.wait(timeout_ms);
+        while (true) : (self.pump(30)) {
+            const last = clock.nowMs() >= deadline;
+            if (self.report()) |rep| {
+                defer rep.deinit();
+                for (rep.value.listing.rows) |r| {
+                    if (!std.mem.eql(u8, std.fs.path.basename(r.path), name)) continue;
+                    if (std.mem.eql(u8, r.git, mark) and std.mem.eql(u8, r.git_tip, tip)) return true;
+                    if (last) std.debug.print("smoke: {s} has the mark \"{s}\" ({s}), not \"{s}\" ({s})\n", .{ name, r.git, r.git_tip, mark, tip });
+                }
+            }
+            if (last) return false;
+        }
+    }
+
+    /// Like `undoable` for the taking back of one, after which it can be done again.
+    pub fn redoable(self: *const FilesPane, timeout_ms: i64) bool {
+        const deadline = clock.nowMs() + patience.wait(timeout_ms);
+        while (true) : (self.pump(30)) {
+            if (self.ask(Said, "browser-places")) |rep| {
+                defer rep.deinit();
+                if (rep.value.places.redos > 0) return true;
+            }
             if (clock.nowMs() >= deadline) return false;
         }
     }

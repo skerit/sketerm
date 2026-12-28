@@ -10,7 +10,10 @@ const ctlsock = @import("ctlsock.zig");
 const bindir = @import("bindir.zig");
 const patience = @import("patience.zig");
 const platform = @import("../util/platform.zig");
+const ocr = @import("../util/ocr.zig");
+const png = @import("../util/png.zig");
 const readfile = @import("../util/readfile.zig");
+const rigwin = @import("rigwin.zig");
 const writeFile = @import("../util/atomicwrite.zig").writeFile;
 
 pub const Pane = struct { id: u32, title: []const u8 = "", cwd: []const u8 = "", focused: bool = false, zoomed: bool = false };
@@ -116,6 +119,27 @@ pub const Rig = struct {
     pub fn there(self: *Rig, win: u32, what: []const u8) !void {
         self.pump(300);
         if (self.app.winById(win) == null) return self.fail("{s} was closed too", .{what});
+    }
+
+    /// Wait until each of `wanted` can be read in the picture of `win`.
+    fn reads(self: *Rig, win: u32, wanted: []const []const u8, what: []const u8) !void {
+        if (!ocr.available()) return std.debug.print("smoke-e2e windows: tesseract unavailable; {s} is not read\n", .{what});
+        const by = clock.nowMs() + patience.wait(20_000);
+        while (true) : (self.pump(50)) {
+            const last = clock.nowMs() >= by;
+            const shot = self.app.snapshotRgba(win, null) catch return self.fail("{s} is not on the screen", .{what});
+            defer self.app.allocator.free(shot.px);
+            // Dim words are read at twice their size.
+            const large = png.upscaleRgba(self.arena, shot.px, shot.w, shot.h, 2) catch return self.fail("out of memory", .{});
+            const said = if (ocr.recognize(self.arena, large, shot.w * 2, shot.h * 2, .{ .psm = 6 })) |r| r.text else |_| "";
+            const missing = for (wanted) |w| {
+                if (!ocr.shows(said, w)) break w;
+            } else return;
+            if (!last) continue;
+            rigwin.savePng(self.app, win, "zig-out/smoke-e2e-windows-unread.png");
+            std.debug.print("smoke-e2e windows: {s} reads:\n{s}\n", .{ what, said });
+            return self.fail("{s} does not show \"{s}\" (zig-out/smoke-e2e-windows-unread.png)", .{ what, missing });
+        }
     }
 
     /// No window came besides the ones told of, at least 700 ms after `since`.
@@ -266,9 +290,15 @@ pub fn closeEach(rig: *Rig) error{Failed}!void {
     try rig.again(&.{ "play", cast });
     const playing = try rig.newWindow("the cast's");
 
-    // A list opened from the first window belongs to it.
+    // A list opened from the first window belongs to it. The daemon has
+    // looked for the programs of its computer, of which this one is first.
+    const programs = rig.text("{s}/applications", .{rig.rt});
+    _ = c.mkdir(programs.ptr, 0o700);
+    writeFile(rig.text("{s}/rigproof.desktop", .{programs}), "[Desktop Entry]\nType=Application\nName=AAA Rigproof\nExec=true\nIcon=utilities-terminal\n", 0o600) catch
+        return rig.fail("the program entry could not be written", .{});
     try rig.action("launch_app", pane);
     const tool = try rig.newWindow("the app launcher's");
+    try rig.reads(tool, &.{ "Rigproof", "type to filter" }, "the list of programs");
 
     const dragged_shell = try rig.shellPid(dragged_pane);
     const second_shell = try rig.shellPid(second_pane);

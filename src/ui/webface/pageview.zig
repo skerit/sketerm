@@ -90,6 +90,12 @@ pub fn onFindResult(self: *WebFace, ev: proto.EvFindResult) void {
     if (ev.count > 0 and ev.active <= 0) self.findStep(true);
 }
 
+/// What the find bar says of the search, "" when it says nothing or is away.
+pub fn findSays(self: *const WebFace) []const u8 {
+    if (self.widgets_dead or c.gtk_widget_get_mapped(self.find_count) == 0) return "";
+    return std.mem.span(c.gtk_label_get_text(@ptrCast(self.find_count)));
+}
+
 fn findLabel(buf: []u8, ev: proto.EvFindResult) [:0]const u8 {
     if (ev.count <= 0) return if (ev.final != 0) "No matches" else "";
     if (ev.active > 0) return std.fmt.bufPrintSentinel(buf, "{d} of {d}", .{ ev.active, ev.count }, 0) catch "";
