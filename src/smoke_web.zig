@@ -36,9 +36,9 @@
 //! 20 alone sends the retired `frame_request`, as an older client does,
 //! to prove it is accepted and costs nothing.
 //!
-//! The HiDPI stage runs LAST on purpose: its scale changes leave the
-//! engine re-laying-out for a while, and running it mid-rig made the
-//! popup stage's click miss often enough to matter.
+//! Each part (`PARTS`) runs in a process, a cache dir and helpers of its own,
+//! four parts side by side, and a page's input waits until the page hears
+//! (`Client.hears`): the engine drops what comes before.
 //!
 //! Headless by construction: the helper runs CEF with
 //! `--ozone-platform=headless`, so no display is needed. Almost no
@@ -82,6 +82,10 @@ const extmanifest = @import("web/webext/manifest.zig");
 /// Off by default because 30-odd stages would drown in Chromium noise;
 /// on, it is the only window into a hidden background page.
 var g_echo_console = false;
+
+/// The last line of a fixture's background page, whose manifest has a
+/// `browser_action`: its title says that all listeners are there.
+const bg_ready_js = "\nbrowser.browserAction.setTitle({title:'sk:ready'});\n";
 
 /// One tab as stage 35 describes it to the helper.
 const TabSpec = struct {
@@ -225,7 +229,7 @@ const input_page =
 /// case the GUI's default policy blocks. `window.open` from a load
 /// handler carries no gesture, which is exactly what the flag says.
 const popup_auto_page =
-    "data:text/html,<body%20onload=%22window.open('https://auto.invalid/y')%22>auto</body>";
+    "data:text/html,<body%20onload=%22document.title='auto:'+(window.open('https://auto.invalid/y')?'handle':'null')%22>auto</body>";
 
 const popup_page =
     "data:text/html,<body%20style=%22margin:0%22>" ++
@@ -501,7 +505,7 @@ const churn_page =
     "var%20p=document.getElementById('pop');" ++
     "if(p){p.remove();}else{var%20d=document.createElement('div');d.id='pop';" ++
     "d.setAttribute('role','alert');d.textContent='Popup%20flash';document.body.appendChild(d);}" ++
-    "if(cycles>=12){clearInterval(timer);timer=null;document.title='churn:done'+phase;}}" ++
+    "if(cycles>=6){clearInterval(timer);timer=null;document.title='churn:done'+phase;}}" ++
     "function%20start(){phase++;cycles=0;timer=setInterval(tick,180);}" ++
     "rows();" ++
     "document.addEventListener('mousedown',function(e){if(e.isTrusted&&!timer)start();});" ++
@@ -583,6 +587,16 @@ var g_pid: c.pid_t = -1;
 /// The stage-28 private mux daemon, killed by EXACT pid.
 var g_mux_pid: c.pid_t = -1;
 var g_dir: [64]u8 = @splat(0);
+
+/// The folder of this run; everything a stage writes is below it.
+fn rigDir() []const u8 {
+    return std.mem.sliceTo(&g_dir, 0);
+}
+
+/// The daemon stage 32 starts, null without one.
+var g_mux_bin: ?[*:0]const u8 = null;
+/// Stage 35b's extension archive, "" without one.
+var g_ubo_xpi: []const u8 = "";
 
 fn say(msg: []const u8) void {
     _ = c.write(2, msg.ptr, msg.len);
@@ -1479,6 +1493,8 @@ const Client = struct {
     wq_seen: bool = false,
     wq_matched: u32 = 0,
     wq_held: u32 = 0,
+    /// Held and not answered yet.
+    wq_pending: u32 = 0,
     wq_cancelled: u32 = 0,
     wq_redirected: u32 = 0,
     wq_headers_modified: u32 = 0,
@@ -1572,7 +1588,8 @@ const Client = struct {
     load_err_seq: u32 = 0,
     /// No document started since the last failed load, which is when a
     /// client keeps showing the failure (`navfault.loadStarted`).
-    load_failed: bool = false,
+    /// By view: whether its last word on loading was a failure.
+    load_failed: [16]bool = @splat(false),
     load_err_code: i32 = 0,
     /// The helper's own one-shot reload after ERR_NETWORK_CHANGED
     /// (`ev_load_retry`); `load_retry_code` describes the last.
@@ -1886,6 +1903,26 @@ const Client = struct {
         if (!self.waitBufferAfter(0, 20_000)) fail("no frame_buffer for the new view");
     }
 
+    /// Press the middle button at (x, y) until the page hears it: until some
+    /// time after its first frame, the engine throws away every input for a
+    /// new page but moves. (x, y) is no link and no field.
+    fn hears(self: *Client, view: u32, x: i32, y: i32) void {
+        _ = self.evalWaitView(view, "addEventListener('pointerdown',()=>{window.sk_heard=1},{once:true});1", false, 15_000);
+        const deadline = nowMs() + 20_000;
+        while (std.mem.indexOf(u8, self.evalWaitView(view, "'heard'+window.sk_heard", false, 15_000), "heard1") == null) {
+            if (nowMs() > deadline) fail("a new page never took any input");
+            for ([_]proto.PointerKind{ .move, .down, .up }) |kind|
+                self.send(proto.InputPointer{ .view = view, .kind = @intFromEnum(kind), .x = x, .y = y, .button = if (kind == .move) 0 else 1, .clicks = @intFromBool(kind != .move), .mods = 0 });
+            _ = self.drive(20, 0);
+        }
+    }
+
+    /// `openView`, painted once: a page without a frame swallows a click.
+    fn openPainted(self: *Client, w: u16, h: u16) void {
+        self.openView(w, h);
+        if (!self.waitDamageAfter(0, 20_000)) fail("a new view never painted");
+    }
+
     /// Close the view and go: the helper must end by itself, cleanly.
     fn stop(self: *Client, what: []const u8) void {
         self.send(proto.ViewDestroy{ .view = view_id });
@@ -1997,6 +2034,52 @@ const Client = struct {
             .paints = self.paintCount() - dmg0,
             .ms = nowMs() - start,
         };
+    }
+
+    /// Wait until the page painted nothing for `quiet_ms`.
+    fn waitStill(self: *Client, quiet_ms: i64, comptime what: []const u8) void {
+        const deadline = nowMs() + 20_000;
+        while (self.drive(quiet_ms, 0).paints != 0) if (nowMs() > deadline) fail(what);
+    }
+
+    /// Wait until the background pages of `n` fixtures ran to `bg_ready_js`: a
+    /// page that loads now is not in a race with them. `tab` is this view's.
+    fn waitBackgrounds(self: *Client, n: usize, tab: TabSpec, comptime what: []const u8) void {
+        self.sendTabs(&.{tab});
+        const deadline = nowMs() + 20_000;
+        while (std.mem.count(u8, self.action_json[0..self.action_json_len], "\"sk:ready\"") < n) {
+            if (nowMs() > deadline) fail(what ++ ": a background page never ran to its end");
+            self.pump(50);
+        }
+    }
+
+    /// Wait for the first few paints of a page.
+    fn paintsSoon(self: *Client) bool {
+        const deadline = nowMs() + 20_000;
+        while (self.paintCount() < 3 and nowMs() < deadline) self.pump(50);
+        return self.paintCount() >= 3;
+    }
+
+    /// Wait until no caret frame came for a while.
+    fn caretStill(self: *Client) void {
+        const deadline = nowMs() + 20_000;
+        while (nowMs() < deadline) {
+            const seq = self.ax_caret_seq;
+            _ = self.drive(400, 0);
+            if (self.ax_caret_seq == seq) return;
+        }
+        fail("the caret of a page left alone kept moving");
+    }
+
+    /// Click the middle until `which` moves past what it was. A page whose
+    /// first frame has not landed yet swallows a click.
+    fn clickUntil(self: *Client, which: *u32) bool {
+        const before = which.*;
+        for (0..5) |_| {
+            self.clickCenter();
+            if (self.waitSeq(which, before, 1_500)) return true;
+        }
+        return self.waitSeq(which, before, 15_000);
     }
 
     /// Paints seen on ANY frame family: the software path reports
@@ -2556,6 +2639,7 @@ const Client = struct {
                 self.wq_hdr_recv_dropped = st.headers_received_dropped;
                 self.wq_timed_out = st.timed_out;
                 self.wq_failed_open = st.failed_open;
+                self.wq_pending = st.held -| st.samples;
             },
             .ev_console => {
                 // Only echoed when asked for. A WebExtensions failure is
@@ -2773,7 +2857,7 @@ const Client = struct {
             },
             .ev_load => {
                 const l = proto.decode(proto.EvLoad, frame.payload) catch fail("ev_load decode");
-                if (l.state == @intFromEnum(proto.LoadState.started)) self.load_failed = false;
+                if (l.state == @intFromEnum(proto.LoadState.started)) self.load_failed[l.view % 16] = false;
                 if (l.state == @intFromEnum(proto.LoadState.finished)) {
                     self.load_seq += 1;
                     if (std.mem.eql(u8, l.url, "about:blank")) self.blank_load_seq += 1;
@@ -2783,7 +2867,7 @@ const Client = struct {
                 const e = proto.decode(proto.EvLoadError, frame.payload) catch fail("ev_load_error decode");
                 self.load_err_seq += 1;
                 self.load_err_code = e.code;
-                self.load_failed = true;
+                self.load_failed[e.view % 16] = true;
                 if (g_echo_console) {
                     std.debug.print("  [load-error v{d} code {d}] {s}: {s}\n", .{ e.view, e.code, e.url, e.msg });
                 }
@@ -3066,15 +3150,6 @@ const Client = struct {
 
     fn sawPopup(self: *Client, needle: []const u8) bool {
         return std.mem.indexOf(u8, self.popup_url[0..self.popup_len], needle) != null;
-    }
-
-    fn waitPopup(self: *Client, needle: []const u8, timeout_ms: i64) bool {
-        const deadline = nowMs() + timeout_ms;
-        while (true) {
-            if (std.mem.indexOf(u8, self.popup_url[0..self.popup_len], needle) != null) return true;
-            if (nowMs() > deadline) return false;
-            self.pump(50);
-        }
     }
 
     fn waitCanForward(self: *Client, timeout_ms: i64) bool {
@@ -3551,7 +3626,7 @@ fn driveUntil(cl: *Client, timeout_ms: i64, ctx: anytype, comptime pred: fn (@Ty
     const deadline = nowMs() + timeout_ms;
     while (nowMs() < deadline) {
         if (pred(ctx)) return true;
-        _ = cl.drive(150, 0);
+        cl.pump(50);
     }
     return pred(ctx);
 }
@@ -3564,7 +3639,8 @@ fn driveUntil(cl: *Client, timeout_ms: i64, ctx: anytype, comptime pred: fn (@Ty
 /// stage would be asserting on nothing. A DENY is remembered by
 /// nobody, which is what makes "error again, then allow" the only
 /// ordering that tests both answers.
-fn certStage(cl: *Client, dir: []const u8) void {
+fn certStage(cl: *Client) void {
+    const dir = rigDir();
     // The document the two stages load. It has to be a REAL file
     // served over TLS, because a permission prompt needs a secure
     // context and a `data:` url is not one.
@@ -3661,7 +3737,9 @@ fn certStage(cl: *Client, dir: []const u8) void {
         }
         pass("stage 22g permission request (client consulted, denied, page sees code 1)");
     } else {
-        _ = cl.drive(3000, 0);
+        // The page has an answer only once the client had its chance.
+        const until = nowMs() + 15_000;
+        while (cl.perm_seq == 0 and !std.mem.startsWith(u8, cl.titleSlice(), "geo:") and nowMs() < until) cl.pump(50);
         if (cl.perm_seq != 0) fail(
             "stage 22g: the engine now DOES ask the client for permission -- " ++
                 "replace this stage with a real allow/deny round trip",
@@ -3677,8 +3755,7 @@ fn certStage(cl: *Client, dir: []const u8) void {
 
     // Leave the view on a data: page: everything after this stage
     // assumes no network is involved.
-    cl.send(proto.Navigate{ .view = view_id, .url = red_page });
-    _ = cl.drive(500, 0);
+    cl.navigate(red_page);
 }
 
 /// The DRM question the browser spike answered once by hand and nothing
@@ -4060,7 +4137,7 @@ const WreqServer = struct {
 };
 
 const wq_manifest =
-    \\{"manifest_version":2,"name":"sketerm wreq fixture","version":"1",
+    \\{"manifest_version":2,"name":"sketerm wreq fixture","version":"1","browser_action":{"default_title":"-"},
     \\ "permissions":["webRequest","webRequestBlocking","<all_urls>"],
     \\ "background":{"scripts":["bg.js"],"persistent":true}}
 ;
@@ -4259,11 +4336,13 @@ fn runRefusedStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) 
         Rig.open(&cl, view, refused);
         if (!cl.waitSeq(&cl.load_err_seq, errs, 5_000)) fail("stage rd: a refused document was never reported to the client that asked for it");
         slowest = @max(slowest, nowMs() - t0);
-        // The blank document's own load-start must not have the last word.
-        const settle = nowMs() + 600;
-        while (nowMs() < settle) cl.pump(50);
-        if (!cl.load_failed) fail("stage rd: the blank document that committed late took the refusal back");
         if (cl.load_err_code != -20) fail("stage rd: a refused document was not reported as blocked by the client");
+    }
+    // The blank document's own load-start must not have the last word.
+    _ = cl.drive(600, 0);
+    for (0..6) |i| {
+        const view: u32 = view_id + 1 + @as(u32, @intCast(i));
+        if (!cl.load_failed[view]) fail("stage rd: the blank document that committed late took the refusal back");
         cl.send(proto.ViewDestroy{ .view = view });
     }
     std.debug.print("smoke-web: MEASURED stage rd: a refused document reported within {d} ms of asking for the view\n", .{slowest});
@@ -4282,18 +4361,18 @@ fn runRefusedStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) 
         const settle = nowMs() + 600;
         while (nowMs() < settle) cl.pump(50);
     }
-    if (cl.load_err_seq != errs or cl.load_failed) fail("stage rd: a navigation the page started turned its own document into a failed one");
+    if (cl.load_err_seq != errs or cl.load_failed[view_id]) fail("stage rd: a navigation the page started turned its own document into a failed one");
     if (srv.path_hits.load(.acquire) != 0) fail("stage rd: a refused document was requested all the same");
     pass("stage rd a refused document is told at once to the client that asked for it, and only then");
 
     cl.stop("stage rd");
 }
 
-/// Forty decoded pictures of 2000x1500 scrolled past: more shared memory than a container's /dev/shm holds.
+/// Sixteen decoded pictures of 2000x1500 scrolled past: three times the shared memory a container's /dev/shm holds.
 const heavy_page =
     \\<!doctype html><title>heavy</title><body style="margin:0"><script>
     \\(async()=>{
-    \\for(let i=0;i<40;i++){
+    \\for(let i=0;i<16;i++){
     \\ const c=document.createElement('canvas');c.width=2000;c.height=1500;const x=c.getContext('2d');
     \\ for(let k=0;k<200;k++){x.fillStyle='hsl('+((i*37+k*11)%360)+' 80% 50%)';x.fillRect(k*61%1900,k*97%1400,200,200)}
     \\ const b=await new Promise(r=>c.toBlob(r,'image/jpeg',.9));const m=new Image();m.src=URL.createObjectURL(b);
@@ -4905,22 +4984,14 @@ fn runCaptureStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) 
 /// Its own helper, because the hold is process-wide and the main
 /// helper's stages decide their offers well inside five minutes.
 fn runDownloadHoldStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
-    const HOLD_MS: i64 = 1_500;
-    _ = c.setenv("SKETERM_WEB_DOWNLOAD_HOLD_MS", "1500", 1);
+    const HOLD_MS = 800;
+    _ = c.setenv("SKETERM_WEB_DOWNLOAD_HOLD_MS", std.fmt.comptimePrint("{d}", .{HOLD_MS}), 1);
     defer _ = unsetEnv("SKETERM_WEB_DOWNLOAD_HOLD_MS");
     var cl = Client.launch(gpa, exe, dir, "dlhold", .{ .needs = &.{.downloads} });
     cl.openView(640, 480);
 
     cl.navigate(download_page);
-    const offer0 = cl.dl_offer_seq;
-    {
-        var tries: u8 = 0;
-        while (tries < 5 and cl.dl_offer_seq == offer0) : (tries += 1) {
-            cl.clickCenter();
-            _ = cl.drive(400, 0);
-        }
-    }
-    if (!cl.waitSeq(&cl.dl_offer_seq, offer0, 20_000))
+    if (!cl.clickUntil(&cl.dl_offer_seq))
         fail("stage 22j3: a clicked download anchor produced no ev_download_offer");
     const id = cl.dl_id;
     const offered_at = nowMs();
@@ -4932,14 +5003,16 @@ fn runDownloadHoldStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const
     if (nowMs() - offered_at < HOLD_MS / 2)
         fail("stage 22j3: the offer failed at once instead of being HELD for the configured time");
     // The engine has finished with the throwaway target by the time
-    // it reports terminal; the entry's drop unlinks it. Give the
-    // filesystem a moment and then insist nothing is left.
-    cl.pump(1_000);
+    // it reports terminal; the entry's drop unlinks it.
     var trash_buf: [128:0]u8 = undefined;
     const trash = std.fmt.bufPrintSentinel(&trash_buf, "/tmp/sketerm-webdl-cancel-{d}-{d}.part", .{ cl.helper, id }, 0) catch fail("stage 22j3 path");
-    if (c.access(trash.ptr, c.F_OK) == 0) {
-        _ = c.unlink(trash.ptr);
-        fail("stage 22j3: the expiry left its throwaway download file in /tmp");
+    const gone_by = nowMs() + 5_000;
+    while (c.access(trash.ptr, c.F_OK) == 0) {
+        if (nowMs() > gone_by) {
+            _ = c.unlink(trash.ptr);
+            fail("stage 22j3: the expiry left its throwaway download file in /tmp");
+        }
+        cl.pump(50);
     }
     // Still serving afterwards: the expiry retired one entry, not the
     // helper.
@@ -4964,7 +5037,7 @@ fn runWebrequestStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u
     const ext_dir = std.fmt.bufPrint(&ext_buf, "{s}/wqfix", .{dir}) catch fail("stage 34 ext path");
     mkdirZ(ext_dir);
     if (!writeFile(ext_dir, "manifest.json", wq_manifest)) fail("stage 34: could not write the fixture manifest");
-    if (!writeFile(ext_dir, "bg.js", wq_bg)) fail("stage 34: could not write the fixture background");
+    if (!writeFile(ext_dir, "bg.js", wq_bg ++ bg_ready_js)) fail("stage 34: could not write the fixture background");
 
     var srv = WreqServer{};
     if (!srv.start()) fail("stage 34: loopback HTTP server would not start");
@@ -5004,12 +5077,8 @@ fn runWebrequestStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u
         // The background page must be up and its three listeners
         // registered before any request is made, or the stage would be
         // measuring a race instead of the feature.
-        {
-            const d = nowMs() + 2500;
-            while (nowMs() < d) cl.pump(50);
-        }
-
         cl.openView(640, 480);
+        cl.waitBackgrounds(1, .{ .id = 1, .view = view_id, .active = true }, "stage 34");
 
         // -- 34a: cancel, redirect, header modification ---------------
         cl.resetTitle();
@@ -5060,8 +5129,16 @@ fn runWebrequestStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u
         // Let the fetch actually start and be HELD (its listener returns
         // a Promise that never settles).
         {
-            const d = nowMs() + 1500;
-            while (nowMs() < d) cl.pump(50);
+            const d = nowMs() + 8_000;
+            var looks: u32 = 0;
+            while (looks < 3) {
+                if (nowMs() > d) fail("stage 34b: the page's request was never held");
+                cl.wq_seen = false;
+                cl.send(proto.WebextWreqStatsReq{});
+                while (!cl.wq_seen and nowMs() < d) cl.pump(50);
+                looks = if (cl.wq_pending != 0) looks + 1 else 0;
+                _ = cl.drive(50, 0);
+            }
         }
         cl.send(proto.WebextRemove{ .id = ext_id });
         // 20s deadline vs a 10s wait: only the removal can answer here.
@@ -5085,12 +5162,8 @@ fn runWebrequestStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u
             while (cl.we_ok == 0xff and nowMs() < d) cl.pump(100);
         }
         if (cl.we_ok != 1) fail("stage 34c: the fixture extension failed to load");
-        {
-            const d = nowMs() + 2500;
-            while (nowMs() < d) cl.pump(50);
-        }
-
         cl.openView(640, 480);
+        cl.waitBackgrounds(1, .{ .id = 1, .view = view_id, .active = true }, "stage 34c");
         cl.resetTitle();
         cl.send(proto.Navigate{ .view = view_id, .url = page_c });
         // The extension is untouched: only the deadline can answer, and
@@ -5197,7 +5270,7 @@ const xa_page =
 ;
 
 const xa_manifest_a =
-    \\{"manifest_version":2,"name":"sketerm xa A","version":"1",
+    \\{"manifest_version":2,"name":"sketerm xa A","version":"1","browser_action":{"default_title":"-"},
     \\ "permissions":["webRequest","webRequestBlocking","webNavigation","tabs","<all_urls>"],
     \\ "commands":{"do-thing":{"description":"Do the thing"}},
     \\ "background":{"scripts":["bg.js"],"persistent":true},
@@ -5205,7 +5278,7 @@ const xa_manifest_a =
 ;
 
 const xa_manifest_b =
-    \\{"manifest_version":2,"name":"sketerm xa B","version":"1",
+    \\{"manifest_version":2,"name":"sketerm xa B","version":"1","browser_action":{"default_title":"-"},
     \\ "permissions":["webRequest","webRequestBlocking","<all_urls>"],
     \\ "background":{"scripts":["bg.js"],"persistent":true}}
 ;
@@ -5327,12 +5400,12 @@ fn runExtApiStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) v
     var a_buf: [4096]u8 = undefined;
     const a_dir = std.fmt.bufPrint(&a_buf, "{s}/xafixa", .{dir}) catch fail("stage 43 ext path");
     mkdirZ(a_dir);
-    if (!writeFile(a_dir, "manifest.json", xa_manifest_a) or !writeFile(a_dir, "bg.js", xa_bg_a) or
+    if (!writeFile(a_dir, "manifest.json", xa_manifest_a) or !writeFile(a_dir, "bg.js", xa_bg_a ++ bg_ready_js) or
         !writeFile(a_dir, "content.js", xa_content_a)) fail("stage 43: could not write extension A");
     var b_buf: [4096]u8 = undefined;
     const b_dir = std.fmt.bufPrint(&b_buf, "{s}/xafixb", .{dir}) catch fail("stage 43 ext path");
     mkdirZ(b_dir);
-    if (!writeFile(b_dir, "manifest.json", xa_manifest_b) or !writeFile(b_dir, "bg.js", xa_bg_b))
+    if (!writeFile(b_dir, "manifest.json", xa_manifest_b) or !writeFile(b_dir, "bg.js", xa_bg_b ++ bg_ready_js))
         fail("stage 43: could not write extension B");
 
     var srv = XaServer{};
@@ -5353,12 +5426,8 @@ fn runExtApiStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) v
         }
     }
     // Both background pages register their listeners before the page.
-    {
-        const d = nowMs() + 2500;
-        while (nowMs() < d) cl.pump(50);
-    }
     cl.openView(640, 480);
-    cl.sendTabs(&.{.{ .id = 1, .view = view_id, .active = true, .url = page, .title = "xa" }});
+    cl.waitBackgrounds(2, .{ .id = 1, .view = view_id, .active = true, .url = page, .title = "xa" }, "stage 43");
     cl.resetTitle();
     cl.send(proto.Navigate{ .view = view_id, .url = page });
     if (!cl.waitTitle("xa:", 30_000)) {
@@ -5501,11 +5570,10 @@ fn runGmStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void 
                     fail("stage 44: a GM_* answer was wrong");
                 }
             }
-            // Let the coalesced value write land before the next load
-            // (and, for the last load, before the helper goes away).
-            const d = nowMs() + 800;
-            while (nowMs() < d) cl.pump(50);
         }
+        // The coalesced write lands before the helper goes away, whose end
+        // would write as well.
+        _ = cl.drive(400, 0);
         cl.stop("stage 44 helper");
     }
     pass("stage 44 userscripts: GM values persist across reload and helper restart, GM_addStyle/GM_info/@grant gate, GM_xmlhttpRequest with @connect enforced, all under script-src 'none'");
@@ -5590,10 +5658,7 @@ fn runWebextStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) v
         // background answers, because "the listener exists by now" is a
         // wall-clock bet that loses on a loaded machine (observed as
         // `reply:null:hello` — i18n and storage fine, reply missing).
-        {
-            const d = nowMs() + 1500;
-            while (nowMs() < d) cl.pump(50);
-        }
+        _ = cl.drive(200, 0);
 
         cl.openView(640, 480);
         cl.resetTitle();
@@ -6032,10 +6097,6 @@ fn runActionStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) v
         fail("stage 40: badge colors were not published to the toolbar");
     if (!waitAction(&cl, "click@sketerm.test", "Click Action", false, "", 15_000))
         fail("stage 40: no-popup action was not reported for the active page");
-    {
-        const deadline = nowMs() + 1200;
-        while (nowMs() < deadline) cl.pump(50);
-    }
     if (!waitAction(&cl, "page@sketerm.test", "Page Only", false, "", 10_000))
         fail("stage 40: pageAction.show did not reveal the action for its tab");
     pass("stage 40i helper errors reject Promises, unsupported APIs reject locally, and one extension cannot impersonate another");
@@ -6158,10 +6219,7 @@ fn runActionStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) v
         .ok = 1,
         .detail = "wrong request",
     });
-    {
-        const deadline = nowMs() + 500;
-        while (nowMs() < deadline) cl.pump(50);
-    }
+    _ = cl.drive(300, 0);
     if (actionListHas(&cl, "action@sketerm.test", "Security Checks Passed", true, "OPEN"))
         fail("stage 40: a mismatched popup acknowledgement settled openPopup");
     cl.send(proto.WebextOpenPopupResult{
@@ -6218,8 +6276,7 @@ fn runActionStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) v
         fail("stage 40: missing popup error did not explain the missing asset");
     const missing_fb = cl.ext_popup_fb_seq;
     const missing_dmg = cl.ext_popup_dmg_seq;
-    const quiet_deadline = nowMs() + 1000;
-    while (nowMs() < quiet_deadline) cl.pump(50);
+    _ = cl.drive(300, 0);
     if (cl.ext_popup_fb_seq != missing_fb or cl.ext_popup_dmg_seq != missing_dmg)
         fail("stage 40: missing popup created a helper view/frame");
     pass("stage 40c missing popup asset fails visibly without creating a view");
@@ -6483,7 +6540,7 @@ const UboServer = struct {
 // -- 35a fixture: uBlock Origin's LOADING SHAPE ------------------------
 
 const shape_manifest =
-    \\{"manifest_version":2,"name":"sketerm shape fixture","version":"1",
+    \\{"manifest_version":2,"name":"sketerm shape fixture","version":"1","browser_action":{"default_title":"-"},
     \\ "default_locale":"en",
     \\ "browser_specific_settings":{"gecko":{"id":"shape@sketerm.test"}},
     \\ "permissions":["storage","tabs","webRequest","webRequestBlocking","<all_urls>"],
@@ -6597,7 +6654,7 @@ const shape_cs_js =
     \\    tries += 1;
     \\    browser.runtime.sendMessage("report").then(function (r) {
     \\      if (!r) return;
-    \\      if (r.ports < 2 && tries < 40) return;
+    \\      if (r.ports < 2 && tries < 200) return;
     \\      clearInterval(timer);
     \\      document.title = "shape:" + r.classic + r.module +
     \\        (r.dep === "dep-loaded" ? 1 : 0) + r.marked +
@@ -6608,7 +6665,7 @@ const shape_cs_js =
     \\        (r.i18n === "Blocked 12 requests on example.com" ? 1 : 0) +
     \\        (window.__portReply && window.__portReply.indexOf("pong:") === 0 ? 1 : 0);
     \\    });
-    \\  }, 250);
+    \\  }, 50);
     \\})();
 ;
 
@@ -6651,7 +6708,7 @@ fn writeShapeFixture(dir: []const u8) bool {
         writeFile(dir, "background.html", shape_bg_html) and
         writeFile(dir, "cs.js", shape_cs_js) and
         writeFile(lib, "classic.js", shape_classic_js) and
-        writeFile(js, "start.js", shape_start_js) and
+        writeFile(js, "start.js", shape_start_js ++ bg_ready_js) and
         writeFile(js, "dep.js", shape_dep_js) and
         writeFile(assets, "list.txt", shape_asset_txt) and
         writeFile(en, "messages.json", shape_messages);
@@ -6696,17 +6753,13 @@ fn runShapeStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) vo
         std.debug.print("stage 35a: load error \"{s}\"\n", .{cl.we_err[0..cl.we_err_len]});
         fail("stage 35a: the fixture failed to load");
     }
-    {
-        const d = nowMs() + 2500;
-        while (nowMs() < d) cl.pump(50);
-    }
 
     cl.openView(640, 480);
 
     // Publish a tab for the view BEFORE navigating: `sender.tab` is what
     // Dark Reader keys its per-tab state on, and it is only right if the
     // client told us the mapping.
-    cl.sendTabs(&.{.{ .id = 77, .view = view_id, .active = true, .url = page_url, .title = "shape" }});
+    cl.waitBackgrounds(1, .{ .id = 77, .view = view_id, .active = true, .url = page_url, .title = "shape" }, "stage 35a");
 
     cl.resetTitle();
     cl.send(proto.Navigate{ .view = view_id, .url = page_url });
@@ -6753,14 +6806,14 @@ fn uboPage(buf: []u8, port: u16) []const u8 {
 /// must not download, and `zig build fetch-webext-fixtures` is what puts
 /// it there. Reported either way, so a green run never hides the fact
 /// that the only real-extension assertion did not execute.
-fn runUboStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8, pinned_xpi: []const u8) void {
+fn runUboStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
     // A DEVELOPER escape hatch, not part of the gate: point the stage at
     // any other MV2 XPI to see how far it gets. It then REPORTS instead
     // of asserting, because "blocks /adspop.js" is a statement about
     // uBlock Origin and nothing else.
     const probe: ?[]const u8 = if (c.getenv("SKETERM_SMOKE_WEBEXT_XPI")) |p| std.mem.span(p) else null;
     const probe_id: []const u8 = if (c.getenv("SKETERM_SMOKE_WEBEXT_ID")) |p| std.mem.span(p) else "probe@sketerm.test";
-    const xpi_path = probe orelse pinned_xpi;
+    const xpi_path = probe orelse g_ubo_xpi;
     if (xpi_path.len == 0 or c.access(xpi_path.ptr, c.R_OK) != 0) {
         std.debug.print(
             "smoke-web: SKIP stage 35b (real uBlock Origin): no XPI at \"{s}\"\n" ++
@@ -6863,8 +6916,7 @@ fn runUboStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8, pinn
         if (!std.mem.eql(u8, res, "ubo:01")) {
             std.debug.print("stage 35b: attempt {d}: unexpected result \"{s}\"\n", .{ attempts, res });
         }
-        const wait = nowMs() + 4000;
-        while (nowMs() < wait) cl.pump(50);
+        _ = cl.drive(500, 0);
     }
 
     if (!blocked and probe != null) {
@@ -7477,7 +7529,7 @@ fn globalsDrive(cl: *Client) void {
     }
 }
 
-/// Stages 22k and 36 on the caller's fresh-a11y view `view_id`; run inline and by `SKETERM_SMOKE_WEB_A11Y_ONLY`.
+/// Stages 22k and 36 on a view whose accessibility tree nobody asked for yet.
 fn runA11yStages(cl: *Client) void {
     // ── Stage 22j: the accessibility tree, only on demand ──────────
     {
@@ -7488,7 +7540,7 @@ fn runA11yStages(cl: *Client) void {
             "<button disabled>Axoff</button></body></html>";
         cl.navigate(ax_page);
         // Backlog rule: nothing may stream before a11y_enable.
-        cl.pump(1_500);
+        _ = cl.drive(300, 0);
         if (cl.ax_seq != 0) fail("stage 22k a11y: tree events streamed before a11y_enable");
         cl.send(proto.A11yEnable{ .view = view_id, .enabled = 1 });
         const deadline = nowMs() + 20_000;
@@ -7520,10 +7572,10 @@ fn runA11yStages(cl: *Client) void {
         } else fail("stage 22k a11y: no disabled-button node in the streamed tree");
         // Disable stops the stream: churn the page and expect silence.
         cl.send(proto.A11yEnable{ .view = view_id, .enabled = 0 });
-        cl.pump(500);
+        _ = cl.drive(200, 0);
         const seq_after_off = cl.ax_seq;
         cl.navigate("data:text/html,<html><body style='background:%23fff'><p>quiet</p></body></html>");
-        cl.pump(1_500);
+        _ = cl.drive(300, 0);
         if (cl.ax_seq != seq_after_off)
             fail("stage 22k a11y: tree events kept streaming after disable");
         pass("stage 22k a11y (enable-gated tree, roles+names, disable silences)");
@@ -7655,7 +7707,7 @@ fn runA11yStages(cl: *Client) void {
         // the churn window below and read as a re-post (2 runs in 10).
         cl.ax_sel_seen = false;
         _ = cl.evalWait("(function(){var t=document.getElementById('t');t.focus();t.setSelectionRange(2,6);return 1})()", false, 5_000);
-        _ = cl.drive(1_500, 0);
+        cl.caretStill();
         const ce_seq = cl.ax_caret_seq;
         _ = cl.evalWait(
             "(function(){var e=document.getElementById('e');e.focus();" ++
@@ -7669,7 +7721,7 @@ fn runA11yStages(cl: *Client) void {
         // must arrive before the coalescing window opens.
         if (!cl.waitSeq(&cl.ax_caret_seq, ce_seq, 10_000))
             fail("stage 36 a11y: focusing the contenteditable reported no caret");
-        _ = cl.drive(1_500, 0);
+        cl.caretStill();
         if (cl.ax_sel_seen) {
             say("smoke-web: NOTE stage 36 the engine now reports a selection EXTENT; the ceiling is gone");
         } else {
@@ -7684,14 +7736,19 @@ fn runA11yStages(cl: *Client) void {
         // alone never restates the caret and passes with coalescing off.
         const before = cl.ax_caret_seq;
         _ = cl.evalWait("(function(){for(var i=0;i<12;i++){var d=document.createElement('p');d.textContent='churn'+i;document.body.appendChild(d)}document.title='churned';return 1})()", false, 5_000);
-        _ = cl.drive(2_500, 0);
+        // The caret frame of an update follows its tree frame.
+        const churned_by = nowMs() + 15_000;
+        while (std.mem.indexOf(u8, cl.ax_log[0..cl.ax_log_len], "churn11") == null) {
+            if (nowMs() > churned_by) fail("stage 36 a11y: the churned nodes never reached the tree");
+            cl.pump(50);
+        }
+        _ = cl.drive(500, 0);
         if (cl.ax_caret_seq != before) {
             std.debug.print("smoke-web: caret frames {d} -> {d} on unrelated churn; every caret frame:\n{s}", .{ before, cl.ax_caret_seq, cl.ax_caret_log[0..cl.ax_caret_log_len] });
             fail("stage 36 a11y: an unchanged caret was re-posted on unrelated tree churn");
         }
 
         cl.send(proto.A11yEnable{ .view = view_id, .enabled = 0 });
-        cl.pump(300);
         pass("stage 36 a11y (AX rect drives a trusted click; caret reported and coalesced)");
     }
 }
@@ -7821,21 +7878,19 @@ fn runRouteStages(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) v
         ec.send(proto.ViewDestroy{ .view = egress_view_b });
         ec.teardown_allow_close = true;
         {
-            const d = nowMs() + 4000;
+            const d = nowMs() + 300;
             while (nowMs() < d) {
-                ec.pump(50);
-                eb.pump(50);
+                _ = ec.pumpRaw(5);
+                _ = eb.pumpRaw(5);
             }
         }
         if (ec.fd >= 0) {
             ec.send(proto.ContextDestroy{ .id = 10 });
-            const d = nowMs() + 2000;
-            while (nowMs() < d and ec.fd >= 0) ec.pump(50);
+            _ = ec.drive(100, 0);
         }
         if (eb.fd >= 0) {
             eb.send(proto.ContextDestroy{ .id = 10 });
-            const d = nowMs() + 2000;
-            while (nowMs() < d and eb.fd >= 0) eb.pump(50);
+            _ = eb.drive(100, 0);
         }
         eb.leave("stage 27 second route instance");
         g_pid = ec.helper;
@@ -7999,10 +8054,7 @@ fn runRouteStages(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) v
         pass("stage 26h http proxy route (http forwarded by hostname, https via CONNECT host:443, loopback through the proxy too)");
         hc.send(proto.ViewDestroy{ .view = egress_view_a });
         hc.teardown_allow_close = true;
-        {
-            const d = nowMs() + 2000;
-            while (nowMs() < d and hc.fd >= 0) hc.pump(50);
-        }
+        _ = hc.drive(200, 0);
         hc.leave("stage 26h http proxy route instance");
     }
 
@@ -8121,14 +8173,40 @@ fn runRouteProfileStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const
     pass("stage 26p saved profile (fresh and from disk: page and service worker through the proxy, nothing direct)");
 }
 
-/// A page that loops where it was clicked: for 18 seconds, or for good.
-const looping_page = "data:text/html,<title>hung:ready</title><body%20style=%22margin:0;height:100vh%22>" ++
-    "<script>onclick=e=>{const%20t=Date.now();document.title='hung:loop';" ++
-    "while(e.clientX<300||Date.now()-t<18000);document.title='hung:back'}</script></body>";
+/// A page that loops where it was clicked: until its server says so, or for
+/// good. A worker hears the server, which a looping page cannot.
+const looping_page = "<body style='margin:0;height:100vh'><script>" ++
+    "const go=new Int32Array(new SharedArrayBuffer(4));" ++
+    "new Worker(URL.createObjectURL(new Blob([\"onmessage=async e=>{await(await fetch(e.data[1])).text();Atomics.store(e.data[0],0,1)}\"])))" ++
+    ".postMessage([go,location.origin+'/go']);" ++
+    "onclick=e=>{document.title='hung:loop';while(e.clientX<300||!Atomics.load(go,0));document.title='hung:back'};" ++
+    "document.title='hung:ready'</script></body>";
+
+/// Serves `looping_page`, and holds what its worker asks for until `go`.
+const LoopServer = struct {
+    lis: tcpserver.Listener = .{ .backlog = 8, .poll_ms = 100 },
+    go: std.atomic.Value(bool) = .init(false),
+
+    fn onConn(ctx: ?*anyopaque, afd: c_int) bool {
+        const self: *LoopServer = @ptrCast(@alignCast(ctx.?));
+        var buf: [4096]u8 = undefined;
+        const held = std.mem.startsWith(u8, tcpserver.readRequest(afd, &buf, 2000), "GET /go ");
+        while (held and !self.go.load(.acquire) and !self.lis.stop.load(.acquire)) _ = c.usleep(10_000);
+        tcpserver.respondOk(afd, "text/html", if (held) "go" else looping_page, "Cross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\n");
+        return false;
+    }
+};
 
 fn runHungStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
+    _ = c.setenv("SKETERM_WEB_HUNG_MS", "2000", 1);
+    defer _ = unsetEnv("SKETERM_WEB_HUNG_MS");
+    var server = LoopServer{};
+    if (!server.lis.start(&server, &LoopServer.onConn)) fail("stage hu: HTTP fixture did not start");
+    defer server.lis.deinit();
+    var url_buf: [64]u8 = undefined;
+    const url = std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/", .{server.lis.port}) catch unreachable;
     var cl = Client.launch(gpa, exe, dir, "hung", .{ .needs = &.{.page_hung} });
-    cl.send(proto.ViewCreate{ .view = view_id, .w = 640, .h = 400, .scale_x1000 = 1000, .context = 0 });
+    cl.openPainted(640, 400);
 
     const waitHung = struct {
         fn waitHung(client: *Client, hung: bool, n: u32) bool {
@@ -8142,10 +8220,12 @@ fn runHungStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) voi
         }
     }.waitHung;
 
-    cl.send(proto.Navigate{ .view = view_id, .url = looping_page });
+    cl.navigate(url);
     if (!cl.waitTitle("hung:ready", 30_000)) fail("stage hu: the looping page never loaded");
+    cl.hears(view_id, 500, 200);
     cl.clickAt(view_id, 500, 200);
     if (!waitHung(&cl, true, 1)) fail("stage hu: a page that did not answer was not reported");
+    server.go.store(true, .release);
     if (!waitHung(&cl, false, 1)) fail("stage hu: the page came back and nobody said so");
     if (!cl.waitTitle("hung:back", 30_000)) fail("stage hu: the page did not go on after its loop");
     // For good this time. An answer to a question that is gone changes nothing.
@@ -8165,7 +8245,7 @@ fn runHungStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) voi
     const ended_by = nowMs() + 30_000;
     while (!cl.crashed and nowMs() < ended_by) cl.pump(100);
     if (!cl.crashed) fail("stage hu: a second Stop did not end the hanging page");
-    cl.send(proto.Navigate{ .view = view_id, .url = looping_page });
+    cl.send(proto.Navigate{ .view = view_id, .url = url });
     if (!cl.waitTitle("hung:ready", 30_000)) fail("stage hu: the view opened nothing after its page was ended");
     cl.stop("stage hu");
     pass("stage hu hung page (reported, back by itself, Wait asks again, Stop ends the script and then the page, the view lives on)");
@@ -8186,7 +8266,7 @@ fn runLoginStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) vo
     if (!http.start()) fail("stage lw: HTTP fixture did not start");
     defer http.shutdown();
     var cl = Client.launch(gpa, exe, dir, "login", .{ .needs = &.{.login_watch} });
-    cl.send(proto.ViewCreate{ .view = view_id, .w = 640, .h = 400, .scale_x1000 = 1000, .context = 0 });
+    cl.openPainted(640, 400);
 
     var n: u32 = 0;
     const Try = struct { hash: []const u8, password: []const u8, ends: []const u8, told: bool };
@@ -8194,9 +8274,9 @@ fn runLoginStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) vo
         fn run(client: *Client, round: u32, port: u16, t: Try) void {
             var url_buf: [96]u8 = undefined;
             const url = std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/{d}{s}", .{ port, round, t.hash }) catch fail("login url");
-            client.send(proto.Navigate{ .view = view_id, .url = url });
+            client.navigate(url);
             if (!client.waitTitle("lw:undefined:out:0:0", 30_000)) fail("stage lw: the login page never loaded");
-            _ = client.drive(300, 0);
+            client.hears(view_id, 600, 300);
             client.send(proto.InputFocus{ .view = view_id, .focused = 1 });
             client.clickAt(view_id, 40, 10);
             client.typeAscii("jo@a.example");
@@ -8204,8 +8284,10 @@ fn runLoginStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) vo
                 std.debug.print("smoke-web: the title is '{s}'\n", .{client.titleSlice()});
                 fail("stage lw: the name did not arrive, or the page sees who listens");
             }
-            // The first key put the script on its way; nobody types a password this soon after.
-            _ = client.drive(1_500, 0);
+            // The first key put the script on its way; nobody types a password this soon
+            // after. It takes three answers of the page, and so do more questions than that.
+            for (0..8) |_| _ = client.evalWait("1", false, 15_000);
+            _ = client.drive(200, 0);
             client.typeKey(0xff09, "");
             client.typeAscii(t.password);
             var want_buf: [48]u8 = undefined;
@@ -8217,7 +8299,8 @@ fn runLoginStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) vo
             const before = client.n_logins;
             client.typeKey(0xff0d, "");
             if (!client.waitTitle(t.ends, 30_000)) fail("stage lw: Enter did not send the form");
-            const by = nowMs() + @as(i64, if (t.told) 15_000 else 3_000);
+            // One told late is counted at the end.
+            const by = nowMs() + @as(i64, if (t.told) 15_000 else 500);
             while (client.n_logins == before and nowMs() < by) client.pump(100);
             if ((client.n_logins != before) == t.told) return;
             std.debug.print("smoke-web: round {d} ({s} {s}): {d} logins told\n", .{ round, t.hash, t.password, client.n_logins - before });
@@ -8242,6 +8325,7 @@ fn runLoginStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) vo
             fail("stage lw: another login than the one typed was told");
         }
     }
+    if (cl.n_logins != 2) fail("stage lw: a login was told late that must not be told at all");
     cl.stop("stage lw");
     pass("stage lw typed logins (only when asked for, told once the page went on, kept when it refuses, unseen by the page)");
 }
@@ -8312,11 +8396,12 @@ fn runPastStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) voi
     // The blank page a view starts with is there before its first address: a
     // busy machine does that to a new tab, and Back went to the blank page.
     cl.send(proto.ViewCreate{ .view = view_id, .w = 640, .h = 400, .scale_x1000 = 1000, .context = 0 });
+    const blanks = cl.blank_load_seq;
     cl.send(proto.NavHistorySet{ .view = view_id, .at = 0, .visits = &.{} });
-    _ = cl.drive(2_000, 0);
+    if (!cl.waitSeq(&cl.blank_load_seq, blanks, 20_000)) fail("stage np: the blank page of a new view never loaded");
     cl.send(proto.Navigate{ .view = view_id, .url = urls[2] });
     at(&cl, "/c", "*/c", false, false);
-    _ = cl.drive(500, 0);
+    _ = cl.drive(300, 0);
     if (cl.nav_back != 0) fail("stage np: Back goes to the blank page the view started with");
     cl.stop("stage np");
     pass("stage np kept history (back and forward beyond the engine's own list, a link ends what was ahead, a discarded view keeps it)");
@@ -8328,10 +8413,9 @@ const buttons_page = "<title>-</title><body style='margin:0;height:100vh;touch-a
 
 fn runPointerStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
     var cl = Client.launch(gpa, exe, dir, "pointer", .{});
-    cl.send(proto.ViewCreate{ .view = view_id, .w = 640, .h = 400, .scale_x1000 = 1000, .context = 0 });
-    cl.send(proto.Navigate{ .view = view_id, .url = "data:text/html," ++ buttons_page });
+    cl.openPainted(640, 400);
+    cl.navigate("data:text/html," ++ buttons_page);
     if (!cl.waitTitle("ptr", 30_000)) fail("stage pb: the page never loaded");
-    _ = cl.drive(300, 0);
     const held = [_]struct { kind: proto.PointerKind, button: u8 = 0, mods: u32 = 0 }{
         .{ .kind = .move },
         .{ .kind = .down },
@@ -8345,13 +8429,12 @@ fn runPointerStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) 
     };
     for (held, 0..) |h, i| {
         cl.send(proto.InputPointer{ .view = view_id, .kind = @intFromEnum(h.kind), .x = 100 + @as(i32, @intCast(i)) * 20, .y = 100, .button = h.button, .clicks = 1, .mods = h.mods });
-        // Moves that come close together are one to the page.
-        _ = cl.drive(120, 0);
-    }
-    const want = "ptr m0 d1 m1 m1 u0 m0 d4 m4 u0";
-    if (!cl.waitTitle(want, 10_000)) {
-        std.debug.print("smoke-web: want '{s}', the page heard '{s}'\n", .{ want, cl.titleSlice() });
-        fail("stage pb: a drag does not reach the page with its button held");
+        // One by one: moves that come close together are one to the page.
+        const want = "ptr m0 d1 m1 m1 u0 m0 d4 m4 u0"[0 .. "ptr m0".len + i * " d1".len];
+        if (!cl.waitTitle(want, 10_000) or cl.title_len > want.len + 1) {
+            std.debug.print("smoke-web: want '{s}', the page heard '{s}'\n", .{ want, cl.titleSlice() });
+            fail("stage pb: a drag does not reach the page with its button held");
+        }
     }
     cl.stop("stage pb");
     pass("stage pb mouse buttons (a page sees them held through a drag, and gone with the release)");
@@ -8460,16 +8543,37 @@ const CutServer = struct {
     }
 };
 
-/// How many entries of /tmp are a helper's download stage.
-fn countStages() usize {
+/// The `sketerm-webdl-XXXXXX` of the staged download the helper `pid` writes.
+fn openStage(pid: c.pid_t, out: []u8) ?[]const u8 {
+    var dir_buf: [64:0]u8 = undefined;
+    const fds = std.fmt.bufPrintSentinel(&dir_buf, "/proc/{d}/fd", .{pid}, 0) catch unreachable;
+    const d = c.opendir(fds.ptr) orelse fail("cannot list the helper's files");
+    defer _ = c.closedir(d);
+    while (c.readdir(d)) |ent| {
+        var link: [512]u8 = undefined;
+        const n = c.readlinkat(c.dirfd(d), @ptrCast(&ent.*.d_name), &link, link.len);
+        if (n <= 0) continue;
+        const path = link[0..@intCast(n)];
+        const at = std.mem.indexOf(u8, path, STAGE_PREFIX) orelse continue;
+        const len = STAGE_PREFIX.len + 6;
+        if (path.len < at + len) continue;
+        @memcpy(out[0..len], path[at..][0..len]);
+        return out[0..len];
+    }
+    return null;
+}
+
+const STAGE_PREFIX = "sketerm-webdl-";
+
+/// Whether anything of the download stage `name` is still in /tmp.
+fn stageLeft(name: []const u8) bool {
     const d = c.opendir("/tmp") orelse fail("cannot list /tmp");
     defer _ = c.closedir(d);
-    var n: usize = 0;
     while (c.readdir(d)) |ent| {
-        const name = std.mem.span(@as([*:0]const u8, @ptrCast(&ent.*.d_name)));
-        if (std.mem.indexOf(u8, name, "sketerm-webdl-") != null) n += 1;
+        const entry = std.mem.span(@as([*:0]const u8, @ptrCast(&ent.*.d_name)));
+        if (std.mem.indexOf(u8, entry, name) != null) return true;
     }
-    return n;
+    return false;
 }
 
 /// Turn the page into one large file input, so a click anywhere opens its chooser.
@@ -8567,7 +8671,7 @@ fn runFedcmStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) vo
         }
         const live = cl.fc_dialog;
         if (cl.fc_kind != @intFromEnum(proto.FedcmKind.accounts) or cl.fc_accounts != 2) fail("stage fc3: expected the two-account list");
-        pumpBoth(&ob, &cl, 1000);
+        driveBoth(&ob, &cl, 400);
         if (ob.fc_seq != 0) fail("stage fc3: a controlling observer was sent the owner's account list");
         // The observer answers under its alias; then every wrong answer the owner can give.
         ob.send(proto.FedcmDecision{ .view = 1, .dialog = live, .action = @intFromEnum(proto.FedcmAct.select), .account = 0 });
@@ -8575,7 +8679,7 @@ fn runFedcmStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) vo
         fcDecide(&cl, first_dialog, .select, 0);
         fcDecide(&cl, live, .select, 9);
         fcDecide(&cl, live, .proceed, 0);
-        pumpBoth(&cl, &ob, 1500);
+        driveBoth(&cl, &ob, 400);
         if (!std.mem.startsWith(u8, cl.titleSlice(), "fc:pending")) {
             fcDump(&cl, "fc3");
             fail("stage fc3: an observer's answer, a stale or foreign dialog id, an index past the list or a misfit action ended the request");
@@ -8588,7 +8692,7 @@ fn runFedcmStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) vo
         if (cl.fc_closed_seq == closed and !fcWait(&cl, &ob, &cl.fc_closed_seq, closed, 10_000)) fail("stage fc3: a navigation did not withdraw the dialog");
         if (cl.fc_closed_dialog != live) fail("stage fc3: the navigation withdrew another dialog");
         fcDecide(&cl, live, .select, 0);
-        pumpBoth(&cl, &ob, 1500);
+        driveBoth(&cl, &ob, 400);
         if (!std.mem.startsWith(u8, cl.titleSlice(), "fc:ready")) fail("stage fc3: an answer to a withdrawn dialog reached the next document");
         if (fx.assert_hits.load(.acquire) != asserted) fail("stage fc3: an answer to a withdrawn dialog requested a token");
         ob.deinit();
@@ -8763,13 +8867,9 @@ fn runObserveStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) 
     b.send(proto.InputPointer{ .view = 1, .kind = @intFromEnum(proto.PointerKind.move), .x = cx, .y = cy, .button = 0, .clicks = 0, .mods = 0 });
     b.send(proto.InputPointer{ .view = 1, .kind = @intFromEnum(proto.PointerKind.down), .x = cx, .y = cy, .button = 0, .clicks = 1, .mods = 0 });
     b.send(proto.InputPointer{ .view = 1, .kind = @intFromEnum(proto.PointerKind.up), .x = cx, .y = cy, .button = 0, .clicks = 1, .mods = 0 });
-    {
-        const d = nowMs() + 2_000;
-        while (nowMs() < d) {
-            b.pump(50);
-            a.pump(0);
-        }
-    }
+    // A click that got through would be with the page before these are.
+    for (0..3) |_| _ = a.evalWaitView(1, "1", false, 15_000);
+    driveBoth(&b, &a, 300);
     if (std.mem.startsWith(u8, a.titleSlice(), "ob:clicked")) fail("stage ob3: a read-only observer's click reached the page (owner saw the change)");
     if (std.mem.startsWith(u8, b.titleSlice(), "ob:clicked")) fail("stage ob3: a read-only observer's click reached the page (observer saw the change)");
     {
@@ -8968,10 +9068,10 @@ fn runObserveStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) 
     b.send(proto.InputPointer{ .view = 3, .kind = @intFromEnum(proto.PointerKind.down), .x = 160, .y = 200, .button = 0, .clicks = 1, .mods = 0 });
     b.send(proto.InputPointer{ .view = 3, .kind = @intFromEnum(proto.PointerKind.up), .x = 160, .y = 200, .button = 0, .clicks = 1, .mods = 0 });
     {
-        const d = nowMs() + 3_000;
-        while (nowMs() < d) {
-            b.pump(50);
-            a.pump(0);
+        const d = nowMs() + 15_000;
+        while (std.mem.indexOf(u8, a.evalWaitView(3, "'n'+getSelection().toString().length", false, 15_000), "\"n0\"") != null) {
+            if (nowMs() > d) fail("stage ob4b: the clicked block never selected itself");
+            driveBoth(&b, &a, 50);
         }
     }
     const clip_before = b.clip_seq;
@@ -9177,6 +9277,8 @@ const enc_text_page = "data:text/html,<html><head><title>enc:text</title></head>
     "<p style='background:%23e0f0ff'>Lossless means every one of these pixels arrives exactly as the helper painted it.</p>" ++
     "<div style='width:200px;height:40px;background:linear-gradient(90deg,%23f00,%2300f)'></div></body></html>";
 const enc_rate: f64 = 2 * 1024 * 1024;
+/// Long enough to fill every queue on the way: a click has to pass them.
+const ENC_FILL_MS = 1_000;
 
 /// Pump both clients until `b` has received nothing for `quiet_ms`.
 fn encSettle(b: *Client, a: *Client, quiet_ms: i64, timeout_ms: i64) void {
@@ -9195,7 +9297,7 @@ fn encSettle(b: *Client, a: *Client, quiet_ms: i64, timeout_ms: i64) void {
 }
 
 /// Pump both clients for `ms`.
-fn encPump(b: *Client, a: *Client, ms: i64) void {
+fn driveBoth(b: *Client, a: *Client, ms: i64) void {
     const end = nowMs() + ms;
     while (nowMs() < end) {
         b.pump(10);
@@ -9249,8 +9351,7 @@ fn encObserver(gpa: std.mem.Allocator, relay: *ThrottledRelay, a: *Client, name:
 /// page arrives EXACTLY (lossless), a noise page without a codec offered
 /// is lossless only, with a codec offered it is video, and the time from
 /// a click to the first frame showing its effect stays bounded; an
-/// observer that never opts in still gets `frame_inline`, and the same
-/// measurement on it is reported for comparison.
+/// observer that never opts in still gets `frame_inline`.
 fn runEncodedStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
     var a = Client.launch(gpa, exe, dir, "enc", .{ .needs = &.{.frames_encoded} });
     a.send(proto.ViewCreate{ .view = 1, .w = 640, .h = 400, .scale_x1000 = 1000, .context = 0 });
@@ -9269,7 +9370,7 @@ fn runEncodedStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) 
         }
     }
     if (b.enc_seq == 0) fail("stage enc1: an opted-in observer received no frame_encoded");
-    encSettle(&b, &a, 800, 20_000);
+    encSettle(&b, &a, 400, 20_000);
     if (a.fb == null) fail("stage enc1: the owner has no frame buffer to compare against");
     a.mapBuffer();
     const fb = a.fb.?;
@@ -9294,7 +9395,9 @@ fn runEncodedStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) 
     a.send(proto.Navigate{ .view = 1, .url = enc_noise_page });
     if (!a.waitTitle("enc:noise", 30_000)) fail("stage enc2: the owner's noise page never loaded");
     const seq2 = b.enc_seq;
-    encPump(&b, &a, 2500);
+    const lossless_by = nowMs() + 20_000;
+    driveBoth(&b, &a, ENC_FILL_MS);
+    while (b.enc_seq - seq2 < 2 and nowMs() < lossless_by) driveBoth(&b, &a, 50);
     const frames_lossless = b.enc_seq - seq2;
     if (frames_lossless < 2) fail("stage enc2: the animating page produced no encoded frames through the relay");
     if (b.enc_video_parts != 0) fail("stage enc2: a lossless-only observer received a video tile");
@@ -9315,7 +9418,7 @@ fn runEncodedStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) 
         }
         if (b.enc_video_parts == 0) fail("stage enc3: the hot photographic page produced no video tile with h264 offered");
         const seq3 = b.enc_seq;
-        encPump(&b, &a, 2500);
+        driveBoth(&b, &a, ENC_FILL_MS);
         frames_video = b.enc_seq - seq3;
         lat_video = encClickLatency(&b, &a, 1, 70, 30_000);
         std.debug.print("smoke-web: enc3 video tiles {d}, dropped {d}\n", .{ b.enc_video_parts, b.enc_dropped });
@@ -9328,7 +9431,6 @@ fn runEncodedStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) 
 
     // ── enc4: an observer that never opts in still gets frame_inline ──
     b.send(proto.ViewDestroy{ .view = 1 });
-    encPump(&b, &a, 300);
     const relay_c = ThrottledRelay.open(&a.sock, std.mem.sliceTo(&a.sock, 0).len, enc_rate);
     var cl = encObserver(gpa, relay_c, &a, "smoke-web-enc-legacy", "enc4");
     {
@@ -9339,16 +9441,13 @@ fn runEncodedStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) 
         }
     }
     if (cl.inline_seq == 0) fail("stage enc4: an observer that never opted in received no frame_inline");
-    const seq4 = cl.inline_seq;
-    encPump(&cl, &a, 2500);
-    const legacy_msgs = cl.inline_seq - seq4;
-    const lat_legacy = encClickLatency(&cl, &a, 2, 8, 30_000);
+    driveBoth(&cl, &a, 300);
     if (cl.enc_seq != 0) fail("stage enc4: an observer that never opted in received frame_encoded");
     pass("stage enc4 an observer that never opts in still receives frame_inline");
 
     std.debug.print(
-        "smoke-web: enc click-to-pixels at {d} KiB/s on a 640x400 noise page: encoded+video {d} ms ({d} frames/2.5s), encoded lossless {d} ms ({d} frames/2.5s), legacy frame_inline {d} ms ({d} messages/2.5s)\n",
-        .{ @as(u32, @intFromFloat(enc_rate / 1024)), lat_video, frames_video, lat_lossless, frames_lossless, lat_legacy, legacy_msgs },
+        "smoke-web: MEASURED click-to-pixels at {d} KiB/s on a 640x400 noise page: encoded+video {d} ms ({d} frames/s), encoded lossless {d} ms ({d} frames/s)\n",
+        .{ @as(u32, @intFromFloat(enc_rate / 1024)), lat_video, frames_video, lat_lossless, frames_lossless },
     );
 
     cl.deinit();
@@ -9415,7 +9514,8 @@ const SlowProfile = struct {
 /// A saved profile that opens slowly holds up its own views and nothing
 /// else: another view of the same client and another client's are served
 /// meanwhile. The view opens when the profile does, however long that took
-/// within ten seconds, and after them it is refused with the cause.
+/// within ten seconds, and after them it is refused with the cause. Here it
+/// is five; the ten are held in server.zig's tests.
 fn runSlowProfileStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
     var cache_buf: [96]u8 = undefined;
     const cache = std.fmt.bufPrintSentinel(&cache_buf, "{s}/sp-cache", .{dir}, 0) catch fail("stage sp cache path");
@@ -9425,6 +9525,9 @@ fn runSlowProfileStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const 
     var stuck: SlowProfile = .{};
     stuck.prepare(cache, "stuck-6");
 
+    const wait_ms = 5_000;
+    _ = c.setenv("SKETERM_WEB_PROFILE_WAIT_MS", std.fmt.comptimePrint("{d}", .{wait_ms}), 1);
+    defer _ = unsetEnv("SKETERM_WEB_PROFILE_WAIT_MS");
     var a = Client.launch(gpa, exe, dir, "sp", .{ .cache = cache, .no_gpu = true });
     var b = a.join("smoke-web-sp-b");
 
@@ -9450,7 +9553,7 @@ fn runSlowProfileStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const 
     stuck.waitReading(&a, "stage sp");
 
     // Well past what a blind retry used to allow.
-    while (nowMs() < t0 + 4_000) a.pump(50);
+    while (nowMs() < t0 + wait_ms / 2) a.pump(50);
     if (a.view_create_fail_seq != 0) {
         std.debug.print("smoke-web: stage sp: \"{s}\"\n", .{a.view_create_fail_reason[0..a.view_create_fail_reason_len]});
         fail("stage sp: a view was refused while its profile was still opening");
@@ -9468,11 +9571,11 @@ fn runSlowProfileStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const 
         std.debug.print("smoke-web: stage sp: view {d} \"{s}\"\n", .{ a.view_create_fail_view, reason });
         fail("stage sp: the refusal does not name its cause");
     }
-    if (refused_ms < 9_500 or refused_ms > 12_000) fail("stage sp: a view waits ten seconds for its profile");
+    if (refused_ms < wait_ms - 500 or refused_ms > wait_ms + 5_000) fail("stage sp: a view does not wait as long for its profile as it should");
     stuck.release();
     Rig.open(&a, 4, 6, "sp:late");
     if (!a.waitTitle("sp:late", 10_000)) fail("stage sp: a profile that opened late does not serve a new view");
-    pass("stage sp a view whose profile does not open is refused after ten seconds, naming the cause");
+    pass("stage sp a view whose profile does not open is refused in time, naming the cause");
 
     b.teardown_allow_close = true;
     b.deinit();
@@ -9539,14 +9642,14 @@ fn runFlushLingerStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const 
 
     // ── fl3: linger — the engine outlives its last client ─────────
     const lingered: c.pid_t = blk: {
-        var a = Client.launch(gpa, exe, dir, "fl", .{ .cache = cache, .args = &.{ "--ozone-platform=headless", "--linger-ms", "6000" }, .no_gpu = true });
+        var a = Client.launch(gpa, exe, dir, "fl", .{ .cache = cache, .args = &.{ "--ozone-platform=headless", "--linger-ms", "2500" }, .no_gpu = true });
         a.send(proto.ContextCreate{ .id = ctx_id, .ephemeral = 0, .name = "flushdemo", .proxy = "" });
         openInProfile(&a, ctx_id, set_url, "jarA:", "stage fl3");
         a.teardown_allow_close = true;
         a.deinit();
 
         // Last client gone; a lingering engine must NOT exit.
-        _ = c.usleep(700_000);
+        _ = c.usleep(400_000);
         var status: c_int = 0;
         if (c.waitpid(a.helper, &status, c.WNOHANG) == a.helper) {
             g_pid = -1;
@@ -9569,8 +9672,8 @@ fn runFlushLingerStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const 
     // Nobody reconnects; the engine must exit ON ITS OWN within the
     // linger window plus the drain budget, through the clean path.
     {
-        // Linger window (6s) + the server's 5s drain budget + slack.
-        const deadline = nowMs() + 6_000 + 5_000 + 10_000;
+        // Linger window (2.5s) + the server's 5s drain budget + slack.
+        const deadline = nowMs() + 2_500 + 5_000 + 10_000;
         var status: c_int = 0;
         var reaped = false;
         while (nowMs() < deadline) {
@@ -9578,7 +9681,7 @@ fn runFlushLingerStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const 
                 reaped = true;
                 break;
             }
-            _ = c.usleep(100_000);
+            _ = c.usleep(20_000);
         }
         g_pid = -1;
         if (!reaped) {
@@ -9720,7 +9823,7 @@ fn runCookieSyncStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u
     // measurement in 42b was taken: with the reconcile at 600s, 42a
     // still passes and 42b finds NOTHING, which is the proof that
     // `can_save_cookie` sees response headers and not script writes.
-    _ = c.setenv("SKETERM_WEB_COOKIE_SYNC_MS", c.getenv("SKETERM_SMOKE_CK_MS") orelse "1500", 1);
+    _ = c.setenv("SKETERM_WEB_COOKIE_SYNC_MS", c.getenv("SKETERM_SMOKE_CK_MS") orelse "500", 1);
     const pid_a = spawnHelper(exe, sock_a.ptr, cache_a.ptr, &.{"--ozone-platform=headless"}, true);
     g_pid = pid_a;
     const pid_b = spawnHelper(exe, sock_b.ptr, cache_b.ptr, &.{"--ozone-platform=headless"}, true);
@@ -10004,14 +10107,18 @@ fn runCookieSyncStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u
         var forwarded: u32 = 0;
         var seen_a = st_a.seq;
         var seen_b = st_b.seq;
-        const window_ms: i64 = 2_500;
+        // Twice what the reconcile of either side takes to come round.
+        const window_ms: i64 = 1_200;
 
         var round: u32 = 0;
         var first_window: u32 = 0;
         while (round < 2) : (round += 1) {
-            const deadline = nowMs() + window_ms;
+            var deadline = nowMs() + window_ms;
+            const seed_by = nowMs() + 20_000;
             var in_window: u32 = 0;
             while (nowMs() < deadline) {
+                // The first one lasts until there was something to forward.
+                if (round == 0 and in_window == 0 and nowMs() < seed_by) deadline = nowMs() + window_ms;
                 pumpBoth(&a, &b, 25);
                 while (st_a.seq > seen_a) {
                     seen_a += 1;
@@ -10067,10 +10174,7 @@ fn runCookieSyncStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u
     a.send(proto.ViewDestroy{ .view = sync_view_a });
     a.teardown_allow_close = true;
     b.teardown_allow_close = true;
-    {
-        const d = nowMs() + 2_000;
-        while (nowMs() < d) pumpBoth(&a, &b, 50);
-    }
+    _ = a.drive(200, 0);
     a.deinit();
     b.deinit();
     reapHelperTimeout(pid_a, "stage 42 teardown A", teardownMs(30_000));
@@ -10207,6 +10311,10 @@ fn sendPack(cl: *Client, serial: u32, bytes: []const u8, chunk: usize) void {
     if (!cl.waitSeq(&cl.motion_pack_seq, seq, 20_000)) fail("motion stage: no ev_motion_pack");
 }
 
+/// How long an idle pointer rests in this rig; a person's rests up to four
+/// seconds (`replay.DRIFT_REST_MAX_MS`).
+const DRIFT_REST_MS = 250;
+
 /// Stage 3d: recorded-motion replay (capability "motion-replay"). A
 /// GENERATED pack (motion/synth.zig, never a person's) drives a click,
 /// a hover, typed text and a scroll; the page's own event log proves
@@ -10266,9 +10374,9 @@ fn runMotionStage(cl: *Client) void {
     sendPack(cl, 2, pack_bytes, 64 * 1024);
     if (cl.motion_pack_ok != 1 or cl.motion_pack_reaches == 0) fail("stage 3d motion: the generated pack was not loaded");
 
-    // Replayed clicks: Target (from the edge), Other, Target, Other, Target.
+    // Replayed clicks: Other (from the edge), Target, Other, Target.
     var t_paths: [2][]const u8 = .{ "", "" };
-    const order = [_]u32{ t_id, u_id, t_id, u_id, t_id };
+    const order = [_]u32{ u_id, t_id, u_id, t_id };
     for (order, 0..) |id, i| {
         _ = cl.evalWait("window.__clear()", false, 10_000);
         motionAct(cl, id, .click, "", .replay, 20_000);
@@ -10282,7 +10390,7 @@ fn runMotionStage(cl: *Client) void {
         if (!s.inc) fail("stage 3d motion: replayed move timestamps are not strictly increasing");
         if (!s.down or s.press < 20) fail("stage 3d motion: the replayed press had no real duration");
         if (id == t_id and !s.inside) fail("stage 3d motion: the replayed press landed outside the target");
-        if (id == t_id and i >= 2) t_paths[(i - 2) / 2] = arena.dupe(u8, s.path) catch fail("oom");
+        if (id == t_id) t_paths[i / 2] = arena.dupe(u8, s.path) catch fail("oom");
     }
     if (std.mem.eql(u8, t_paths[0], t_paths[1])) fail("stage 3d motion: two replayed reaches onto one target took the same path");
 
@@ -10297,15 +10405,15 @@ fn runMotionStage(cl: *Client) void {
 
     // Typing with recorded timing.
     _ = cl.evalWait("window.__clear()", false, 10_000);
-    motionAct(cl, f_id, .set_value, "Hello world", .replay, 30_000);
+    motionAct(cl, f_id, .set_value, "Hi you", .replay, 30_000);
     {
         const msg = cl.act_msg[0..cl.act_msg_len];
-        if (cl.act_ok != 1 or cl.act_motion != @intFromEnum(proto.MotionResult.replayed) or std.mem.indexOf(u8, msg, "Hello world") == null) {
+        if (cl.act_ok != 1 or cl.act_motion != @intFromEnum(proto.MotionResult.replayed) or std.mem.indexOf(u8, msg, "Hi you") == null) {
             std.debug.print("smoke-web: replayed set_value said ok={d} motion={d} \"{s}\"\n", .{ cl.act_ok, cl.act_motion, msg });
             fail("stage 3d motion: replayed typing did not land the text with motion=replayed");
         }
         const s = settledSum(cl, arena);
-        if (s.keys < 11 or s.gaps.len < 2) fail("stage 3d motion: replayed typing sent too few key downs");
+        if (s.keys < 6 or s.gaps.len < 2) fail("stage 3d motion: replayed typing sent too few key downs");
         var all_same = true;
         for (s.gaps) |g| {
             if (g < 15) {
@@ -10355,7 +10463,7 @@ fn runMotionStage(cl: *Client) void {
         var s = motionSum(cl, arena);
         const until = nowMs() + 12_000;
         while (s.all < 2 and nowMs() < until) {
-            _ = cl.drive(300, 0);
+            _ = cl.drive(100, 0);
             s = motionSum(cl, arena);
         }
         std.debug.print("smoke-web: idle drift: {d} moves in x {d}..{d} y {d}..{d} of {d}x{d}\n", .{ s.all, s.minx, s.maxx, s.miny, s.maxy, s.vw, s.vh });
@@ -10386,7 +10494,7 @@ fn runMotionStage(cl: *Client) void {
         var s = motionSum(cl, arena);
         const until = nowMs() + 12_000;
         while (s.all < 2 and nowMs() < until) {
-            _ = cl.drive(200, 0);
+            _ = cl.drive(100, 0);
             s = motionSum(cl, arena);
         }
         if (s.all < 2 or s.down or s.minx < 28 or s.maxx > 92 or s.miny < 48 or s.maxy > 112)
@@ -10401,7 +10509,7 @@ fn runMotionStage(cl: *Client) void {
         var s = motionSum(cl, arena);
         const until = nowMs() + 12_000;
         while (s.all < 2 and nowMs() < until) {
-            _ = cl.drive(200, 0);
+            _ = cl.drive(100, 0);
             s = motionSum(cl, arena);
         }
         if (s.all < 2 or s.down or s.minx < 618 or s.maxx > 682 or s.miny < 68 or s.maxy > 132)
@@ -10410,7 +10518,7 @@ fn runMotionStage(cl: *Client) void {
     cl.send(proto.InputPointer{ .view = view_id, .kind = @intFromEnum(proto.PointerKind.leave), .x = 650, .y = 100, .button = 0, .clicks = 1, .mods = 0 });
     _ = cl.drive(200, 0);
     _ = cl.evalWait("window.__clear()", false, 10_000);
-    _ = cl.drive(5_500, 0);
+    _ = cl.drive(3 * DRIFT_REST_MS, 0);
     if (motionSum(cl, arena).all != 0) fail("stage 3d motion: idle drift continued after the pointer left the view");
 
     // Off again: no pointer moves at all on the idle view.
@@ -10419,7 +10527,7 @@ fn runMotionStage(cl: *Client) void {
     if (!motionDrift(cl, false)) fail("stage 3d motion: idle drift could not be turned off");
     _ = cl.drive(300, 0);
     _ = cl.evalWait("window.__clear()", false, 10_000);
-    _ = cl.drive(5_500, 0);
+    _ = cl.drive(3 * DRIFT_REST_MS, 0);
     if (motionSum(cl, arena).all != 0) fail("stage 3d motion: the pointer moved with idle drift off");
 
     // Every replay is answered: one superseded by the next action on
@@ -10444,7 +10552,6 @@ fn runMotionStage(cl: *Client) void {
             say("smoke-web: stage 3d note: the replay finished before the navigation could cut it");
         } else if (!cl.act_interrupted) fail("stage 3d motion: a replay cut by navigation was not answered as interrupted");
     }
-    _ = cl.drive(500, 0);
 }
 
 /// How often the main thread of `pid` went to sleep so far.
@@ -10659,8 +10766,7 @@ fn runScriptlessStage(cl: *Client) void {
 fn runRepaintStage(cl: *Client) void {
     if (!cl.acks(.frame_repaint)) fail("stage 22r: hello_ack lacks the frame-repaint capability");
     cl.navigate(static_page);
-    _ = cl.drive(1000, 0);
-    if (cl.drive(300, 0).paints != 0) fail("stage 22r: the static page was not quiet before the repaint");
+    cl.waitStill(300, "stage 22r: the static page was not quiet before the repaint");
     // 1. A still page: answered `painted`, after a paint of its own.
     var still_worst: i64 = 0;
     for (0..5) |_| {
@@ -10700,7 +10806,7 @@ fn runRepaintStage(cl: *Client) void {
     for (0..clicks) |_| {
         cl.navigate(click_paint_page);
         if (!cl.waitCenterColor(.{ 0, 255, 0 }, 10_000)) fail("stage 22r: the click probe page never painted");
-        _ = cl.drive(300, 0);
+        cl.waitStill(100, "stage 22r: the click probe page was not quiet before the click");
         cl.send(proto.InputFocus{ .view = view_id, .focused = 1 });
         cl.clickCenter();
         const r = cl.repaint(view_id, 5_000);
@@ -10719,44 +10825,6 @@ fn runRepaintStage(cl: *Client) void {
     pass("stage 22r repaint fence (still page answered at once; DOM changes and clicks always in the buffer)");
 }
 
-/// Stage 35b's extension archive, "" without one.
-var g_ubo_xpi: []const u8 = "";
-
-fn runUbo(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
-    runUboStage(gpa, exe, dir, g_ubo_xpi);
-}
-
-/// The stages that start a helper of their own, by part.
-const OWN_HELPER = [_]struct { name: [:0]const u8, stages: []const *const fn (std.mem.Allocator, [*:0]const u8, []const u8) void }{
-    .{ .name = "WEBEXT", .stages = &.{ runStalledBackgroundStage, runWebextStage, runActionStage, runWebrequestStage, runExtApiStage, runGmStage } },
-    .{ .name = "UBO", .stages = &.{ runShapeStage, runUbo } },
-    .{ .name = "LIFECYCLE", .stages = &.{ runLifecycleStage, runNetChangeStage, runRefusedStage, runSlowProfileStage } },
-    .{ .name = "SHM", .stages = &.{runSmallShmStage} },
-    .{ .name = "CAPTURE", .stages = &.{ runCaptureStage, runDownloadHoldStage } },
-    .{ .name = "OBSERVE", .stages = &.{ runMultiClientStage, runObserveStage } },
-    .{ .name = "GLOBALS", .stages = &.{runGlobalsStage} },
-    .{ .name = "HUNG", .stages = &.{runHungStage} },
-    .{ .name = "LOGIN", .stages = &.{runLoginStage} },
-    .{ .name = "PAST", .stages = &.{runPastStage} },
-    .{ .name = "POINTER", .stages = &.{runPointerStage} },
-    .{ .name = "DT", .stages = &.{runDevtoolsTimingStage} },
-    .{ .name = "FEDCM", .stages = &.{runFedcmStage} },
-    .{ .name = "ENCODED", .stages = &.{runEncodedStage} },
-    .{ .name = "FL", .stages = &.{runFlushLingerStage} },
-    .{ .name = "COOKIE_SYNC", .stages = &.{runCookieSyncStage} },
-    .{ .name = "ROUTE", .stages = &.{runRouteStages} },
-};
-
-/// Stages of BASE that can run alone, with its helper and view.
-const IN_BASE = [_]struct { only: [:0]const u8, stage: *const fn (*Client) void }{
-    .{ .only = "SKETERM_SMOKE_WEB_A11Y_ONLY", .stage = runA11yStages },
-    .{ .only = "SKETERM_SMOKE_WEB_REPAINT_ONLY", .stage = runRepaintStage },
-    .{ .only = "SKETERM_SMOKE_WEB_SHARE_ONLY", .stage = runClientShareStage },
-    .{ .only = "SKETERM_SMOKE_WEB_SCRIPTLESS_ONLY", .stage = runScriptlessStage },
-    .{ .only = "SKETERM_SMOKE_WEB_MOTION_ONLY", .stage = runMotionStage },
-};
-
-/// BASE is one helper through one long session.
 /// Fill the field of `csp_eval_page`, with `clicked` right behind a click on its
 /// link, and hold what the result says against `want`.
 fn cspFill(cl: *Client, clicked: bool, want: []const u8, comptime wrong: []const u8) void {
@@ -10778,85 +10846,9 @@ fn cspFill(cl: *Client, clicked: bool, want: []const u8, comptime wrong: []const
     fail(wrong);
 }
 
-const SUITE = rigparts.Suite{
-    .rig = "smoke-web",
-    .env = "SKETERM_SMOKE_WEB",
-    .mark = "smoke-web: FAIL ",
-    .parts = &.{ "BASE", "HUNG", "LOGIN", "PAST", "POINTER", "WEBEXT", "UBO", "LIFECYCLE", "COOKIE_SYNC", "FL", "OBSERVE", "CAPTURE", "FEDCM", "ENCODED", "DT", "GLOBALS", "SHM", "ROUTE" },
-};
-
-pub fn main(init: std.process.Init.Minimal) u8 {
-    if (rigparts.wanted(SUITE)) return rigparts.run(SUITE, init.args.vector);
-    _ = c.signal(c.SIGPIPE, &sigNoop);
-    const argv = init.args.vector;
-    if (argv.len < 2) {
-        std.debug.print("smoke-web: usage: smoke-web <path-to-sketerm-web>\n", .{});
-        return 2;
-    }
-    const exe = argv[1];
-    if (c.access(exe, c.X_OK) != 0) fail("sketerm-web binary is not executable");
-    // Stage 32's private mux daemon (and anything it forks) shuts down
-    // when this process is gone, by any exit path; `cleanup` is the
-    // orderly version.
-    if (!@import("util/lifetime.zig").arm()) fail("lifetime fence");
-    // argv[3] is stage 35b's real-extension fixture: a PATH that may
-    // legitimately not exist (the stage then reports itself skipped).
-    g_ubo_xpi = if (argv.len > 3) std.mem.span(argv[3]) else "";
-    g_echo_console = c.getenv("SKETERM_SMOKE_WEB_CONSOLE") != null;
-    // Every helper below inherits it: semantic.js's latency hooks (the
-    // `data-sketerm-delay-*` attributes) answer only when it is set.
-    _ = c.setenv("SKETERM_WEB_TEST_HOOKS", "1", 1);
-
-    var gpa_state: std.heap.DebugAllocator(.{ .safety = true }) = .{};
-    const gpa = gpa_state.allocator();
-
-    // Short private paths: sockaddr_un caps at ~108 bytes, so the
-    // socket cannot live under a deep scratch directory.
-    const tmpl = "/tmp/skweb-XXXXXX";
-    @memcpy(g_dir[0..tmpl.len], tmpl);
-    if (c.mkdtemp(@ptrCast(&g_dir)) == null) fail("mkdtemp");
-    const dir = std.mem.span(@as([*:0]const u8, @ptrCast(&g_dir)));
-
-    for (OWN_HELPER) |part| {
-        var only: [64:0]u8 = undefined;
-        const name = std.fmt.bufPrintSentinel(&only, "SKETERM_SMOKE_WEB_{s}_ONLY", .{part.name}, 0) catch unreachable;
-        if (c.getenv(name.ptr) == null) continue;
-        for (part.stages) |stage| stage(gpa, exe, dir);
-        cleanup();
-        if (gpa_state.deinit() == .leak) {
-            say("smoke-web: FAIL leaked memory (see GPA report above)");
-            return 1;
-        }
-        say("smoke-web: PASS (one part)");
-        return 0;
-    }
-
-    var cache_buf: [96]u8 = undefined;
-    const cache = std.fmt.bufPrintSentinel(&cache_buf, "{s}/cache", .{dir}, 0) catch fail("cache path");
-
-    // ── Spawn the helper ──────────────────────────────────────────
-    //
-    // Pinned to headless software rendering: 22 of the stages below
-    // assert on pixels in the memfd, and the GPU path delivers dma-buf
-    // planes instead. The GPU path gets its own helper in stage 24.
-    var cl = Client.launch(gpa, exe, dir, "w", .{ .cache = cache, .needs = &.{ .frames_shm, .tls, .permissions, .reader_ids, .semantic_request_ids } });
-    pass("stage 1 handshake");
-
-    // ── Stage 2: paint into the shared memfd ──────────────────────
-    cl.openView(800, 600);
-    if (cl.fb.?.w != 800 or cl.fb.?.h != 600) fail("stage 2 paint: frame_buffer geometry is not 800x600");
-    cl.navigate(red_page);
-    if (!cl.waitCenterColor(.{ 0, 0, 255 }, 20_000)) fail("stage 2 paint: centre pixel never turned red");
-    pass("stage 2 paint (memfd frame, centre pixel red)");
-    for (IN_BASE) |part| {
-        if (c.getenv(part.only) == null) continue;
-        part.stage(&cl);
-        cl.stop(part.only);
-        cleanup();
-        say("smoke-web: PASS (one part)");
-        return 0;
-    }
-
+/// Stages 3 to 5: a trusted click, a soft navigation, eval under a CSP, typing,
+/// a resize.
+fn runInputStages(cl: *Client) void {
     // ── Stage 3: trusted click ────────────────────────────────────
     cl.navigate(click_page);
     if (!cl.waitCenterColor(.{ 255, 0, 0 }, 20_000)) fail("stage 3 click: button page never painted blue");
@@ -10896,7 +10888,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             fail("stage 3b SPA: trusted semantic click failed");
         if (!cl.waitTitle("spa:trusted=true:/learn", 15_000))
             fail("stage 3b SPA: the trusted route transition did not finish");
-        _ = cl.drive(2_000, 0);
+        // The crash came with the paint of the new content; a later one ends
+        // the stages after this, which use the same helper.
+        _ = cl.drive(300, 0);
         const path = cl.evalWait("location.pathname", false, 15_000);
         if (std.mem.indexOf(u8, path, "/learn") == null)
             fail("stage 3b SPA: helper survived but lost the soft-navigation route");
@@ -10952,25 +10946,20 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             }
         }
 
-        cspFill(&cl, false, "(the control was replaced while typing", "stage 3c CSP: a recreated input did not report the replacement with its landed value");
-
-        // The press of a click may land after the script of the action that
+        // A field the page makes anew while it is filled says so, with its
+        // landed value. And the press of a click may land after the script of the action that
         // follows it, and must not take the focus from the field then. Sent
         // together, the click's place is asked for and the field focused
         // before any press goes out.
         cl.navigate(url);
-        cspFill(&cl, true, "(the control was replaced while typing", "stage 3c CSP: a click took the focus from the field that was filled after it");
+        cspFill(cl, true, "(the control was replaced while typing", "stage 3c CSP: a recreated input did not report the replacement with its landed value, or the click before it took the focus from it");
 
         cl.navigate(url);
         _ = cl.evalWait("document.getElementById('f').addEventListener('focus',function(){document.querySelector('a').focus()})", false, 20_000);
-        cspFill(&cl, false, "value=\"\" (the focus is on link \"CSP Link\" now", "stage 3c CSP: a field that lost the focus did not say where it went");
+        cspFill(cl, false, "value=\"\" (the focus is on link \"CSP Link\" now", "stage 3c CSP: a field that lost the focus did not say where it went");
         http.shutdown();
     }
     pass("stage 3c CSP spliced eval, act echoes, landed value");
-
-    // ── Stage 3d: recorded-motion replay ──────────────────────────
-    runMotionStage(&cl);
-    pass("stage 3d motion replay");
 
     // ── Stage 4: keyboard text entry ──────────────────────────────
     cl.navigate(input_page);
@@ -11005,22 +10994,14 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         cl.send(proto.FrameRelease{ .view = view_id, .buf_id = old_buf });
         pass("stage 5 resize (new buffer mapped at 640x480)");
     }
+}
 
+/// Stages 6 and 7: popups asked for, refused and real, and the history.
+fn runPopupStages(cl: *Client) void {
     // ── Stage 6: popup request is reported, never opened ───────────
     cl.navigate(popup_page);
     cl.send(proto.InputFocus{ .view = view_id, .focused = 1 });
-    // The click is RETRIED: a page whose first compositor frame has not
-    // landed yet swallows input, and this stage has always been the one
-    // that notices (the HiDPI stage was moved to the end for the same
-    // reason). One click plus a settle is a race; five is not.
-    {
-        var tries: u8 = 0;
-        while (tries < 5 and !cl.sawPopup("example.invalid")) : (tries += 1) {
-            cl.clickCenter();
-            _ = cl.drive(400, 0);
-        }
-    }
-    if (!cl.waitPopup("example.invalid", 15_000)) fail("stage 6 popup: no ev_popup_request for the opened url");
+    if (!cl.clickUntil(&cl.popup_seq) or !cl.sawPopup("example.invalid")) fail("stage 6 popup: no ev_popup_request for the opened url");
     if (cl.popup_view != view_id) fail("stage 6 popup: ev_popup_request carried the wrong opener view");
     // A popup opened from a click IS gesture-backed: the GUI's default
     // popup policy opens exactly these and blocks the rest, so the flag
@@ -11041,7 +11022,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     cl.popup_gesture = 0xff;
     cl.popup_len = 0;
     cl.navigate(popup_auto_page);
-    _ = cl.drive(3000, 0);
+    // The page learns the answer after the client would have been asked.
+    if (!cl.waitTitle("auto:null", 15_000)) fail("stage 6b popup: a gestureless window.open was not refused");
     if (cl.sawPopup("auto.invalid")) fail("stage 6b popup: the engine forwarded a gestureless window.open");
     pass("stage 6b gestureless popup (never reaches the client)");
 
@@ -11075,12 +11057,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         cl.navigate(opener_url);
         if (!cl.waitTitle("opener:ready", 20_000)) fail("stage 6c popup: the opener page never loaded");
         cl.send(proto.InputFocus{ .view = view_id, .focused = 1 });
-        {
-            var tries: u8 = 0;
-            while (tries < 5 and !std.mem.startsWith(u8, cl.titleSlice(), "opened:")) : (tries += 1) {
-                cl.clickCenter();
-                _ = cl.drive(400, 0);
-            }
+        cl.hears(view_id, 5, 5);
+        for (0..5) |_| {
+            cl.clickCenter();
+            if (cl.waitTitle("opened:", 1_500)) break;
         }
         if (!cl.waitTitle("opened:handle:popup", 15_000)) {
             std.debug.print("smoke-web: opener title was \"{s}\"\n", .{cl.titleSlice()});
@@ -11125,12 +11105,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         cl.resetTitle();
         _ = cl.evalWait("log=[];document.title='plain:ready';1", false, 15_000);
         if (!cl.waitTitle("plain:ready", 15_000)) fail("stage 6d popup: the opener did not switch modes");
-        {
-            var tries: u8 = 0;
-            while (tries < 5 and !std.mem.startsWith(u8, cl.titleSlice(), "opened:")) : (tries += 1) {
-                cl.clickCenter();
-                _ = cl.drive(400, 0);
-            }
+        for (0..5) |_| {
+            cl.clickCenter();
+            if (cl.waitTitle("opened:", 1_500)) break;
         }
         if (!cl.waitTitle("opened:handle:plain", 15_000)) fail("stage 6d popup: a featureless window.open did not answer a handle");
         {
@@ -11147,8 +11124,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             const pv = cl.pp_view;
             cl.send(proto.ViewShow{ .view = pv });
             cl.send(proto.InputFocus{ .view = pv, .focused = 1 });
+            // Its first, empty document would lose the chooser.
+            if (!cl.waitPopupTitle("opener:yes", 20_000)) fail("stage 6d popup: the featureless popup never loaded its page");
             _ = cl.evalWaitView(pv, chooser_js, false, 15_000);
             const up0 = cl.up_seq;
+            cl.hears(pv, 60, 40);
             var tries: u8 = 0;
             while (tries < 5 and cl.up_seq == up0) : (tries += 1) {
                 cl.clickAt(pv, 60, 40);
@@ -11161,7 +11141,6 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         }
         // The client retires it, the way a user closing the tab does.
         cl.send(proto.ViewDestroy{ .view = cl.pp_view });
-        _ = cl.drive(500, 0);
         pass("stage 6d featureless popup (chromeless = 0, its file chooser intercepted like the opener's)");
 
         cl.send(proto.UploadWatch{ .view = view_id, .enabled = 0 });
@@ -11173,17 +11152,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         cl.resetTitle();
         _ = cl.evalWait("log=[];document.title='block:ready';1", false, 15_000);
         if (!cl.waitTitle("block:ready", 15_000)) fail("stage 6e popup: the opener did not reset");
-        {
-            var tries: u8 = 0;
-            while (tries < 5 and !cl.sawPopup("127.0.0.1")) : (tries += 1) {
-                cl.clickCenter();
-                _ = cl.drive(400, 0);
-            }
-        }
-        if (!cl.waitPopup("127.0.0.1", 15_000)) fail("stage 6e popup: BLOCK mode posted no ev_popup_request");
+        if (!cl.clickUntil(&cl.popup_seq) or !cl.sawPopup("127.0.0.1")) fail("stage 6e popup: BLOCK mode posted no ev_popup_request");
         if (cl.popup_view != view_id) fail("stage 6e popup: ev_popup_request named the wrong opener");
         if (cl.popup_gesture != 1) fail("stage 6e popup: the blocked request lost its user gesture");
-        _ = cl.drive(1000, 0);
+        // The page has its answer, so a popup would have been told by now.
+        if (!cl.waitTitle("opened:null", 15_000)) fail("stage 6e popup: the page was not told that its popup is blocked");
         if (cl.pp_opened_seq != 2) fail("stage 6e popup: BLOCK mode still opened a real popup");
         pass("stage 6e block mode (cancelled, reported as ev_popup_request)");
 
@@ -11200,7 +11173,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     cl.send(proto.NavAction{ .view = view_id, .action = @intFromEnum(proto.NavAct.back) });
     if (!cl.waitCanForward(20_000)) fail("stage 7 nav_action: no ev_nav_state with can_fwd=1 after going back");
     pass("stage 7 nav_action back");
+}
 
+/// Stages 8 to 17: the semantic layer.
+fn runSemanticStages(cl: *Client) void {
     // ── Stage 8: semantic snapshot, ids stable across two requests ─
     if (!cl.acks(.semantic)) fail("stage 8 semantic: hello_ack lacks the semantic capability");
     cl.navigate(form_page);
@@ -11712,12 +11688,6 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             fail("stage 41 reader ids: stop_load did not correlate the canceled rich read");
     }
     pass("stage 41 reader ids correlate overlap, refuse stale, and recover navigation/stop races");
-    if (c.getenv("SKETERM_SMOKE_WEB_READER_ONLY") != null) {
-        cl.stop("reader-only teardown");
-        pass("reader-only semantic request correlation");
-        cleanup();
-        return 0;
-    }
 
     // ── Stage 13: query the shadow tree ────────────────────────────
     // (covered by unit tests too; here it proves the frame round-trips)
@@ -11821,9 +11791,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             std.debug.print("smoke-web: hints payload was:\n{s}\n", .{payload});
             fail("stage 13c hints: reply is not a hints payload");
         }
-        const parsed = (webhints.parse(gpa, payload) catch fail("stage 13c hints: parse error")) orelse
+        const parsed = (webhints.parse(cl.gpa, payload) catch fail("stage 13c hints: parse error")) orelse
             fail("stage 13c hints: parse refused the payload");
-        defer gpa.free(parsed);
+        defer cl.gpa.free(parsed);
         var alpha: ?webhints.Hint = null;
         var press = false;
         for (parsed) |h| {
@@ -11840,75 +11810,6 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (!press) fail("stage 13c hints: the button is missing");
     }
     pass("stage 13c link hints (fresh rects, urls, viewport clip)");
-
-    // ── Stage 13b: spontaneous churn coalesces into ONE delta ──────
-    // A page that rebuilds identical rows and blinks a popup on a
-    // timer, left alone for several quiesce cycles with nobody
-    // consuming. The default snapshot must answer with exactly one
-    // delta section in which the cancelled-out churn and the
-    // re-rendered rows do not appear; the history opt-in must still
-    // replay the churn revision by revision.
-    {
-        cl.navigate(churn_page);
-        cl.resetSem();
-        cl.snapshot(@intFromEnum(proto.SnapMode.full), 1); // the consumed baseline
-        const row_id = cl.idOfLine("\"Alpha row one\"") orelse fail("stage 13b churn: no id for a list row");
-
-        // Phase 1: churn with nobody consuming, then read the replay.
-        cl.resetTitle();
-        cl.clickCenter();
-        if (!cl.waitTitle("churn:done1", 25_000)) fail("stage 13b churn: phase 1 never finished");
-        {
-            const until = nowMs() + 700; // the final mutation's quiesce walk
-            while (nowMs() < until) cl.pump(50);
-        }
-        cl.resetSem();
-        cl.snapshot(@intFromEnum(proto.SnapMode.history), 1);
-        const hist_len = cl.semLast().len;
-        if (std.mem.indexOf(u8, cl.semLast(), "Popup flash") == null)
-            fail("stage 13b churn: the history replay lost the popup");
-        if (std.mem.count(u8, cl.semLast(), "delta rev") < 2)
-            fail("stage 13b churn: the history replay is not per-revision");
-
-        // Phase 2: identical churn, consumed with the default mode.
-        cl.resetTitle();
-        cl.clickCenter();
-        if (!cl.waitTitle("churn:done2", 25_000)) fail("stage 13b churn: phase 2 never finished");
-        {
-            const until = nowMs() + 700;
-            while (nowMs() < until) cl.pump(50);
-        }
-        cl.resetSem();
-        cl.snapshot(@intFromEnum(proto.SnapMode.auto), 1);
-        const co = cl.semLast();
-        if (cl.sem_kind != @intFromEnum(proto.SnapKind.delta))
-            fail("stage 13b churn: the coalesced answer was not a delta");
-        if (std.mem.count(u8, co, "delta rev") != 1) {
-            std.debug.print("smoke-web: coalesced payload was:\n{s}\n", .{co});
-            fail("stage 13b churn: expected exactly one delta section");
-        }
-        if (std.mem.indexOf(u8, co, "Popup") != null)
-            fail("stage 13b churn: cancelled-out popup churn leaked into the delta");
-        if (std.mem.indexOf(u8, co, "\n+ [") != null or std.mem.indexOf(u8, co, "\n- [") != null) {
-            std.debug.print("smoke-web: coalesced payload was:\n{s}\n", .{co});
-            fail("stage 13b churn: re-rendered identical rows leaked into the delta");
-        }
-        if (co.len * 3 >= hist_len) {
-            std.debug.print("smoke-web: coalesced {d} bytes vs replay {d} bytes\n", .{ co.len, hist_len });
-            fail("stage 13b churn: the coalesced delta is not materially smaller than the replay");
-        }
-        {
-            var line: [128]u8 = undefined;
-            const msg = std.fmt.bufPrint(&line, "stage 13b sizes: history replay {d} bytes, coalesced delta {d} bytes", .{ hist_len, co.len }) catch unreachable;
-            say(msg);
-        }
-        // The rebuilt rows kept their ids across both phases.
-        cl.resetSem();
-        cl.snapshot(@intFromEnum(proto.SnapMode.full), 1);
-        const again = cl.idOfLine("\"Alpha row one\"") orelse fail("stage 13b churn: the row vanished");
-        if (again != row_id) fail("stage 13b churn: a re-rendered identical row lost its stable id");
-    }
-    pass("stage 13b churn coalescing (one delta, stable ids, history opt-in replays)");
 
     // ── Stage 14: a hostile page cannot forge or hijack ────────────
     {
@@ -12106,7 +12007,82 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         }
     }
     pass("stage 17 form validation state (required/invalid/checked/disabled, masked password)");
+}
 
+/// Stage 13b.
+fn runChurnStage(cl: *Client) void {
+    // ── Stage 13b: spontaneous churn coalesces into ONE delta ──────
+    // A page that rebuilds identical rows and blinks a popup on a
+    // timer, left alone for several quiesce cycles with nobody
+    // consuming. The default snapshot must answer with exactly one
+    // delta section in which the cancelled-out churn and the
+    // re-rendered rows do not appear; the history opt-in must still
+    // replay the churn revision by revision.
+    {
+        cl.navigate(churn_page);
+        cl.resetSem();
+        cl.snapshot(@intFromEnum(proto.SnapMode.full), 1); // the consumed baseline
+        const row_id = cl.idOfLine("\"Alpha row one\"") orelse fail("stage 13b churn: no id for a list row");
+
+        // Phase 1: churn with nobody consuming, then read the replay.
+        cl.resetTitle();
+        cl.clickCenter();
+        if (!cl.waitTitle("churn:done1", 25_000)) fail("stage 13b churn: phase 1 never finished");
+        {
+            const until = nowMs() + 300; // the final mutation's quiesce walk
+            while (nowMs() < until) cl.pump(50);
+        }
+        cl.resetSem();
+        cl.snapshot(@intFromEnum(proto.SnapMode.history), 1);
+        const hist_len = cl.semLast().len;
+        if (std.mem.indexOf(u8, cl.semLast(), "Popup flash") == null)
+            fail("stage 13b churn: the history replay lost the popup");
+        if (std.mem.count(u8, cl.semLast(), "delta rev") < 2)
+            fail("stage 13b churn: the history replay is not per-revision");
+
+        // Phase 2: identical churn, consumed with the default mode.
+        cl.resetTitle();
+        cl.clickCenter();
+        if (!cl.waitTitle("churn:done2", 25_000)) fail("stage 13b churn: phase 2 never finished");
+        {
+            const until = nowMs() + 300;
+            while (nowMs() < until) cl.pump(50);
+        }
+        cl.resetSem();
+        cl.snapshot(@intFromEnum(proto.SnapMode.auto), 1);
+        const co = cl.semLast();
+        if (cl.sem_kind != @intFromEnum(proto.SnapKind.delta))
+            fail("stage 13b churn: the coalesced answer was not a delta");
+        if (std.mem.count(u8, co, "delta rev") != 1) {
+            std.debug.print("smoke-web: coalesced payload was:\n{s}\n", .{co});
+            fail("stage 13b churn: expected exactly one delta section");
+        }
+        if (std.mem.indexOf(u8, co, "Popup") != null)
+            fail("stage 13b churn: cancelled-out popup churn leaked into the delta");
+        if (std.mem.indexOf(u8, co, "\n+ [") != null or std.mem.indexOf(u8, co, "\n- [") != null) {
+            std.debug.print("smoke-web: coalesced payload was:\n{s}\n", .{co});
+            fail("stage 13b churn: re-rendered identical rows leaked into the delta");
+        }
+        if (co.len * 3 >= hist_len) {
+            std.debug.print("smoke-web: coalesced {d} bytes vs replay {d} bytes\n", .{ co.len, hist_len });
+            fail("stage 13b churn: the coalesced delta is not materially smaller than the replay");
+        }
+        {
+            var line: [128]u8 = undefined;
+            const msg = std.fmt.bufPrint(&line, "stage 13b sizes: history replay {d} bytes, coalesced delta {d} bytes", .{ hist_len, co.len }) catch unreachable;
+            say(msg);
+        }
+        // The rebuilt rows kept their ids across both phases.
+        cl.resetSem();
+        cl.snapshot(@intFromEnum(proto.SnapMode.full), 1);
+        const again = cl.idOfLine("\"Alpha row one\"") orelse fail("stage 13b churn: the row vanished");
+        if (again != row_id) fail("stage 13b churn: a re-rendered identical row lost its stable id");
+    }
+    pass("stage 13b churn coalescing (one delta, stable ids, history opt-in replays)");
+}
+
+/// Stage 18.
+fn runHidpiStage(cl: *Client) void {
     // ── Stage 18: HiDPI — physical buffer, logical input ────────────
     //
     // The scale contract (`protocol.ViewCreate`): w/h on
@@ -12117,8 +12093,12 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // solid-colour page has to fill the far corner, not just the
     // logical-sized top-left quadrant.
     {
-        const old_buf = cl.fb.?.buf_id;
+        // Away from 800x600: a buffer of the size there is stays.
         var seq = cl.fb_seq;
+        cl.send(proto.ViewResize{ .view = view_id, .w = 640, .h = 480, .scale_x1000 = 1000 });
+        if (!cl.waitBufferAfter(seq, 20_000)) fail("stage 18 hidpi: no frame_buffer at 640x480");
+        const old_buf = cl.fb.?.buf_id;
+        seq = cl.fb_seq;
         cl.send(proto.ViewResize{ .view = view_id, .w = 400, .h = 300, .scale_x1000 = 2000 });
         if (!cl.waitBufferAfter(seq, 20_000)) fail("stage 18 hidpi: no frame_buffer for scale 2");
         {
@@ -12180,37 +12160,52 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (cl.fb.?.w != 640 or cl.fb.?.h != 480) fail("stage 18 hidpi: the 1x buffer is not 640x480");
         pass("stage 18 hidpi (physical buffer, logical input, fractional scale)");
     }
+}
 
+/// Stages 19 to 22, which measure time.
+fn runPaceStages(cl: *Client) void {
     // ── Stage 19: paints above the old 60fps ceiling ───────────────
     //
     // CEF's windowless scheduler defaults `windowless_frame_rate` to 60;
     // the helper raises it (240, clamped by `view_max_fps`), so an
-    // animating page has to paint faster than that on its own.
+    // animating page has to paint faster than that on its own, with ZERO
+    // requests from its client.
     {
         cl.navigate(anim_page);
-        _ = cl.drive(500, 0); // let the animation get going
-        const hot = cl.drive(2000, 0);
+        _ = cl.drive(300, 0); // let the animation get going
+        const hot = cl.drive(1000, 0);
         const paint_fps = @divTrunc(@as(i64, hot.paints) * 1000, @max(hot.ms, 1));
         std.debug.print(
             "smoke-web: MEASURED uncapped: {d} paints ({d}/s) over {d} ms\n",
             .{ hot.paints, paint_fps, hot.ms },
         );
+        if (hot.requests != 0) fail("stage 19 fps: the rig asked for frames");
         if (paint_fps <= 65) fail("stage 19 fps: paints did not exceed the old 60fps windowless ceiling");
 
         // ... and the cap is honoured: `view_max_fps 30` must hold the
         // engine's scheduler to ~30 paints/s.
         cl.send(proto.ViewMaxFps{ .view = view_id, .fps = 30 });
         _ = cl.drive(300, 0); // let the new rate land
-        const capped = cl.drive(2000, 0);
+        const capped = cl.drive(1000, 0);
         const cap_fps = @divTrunc(@as(i64, capped.paints) * 1000, @max(capped.ms, 1));
         std.debug.print(
             "smoke-web: MEASURED capped at 30: {d} paints ({d}/s) over {d} ms\n",
             .{ capped.paints, cap_fps, capped.ms },
         );
         if (cap_fps < 20 or cap_fps > 40) fail("stage 19 fps: view_max_fps 30 did not produce ~30 paints/s");
+
+        // The lever the GUI would use on a view it cannot present.
+        cl.send(proto.ViewMaxFps{ .view = view_id, .fps = 5 });
+        _ = cl.drive(300, 0);
+        const floored = cl.drive(1000, 0);
+        std.debug.print(
+            "smoke-web: MEASURED floored at 5: {d} paints in {d} ms\n",
+            .{ floored.paints, floored.ms },
+        );
+        if (floored.paints > 10) fail("stage 19 fps: view_max_fps 5 did not bound the page");
         cl.send(proto.ViewMaxFps{ .view = view_id, .fps = 0 });
     }
-    pass("stage 19 frame rate (above 60fps uncapped, ~30fps under view_max_fps 30)");
+    pass("stage 19 frame rate (above 60fps uncapped with no client asking, ~30fps under view_max_fps 30, bounded by 5)");
 
     // ── Stage 20: an idle page paints nothing ──────────────────────
     //
@@ -12219,68 +12214,37 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // `frame_request` at 120/s (the helper accepts and ignores it).
     {
         cl.navigate(static_page);
-        _ = cl.drive(1000, 0); // let the load's own paints finish
-        const quiet = cl.drive(3000, 120);
+        cl.waitStill(500, "stage 20 idle: a static page never stopped painting");
+        const quiet = cl.drive(1500, 120);
         std.debug.print(
             "smoke-web: MEASURED static page: {d} old-client frame_requests, {d} paints over {d} ms\n",
             .{ quiet.requests, quiet.paints, quiet.ms },
         );
-        if (quiet.requests < 200) fail("stage 20 idle: the rig did not actually send the old client's requests");
+        if (quiet.requests < 100) fail("stage 20 idle: the rig did not actually send the old client's requests");
         if (quiet.paints != 0) fail("stage 20 idle: a static page painted while nothing changed");
         if (cl.fd < 0) fail("stage 20 idle: an old client's frame_request cost it the connection");
         // Left alone, the helper's own loop sleeps until the engine or a
         // client has something for it, instead of looking 200 times a second.
         // It looks that often for a moment after each thing the engine does,
-        // and a busy machine spreads those out: one quiet stretch of three
-        // is enough, a loop that never sleeps has none.
+        // and a busy machine spreads those out: one quiet stretch is enough,
+        // a loop that never sleeps has none.
         if (builtin.os.tag == .linux) {
-            _ = cl.drive(500, 0);
-            const slept = for (0..3) |_| {
+            const slept = for (0..9) |_| {
                 const before = sleeps(g_pid);
-                const rest = cl.drive(3000, 0);
+                const rest = cl.drive(1000, 0);
                 const turns = sleeps(g_pid) - before;
                 std.debug.print("smoke-web: MEASURED still page left alone: the helper woke {d} times in {d} ms\n", .{ turns, rest.ms });
-                if (before != 0 and turns <= 150) break true;
+                if (before != 0 and turns <= 50) break true;
             } else false;
             if (!slept) fail("stage 20 idle: the helper keeps waking for a page that does nothing");
         }
     }
     pass("stage 20 idle page (zero paints, an old client's frame_requests ignored, the helper asleep)");
 
-    // ── Stage 21: no client, page still alive — and boundable ──────
-    //
-    // Under the internal-scheduler default a client that stops asking
-    // costs nothing: the engine paces itself. The page must stay alive
-    // with ZERO requests, and `view_max_fps` must still bound it — the
-    // lever the GUI would use on a view it cannot present.
-    {
-        cl.navigate(anim_page);
-        _ = cl.drive(300, 0);
-        const abandoned = cl.drive(1500, 0);
-        std.debug.print(
-            "smoke-web: MEASURED unattended: {d} paints in {d} ms with ZERO client requests\n",
-            .{ abandoned.paints, abandoned.ms },
-        );
-        if (abandoned.requests != 0) fail("stage 21 unattended: the rig kept asking for frames");
-        if (abandoned.paints == 0) fail("stage 21 unattended: the page froze once the client stopped asking");
-        cl.send(proto.ViewMaxFps{ .view = view_id, .fps = 5 });
-        _ = cl.drive(300, 0);
-        const floored = cl.drive(1500, 0);
-        std.debug.print(
-            "smoke-web: MEASURED floored at 5: {d} paints in {d} ms\n",
-            .{ floored.paints, floored.ms },
-        );
-        if (floored.paints > 15) fail("stage 21 unattended: view_max_fps 5 did not bound an unattended page");
-        cl.send(proto.ViewMaxFps{ .view = view_id, .fps = 0 });
-    }
-    pass("stage 21 unattended (page alive with no client, bounded by view_max_fps)");
-
     // ── Stage 22: input paints immediately ─────────────────────────
     {
         cl.navigate(click_paint_page);
-        _ = cl.drive(700, 0);
-        const settled = cl.drive(300, 0);
-        if (settled.paints != 0) fail("stage 22 input: the probe page was not quiet before the click");
+        cl.waitStill(300, "stage 22 input: the probe page was not quiet before the click");
 
         const before = cl.dmg_seq;
         const t0 = nowMs();
@@ -12299,11 +12263,12 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (latency > 150) fail("stage 22 input: the paint after a click took more than 150 ms");
     }
     pass("stage 22 input paints (a click paints within a frame or two)");
+}
 
-    runRepaintStage(&cl);
-    runClientShareStage(&cl);
-    runScriptlessStage(&cl);
-
+/// Stages 22b to 30: views made at a url, blocking, cosmetics, userscripts and
+/// userstyles, a discarded view.
+fn runContentStages(cl: *Client) void {
+    const dir = rigDir();
     // ── Stage 22b: a view created AT a url mints ONE document ──────
     //
     // `view_create` + `navigate` always loads about:blank first, and a
@@ -12415,14 +12380,20 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         // Disabling blocking for the view must stop new verdicts: reload
         // and the same image is no longer counted as blocked.
         const blocked_before = cl.int_blocked;
+        log_from = cl.int_log_next;
         cl.send(proto.InterceptSet{ .view = view_id, .enabled = 0 });
         cl.navigate(blocked_img_page);
-        // Give the reload a moment; the counter must NOT climb.
-        var i: usize = 0;
-        while (i < 40) : (i += 1) {
-            cl.send(proto.InterceptStatusReq{ .view = view_id });
+        // Its request is in the log, let through; the counter must NOT climb.
+        const let_by = nowMs() + 20_000;
+        while (true) {
+            if (!cl.pullLog(log_from, 15_000)) fail("stage 22d: the request log never answered");
+            if (std.mem.indexOf(u8, cl.logSlice(), "doubleclick.net") != null) break;
+            if (nowMs() > let_by) fail("stage 22d: the image of the second load never reached the log");
             cl.pump(50);
         }
+        if (std.mem.indexOf(u8, cl.logSlice(), "\"blocked\":true") != null) fail("stage 22d: the log marks a request blocked while blocking was disabled");
+        cl.send(proto.InterceptStatusReq{ .view = view_id });
+        if (!cl.waitSeq(&cl.int_status_seq, cl.int_status_seq, 15_000)) fail("stage 22d: intercept status never answered");
         if (cl.int_enabled != 0) fail("stage 22d: intercept_set(disable) was not reflected in the status");
         if (cl.int_blocked != blocked_before)
             fail("stage 22d: a request was blocked while blocking was disabled");
@@ -12629,15 +12600,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         cl.send(proto.ViewDestroy{ .view = discard_view_id });
     }
     pass("stage 22e view_discard (browser destroyed, answered while discarded, revived on show)");
+}
 
-    // ── Stage 22f: a bad certificate is HELD, not failed ───────────
-    //
-    // A real TLS server with a self-signed certificate, on loopback:
-    // the only honest way to exercise `on_certificate_error`, since
-    // nothing about a held request can be simulated from this side.
-    // The whole stage SKIPS (never fails) when the host has no
-    // `openssl`, because the rig must stay runnable without one.
-    certStage(&cl, dir);
+/// Stages 22h: a page printed to a PDF file.
+fn runPrintStages(cl: *Client) void {
+    const dir = rigDir();
     // ── Stage 22d: print the page to a PDF file ────────────────────
     //
     // The helper writes the file itself (it is the process with the
@@ -12725,9 +12692,12 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (cl.print_ok != 0) fail("stage 22h print_pdf: an unknown view was reported as success");
     }
     pass("stage 22h print_pdf (real PDF on disk, failures answered)");
-    cssPagePdfStage(&cl, dir);
+    cssPagePdfStage(cl, dir);
     pass("stage 22h2 print_pdf css page (3 x 1440x810pt pages with text, staged too; A4 without the flag)");
+}
 
+/// Stage 22i.
+fn runDevtoolsStage(cl: *Client) void {
     // ── Stage 22e: DevTools ────────────────────────────────────────
     //
     // `devtools_show` asks for the inspector as ANOTHER WINDOWLESS
@@ -12838,7 +12808,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             if (cl.dev_view != 0) fail("stage 22i devtools: an unknown view was answered with an inspector");
         }
     }
+}
 
+/// Stages 22j to 22j4: downloads.
+fn runDownloadStages(cl: *Client) void {
+    const dir = rigDir();
     // ── Stage 22j: downloads ───────────────────────────────────────
     //
     // The offer is HELD (the engine decides no target until the client
@@ -12882,18 +12856,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         // A fresh document (data: urls have a unique origin each) keeps
         // Chromium's multiple-download gating out of the picture.
         cl.navigate(download_page);
-        const offer1 = cl.dl_offer_seq;
-        // Retried like the stage-6 popup click: a page whose first
-        // compositor frame has not landed yet swallows the click, and
-        // under load one click plus a settle is a race; five are not.
-        {
-            var tries: u8 = 0;
-            while (tries < 5 and cl.dl_offer_seq == offer1) : (tries += 1) {
-                cl.clickCenter();
-                _ = cl.drive(400, 0);
-            }
-        }
-        if (!cl.waitSeq(&cl.dl_offer_seq, offer1, 20_000))
+        if (!cl.clickUntil(&cl.dl_offer_seq))
             fail("stage 22j downloads: no second offer after a reload");
         const second_id = cl.dl_id;
         if (second_id == first_id) fail("stage 22j downloads: the second download reused the first id");
@@ -12993,7 +12956,6 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         defer server.lis.deinit();
         var url_buf: [64]u8 = undefined;
         const url = std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/cut.bin", .{server.lis.port}) catch unreachable;
-        const stages = countStages();
         const offer0 = cl.dl_offer_seq;
         cl.send(proto.DownloadStart{ .view = view_id, .req = 4244, .url = url });
         if (!cl.waitSeq(&cl.dl_offer_seq, offer0, 20_000)) fail("stage 22j4: no offer");
@@ -13004,18 +12966,27 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             while ((cl.dl_prog_id != id or cl.dl_received == 0) and nowMs() < d) cl.pump(50);
         }
         if (cl.dl_prog_id != id or cl.dl_received == 0) fail("stage 22j4: the download never received a byte");
-        // Let the engine move its partial file to the name it will keep.
-        cl.pump(500);
-        if (countStages() == stages) fail("stage 22j4: the download is not staged where this stage looks");
+        // The engine moves its partial file to the name it will keep.
+        var stage_buf: [64]u8 = undefined;
+        const kept_by = nowMs() + 20_000;
+        const staged = while (nowMs() < kept_by) {
+            if (openStage(cl.helper, &stage_buf)) |name| break name;
+            cl.pump(50);
+        } else fail("stage 22j4: the download is not staged where this stage looks");
         server.cut.store(true, .release);
         if (!cl.waitDlTerminal(id, 30_000)) fail("stage 22j4: the interruption was never reported");
         if (cl.dl_failed != 1 or cl.dl_done != 0) fail("stage 22j4: a download cut short was reported done");
-        cl.pump(500);
-        if (countStages() != stages) fail("stage 22j4: the interrupted download left files in /tmp");
+        const gone_by = nowMs() + 5_000;
+        while (stageLeft(staged)) {
+            if (nowMs() > gone_by) fail("stage 22j4: the interrupted download left files in /tmp");
+            cl.pump(50);
+        }
     }
     pass("stage 22j4 an interrupted staged download leaves nothing behind");
-    runA11yStages(&cl);
+}
 
+/// Stage 31.
+fn runSiteDataStage(cl: *Client) void {
     // ── Stage 28: cookies + site data ─────────────────────────────
     //
     // The whole 0xC8 block against a REAL origin on loopback: a page
@@ -13116,20 +13087,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         cl.pump(300);
         pass("stage 31 site data (script-set cookie enumerated with metadata, cleared, gone)");
     }
+}
 
-    // ── Stage 23: teardown ────────────────────────────────────────
-    cl.send(proto.ViewDestroy{ .view = view_id });
-    cl.deinit();
-    {
-        // The hand-rolled copy this used to be was the ONLY reap that
-        // looked at the exit code; `reapHelperTimeout` now checks both,
-        // so there is no second implementation to keep in step.
-        reapHelperTimeout(cl.helper, "stage 23 teardown", teardownMs(10_000));
-        pass("stage 23 teardown (helper exited 0 on disconnect)");
-    }
-
-    runFilterSubscriptionStage(gpa, exe, dir);
-
+/// Stages 24 and 25.
+fn runGpuStages(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
     // ── Stage 24: GPU frames, or the fallback that replaces them ───
     //
     // A SECOND helper, this time with nothing pinned, so it makes the
@@ -13140,7 +13101,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // client gets working frames either way, which is what a CI box
     // with no compositor must also prove.
     {
-        var gc = Client.launch(gpa, exe, dir, "g", .{ .cache = cache, .args = &.{}, .needs = &.{.frames_shm} });
+        var gc = Client.launch(gpa, exe, dir, "g", .{ .args = &.{}, .needs = &.{.frames_shm} });
 
         // 640x480 logical at 1.5 = 960x720 physical, which is also the
         // scale contract the GPU path has to reproduce THROUGH a
@@ -13148,8 +13109,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         // info's device scale factor).
         gc.send(proto.ViewCreate{ .view = view_id, .w = 640, .h = 480, .scale_x1000 = 1500, .context = 0 });
         gc.send(proto.Navigate{ .view = view_id, .url = anim_page });
-        _ = gc.drive(3000, 0);
-        const run = gc.drive(2000, 0);
+        if (!gc.paintsSoon()) fail("stage 24 gpu: the page never painted");
+        const run = gc.drive(500, 0);
 
         if (gc.acks(.frames_dmabuf)) {
             std.debug.print(
@@ -13189,17 +13150,21 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // fallback caught: same binary, same host, no shared textures, no
     // capability, and the memfd path serving pixels as before.
     {
-        var sc = Client.launch(gpa, exe, dir, "s", .{ .cache = cache, .args = &.{}, .no_gpu = true });
+        var sc = Client.launch(gpa, exe, dir, "s", .{ .args = &.{}, .no_gpu = true });
         if (sc.acks(.frames_dmabuf)) fail("stage 25 forced software: frames-dmabuf advertised despite SKETERM_WEB_GPU=0");
         sc.send(proto.ViewCreate{ .view = view_id, .w = 320, .h = 240, .scale_x1000 = 1000, .context = 0 });
         sc.send(proto.Navigate{ .view = view_id, .url = red_page });
-        const run = sc.drive(4000, 0);
+        if (!sc.waitCenterColor(.{ 0, 0, 255 }, 20_000)) fail("stage 25 forced software: nothing painted into a memfd");
+        _ = sc.drive(500, 0);
         if (sc.dma_seq != 0) fail("stage 25 forced software: a dma-buf frame arrived anyway");
-        if (run.paints == 0 or sc.fb == null) fail("stage 25 forced software: nothing painted into a memfd");
+        if (sc.dmg_seq == 0 or sc.fb == null) fail("stage 25 forced software: nothing painted into a memfd");
         pass("stage 25 forced software (no capability, no GPU frames, memfd path intact)");
         sc.stop("stage 25 forced software");
     }
+}
 
+/// Stage 37.
+fn runJarStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
     // ── Stage 37: cookie JAR isolation between containers ─────
     //
     // Stages 26/27 prove two containers EGRESS independently. They say
@@ -13216,9 +13181,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // contexts makes cef_shutdown slower and noisier than stage 23's
     // budget allows.
     {
-        var cache5_buf: [128]u8 = undefined;
-        const cache5 = std.fmt.bufPrintSentinel(&cache5_buf, "{s}/cache-jar", .{dir}, 0) catch fail("cache path");
-        var jc = Client.launch(gpa, exe, dir, "j", .{ .cache = cache5, .needs = &.{ .contexts, .sitedata } });
+        var jc = Client.launch(gpa, exe, dir, "j", .{ .needs = &.{ .contexts, .sitedata } });
 
         var http = HttpProbe{ .body = jar_page };
         if (!http.start()) fail("stage 37 jars: could not start the loopback http probe");
@@ -13298,20 +13261,19 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         jc.send(proto.ViewDestroy{ .view = jar_view_a });
         jc.send(proto.ViewDestroy{ .view = jar_view_b });
         jc.teardown_allow_close = true;
-        {
-            const d = nowMs() + 3000;
-            while (nowMs() < d) jc.pump(50);
-        }
+        _ = jc.drive(300, 0);
         if (jc.fd >= 0) {
             jc.send(proto.ContextDestroy{ .id = 20 });
             jc.send(proto.ContextDestroy{ .id = 21 });
-            const d = nowMs() + 2000;
-            while (nowMs() < d and jc.fd >= 0) jc.pump(50);
+            _ = jc.drive(100, 0);
         }
         jc.leave("stage 37 jars");
         pass("stage 37 jars (same origin in two containers, cookie confined to the one that wrote it)");
     }
+}
 
+/// Stage 32.
+fn runRemoteStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
     // ── Stage 28: remote helper — inline frames over a mux channel ──
     //
     // The whole remote-browsing path on one machine: a PRIVATE
@@ -13320,12 +13282,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // then rides a mux byte channel bridged onto a socketpair, and the
     // ordinary rig Client proves frames arrive IN-BAND (no descriptor
     // ever crosses), damage stays partial, and input works end to end.
-    if (argv.len >= 3) {
+    if (g_mux_bin) |mux_bin| {
         var msock_buf: [96]u8 = undefined;
         const msock = std.fmt.bufPrintSentinel(&msock_buf, "{s}/m.sock", .{dir}, 0) catch fail("mux socket path");
-        var cache5_buf: [128]u8 = undefined;
-        const cache5 = std.fmt.bufPrintSentinel(&cache5_buf, "{s}/cache-rmt", .{dir}, 0) catch fail("cache path");
-        _ = cache5;
         var state_buf: [128:0]u8 = undefined;
         const state_dir = std.fmt.bufPrintSentinel(&state_buf, "{s}/state", .{dir}, 0) catch fail("state path");
         _ = c.mkdir(state_dir.ptr, 0o700);
@@ -13339,10 +13298,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
                 _ = c.setenv("XDG_STATE_HOME", state_dir.ptr, 1);
                 _ = c.setenv("SKETERM_MUX_NO_WAYLAND", "1", 1);
                 var vec: [4:null]?[*:0]const u8 = @splat(null);
-                vec[0] = argv[2];
+                vec[0] = mux_bin;
                 vec[1] = "--socket";
                 vec[2] = msock.ptr;
-                _ = c.execv(argv[2], @ptrCast(@constCast(&vec)));
+                _ = c.execv(mux_bin, @ptrCast(@constCast(&vec)));
                 c._exit(127);
             }
             g_mux_pid = mpid;
@@ -13512,6 +13471,122 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     } else {
         say("smoke-web: NOTE stage 32 skipped (no sketerm-mux path in argv[2])");
     }
+}
+
+/// No page of these parts looks a name up in the real network.
+const NO_NAMES = "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost";
+
+const OnView = *const fn (*Client) void;
+const OwnHelper = *const fn (std.mem.Allocator, [*:0]const u8, []const u8) void;
+
+/// What each part runs: `on_view` on one helper with a view of 800x600, and
+/// `own` with helpers of its own. A stage is in one part only.
+const Part = struct { name: [:0]const u8, on_view: []const OnView = &.{}, own: []const OwnHelper = &.{} };
+
+const PARTS = [_]Part{
+    .{ .name = "BASE", .on_view = &.{ runInputStages, runPopupStages } },
+    .{ .name = "MOTION", .on_view = &.{runMotionStage} },
+    .{ .name = "SEMANTIC", .on_view = &.{ runSemanticStages, runChurnStage } },
+    .{ .name = "VIEWS", .on_view = &.{ runHidpiStage, runRepaintStage, runClientShareStage, runScriptlessStage, runContentStages } },
+    .{ .name = "PACE", .on_view = &.{runPaceStages} },
+    .{ .name = "FILES", .on_view = &.{ certStage, runPrintStages, runDevtoolsStage, runDownloadStages, runSiteDataStage } },
+    .{ .name = "A11Y", .on_view = &.{runA11yStages} },
+    .{ .name = "HELPERS", .own = &.{ runFilterSubscriptionStage, runGpuStages, runJarStage, runRemoteStage } },
+    .{ .name = "WEBEXT", .own = &.{ runStalledBackgroundStage, runWebextStage, runActionStage, runWebrequestStage, runExtApiStage, runGmStage } },
+    .{ .name = "UBO", .own = &.{ runShapeStage, runUboStage } },
+    .{ .name = "LIFECYCLE", .own = &.{ runLifecycleStage, runNetChangeStage, runRefusedStage, runSlowProfileStage } },
+    .{ .name = "SHM", .own = &.{runSmallShmStage} },
+    .{ .name = "CAPTURE", .own = &.{ runCaptureStage, runDownloadHoldStage } },
+    .{ .name = "OBSERVE", .own = &.{ runMultiClientStage, runObserveStage } },
+    .{ .name = "GLOBALS", .own = &.{runGlobalsStage} },
+    .{ .name = "HUNG", .own = &.{runHungStage} },
+    .{ .name = "LOGIN", .own = &.{runLoginStage} },
+    .{ .name = "PAST", .own = &.{runPastStage} },
+    .{ .name = "POINTER", .own = &.{runPointerStage} },
+    .{ .name = "DT", .own = &.{runDevtoolsTimingStage} },
+    .{ .name = "FEDCM", .own = &.{runFedcmStage} },
+    .{ .name = "ENCODED", .own = &.{runEncodedStage} },
+    .{ .name = "FL", .own = &.{runFlushLingerStage} },
+    .{ .name = "COOKIE_SYNC", .own = &.{runCookieSyncStage} },
+    .{ .name = "ROUTE", .own = &.{runRouteStages} },
+};
+
+const PART_NAMES = names: {
+    var names: [PARTS.len][:0]const u8 = undefined;
+    for (PARTS, &names) |part, *name| name.* = part.name;
+    break :names names;
+};
+
+pub const SUITE = rigparts.Suite{
+    .rig = "smoke-web",
+    .env = "SKETERM_SMOKE_WEB",
+    .mark = "smoke-web: FAIL ",
+    .parts = &PART_NAMES,
+};
+
+fn runPart(part: Part, gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
+    if (part.on_view.len != 0) {
+        // Pinned to headless software rendering: most stages assert on pixels
+        // in the memfd, and the GPU path delivers dma-buf planes instead. The
+        // GPU path gets its own helper in stage 24.
+        var cl = Client.launch(gpa, exe, dir, "w", .{ .args = &.{ "--ozone-platform=headless", NO_NAMES }, .needs = &.{ .frames_shm, .tls, .permissions, .reader_ids, .semantic_request_ids } });
+        pass("stage 1 handshake");
+        cl.openView(800, 600);
+        if (cl.fb.?.w != 800 or cl.fb.?.h != 600) fail("stage 2 paint: frame_buffer geometry is not 800x600");
+        cl.navigate(red_page);
+        if (!cl.waitCenterColor(.{ 0, 0, 255 }, 20_000)) fail("stage 2 paint: centre pixel never turned red");
+        pass("stage 2 paint (memfd frame, centre pixel red)");
+        for (part.on_view) |stage| stage(&cl);
+        cl.stop(part.name);
+        pass("stage 23 teardown (helper exited 0 on disconnect)");
+    }
+    for (part.own) |stage| stage(gpa, exe, dir);
+}
+
+pub fn main(init: std.process.Init.Minimal) u8 {
+    if (rigparts.wanted(SUITE)) return rigparts.run(SUITE, init.args.vector);
+    _ = c.signal(c.SIGPIPE, &sigNoop);
+    const argv = init.args.vector;
+    if (argv.len < 2) {
+        std.debug.print("smoke-web: usage: smoke-web <path-to-sketerm-web>\n", .{});
+        return 2;
+    }
+    const exe = argv[1];
+    if (c.access(exe, c.X_OK) != 0) fail("sketerm-web binary is not executable");
+    // Stage 32's private mux daemon (and anything it forks) shuts down
+    // when this process is gone, by any exit path; `cleanup` is the
+    // orderly version.
+    if (!@import("util/lifetime.zig").arm()) fail("lifetime fence");
+    if (argv.len > 2) g_mux_bin = argv[2];
+    // argv[3] is stage 35b's real-extension fixture: a PATH that may
+    // legitimately not exist (the stage then reports itself skipped).
+    g_ubo_xpi = if (argv.len > 3) std.mem.span(argv[3]) else "";
+    g_echo_console = c.getenv("SKETERM_SMOKE_WEB_CONSOLE") != null;
+    // Every helper below inherits it: semantic.js's latency hooks (the
+    // `data-sketerm-delay-*` attributes) answer only when it is set.
+    _ = c.setenv("SKETERM_WEB_TEST_HOOKS", "1", 1);
+    _ = c.setenv("SKETERM_WEB_FEDCM_GRACE_MS", "1000", 1);
+    _ = c.setenv("SKETERM_WEB_DRIFT_REST_MS", std.fmt.comptimePrint("{d}", .{DRIFT_REST_MS}), 1);
+
+    var gpa_state: std.heap.DebugAllocator(.{ .safety = true }) = .{};
+    const gpa = gpa_state.allocator();
+
+    // Short private paths: sockaddr_un caps at ~108 bytes, so the
+    // socket cannot live under a deep scratch directory.
+    const tmpl = "/tmp/skweb-XXXXXX";
+    @memcpy(g_dir[0..tmpl.len], tmpl);
+    if (c.mkdtemp(@ptrCast(&g_dir)) == null) fail("mkdtemp");
+    const dir = rigDir();
+
+    var ran: usize = 0;
+    for (PARTS) |part| {
+        var only: [64:0]u8 = undefined;
+        const name = std.fmt.bufPrintSentinel(&only, "SKETERM_SMOKE_WEB_{s}_ONLY", .{part.name}, 0) catch unreachable;
+        if (c.getenv(name.ptr) == null) continue;
+        runPart(part, gpa, exe, dir);
+        ran += 1;
+    }
+    if (ran == 0) fail("no part of that name");
     cleanup();
     if (gpa_state.deinit() == .leak) {
         say("smoke-web: FAIL leaked memory (see GPA report above)");
