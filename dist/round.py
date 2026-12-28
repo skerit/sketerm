@@ -251,16 +251,20 @@ def megabytes(group):
     return sum(int(re.search(rf"^{k} (\d+)", stat, re.M)[1]) for k in ("anon", "shmem")) >> 20
 
 
-def look_into(part):
+def look_into(part, heir):
     """Which programs the part runs, and which folders in /tmp are theirs: a rig that is killed leaves its own."""
     for pid in (part.group / "cgroup.procs").read_text().split():
         with contextlib.suppress(OSError):
             name = open(f"/proc/{pid}/comm").read().strip()
             if (pid, name) not in part.seen:
                 part.seen.add((pid, name))
+                heir.tell(f"pid {pid}")
                 part.programs.add(name)
                 env, args = (open(f"/proc/{pid}/{of}", errors="replace").read() for of in ("environ", "cmdline"))
-                part.folders.update(re.findall(r"(/tmp/(?:sk|w[a-z]-)[^/\0:=]+)/", env + args))
+                for folder in set(re.findall(r"(/tmp/(?:sk|w[a-z]-)[^/\0:=]+)/", env + args)) - part.folders:
+                    part.folders.add(folder)
+                    if os.path.basename(folder) not in part.tmp_before:
+                        heir.tell(f"folder {folder}")
                 if name in ("sketerm", "sketerm-mux", "sketerm-mcp") and args and "COVERAGE_PART=" not in env:
                     part.hidden = True
 
@@ -324,6 +328,7 @@ class Round:
         self.options = options
         self.env = environment()
         self.groups = Groups()
+        self.heir = Heir(self.groups.top)
         self.waiting, self.running, self.done = [], [], []
         self.failed, self.notes = {}, []
         self.change, self.untouched = None, 0
@@ -472,7 +477,7 @@ class Round:
                     now = megabytes(p.group)
                     p.peak = max(p.peak, now)
                     total += now
-                    look_into(p)
+                    look_into(p, self.heir)
         self.most_memory = max(self.most_memory, total)
         if self.build and self.build.group:
             cpu, at = cpu_seconds(self.build.group), time.monotonic()
@@ -525,9 +530,10 @@ class Round:
                 self.done.append(part.name)
                 with open(OUT / "passed", "a") as f:
                     f.write(part.name + "\n")
-                self.times[part.name] = dict(seconds=round(part.seconds, 1), cores=round(part.cpu / max(part.seconds, 0.1), 2),
-                                             megabytes=part.peak, programs=sorted(part.programs))
-            part.finished = True
+                now = dict(seconds=round(part.seconds, 1))
+                if part.group:
+                    now |= dict(cores=round(part.cpu / max(part.seconds, 0.1), 2), megabytes=part.peak, programs=sorted(part.programs))
+                self.times[part.name] = {**self.times.get(part.name, {}), **now}
             self.finished.append(part)
 
     def run(self):
@@ -568,6 +574,7 @@ class Round:
                 end(p)
                 p.process.wait()
                 sweep(p, [])
+            self.heir.tell("bye")
         if stopped:
             say(f"round: stopped after {self.clock():.0f} s")
             return 128 + stopped
@@ -656,23 +663,60 @@ def mounts_in(path):
     return [m for m in (line.split()[1] for line in open("/proc/mounts")) if m == path or m.startswith(path + "/")]
 
 
+def remove(path):
+    """Delete a part's folder in /tmp; False when something stays mounted in it."""
+    for mount in reversed(mounts_in(path)):
+        subprocess.run(["fusermount3", "-u", "-z", mount], stderr=subprocess.DEVNULL)
+    if mounts_in(path):  # a pretend remote computer is the real root of this one: never delete through it
+        return False
+    for link in (l for depth in ("", "/*", "/*/*") for l in glob.glob(f"{glob.escape(path)}{depth}/SingletonSocket")):  # Chromium's own
+        if os.path.islink(link) and re.fullmatch(r"/tmp/org\.chromium\.[\w.]+/SingletonSocket", os.readlink(link)):
+            subprocess.run(["rm", "-rf", "--one-file-system", "--", os.path.dirname(os.readlink(link))])
+    subprocess.run(["rm", "-rf", "--one-file-system", "--", path])
+    return True
+
+
+def named_after(pids):
+    return {f for f in glob.glob("/tmp/sk*") if any(int(n) in pids for n in re.findall(r"\d+", f))}
+
+
 def sweep(part, notes):
     """Remove what an ended part left in /tmp: the folders its own processes used, and those named after one of them."""
-    pids = {part.process.pid, *(int(pid) for pid, _ in part.seen)}
-    mine = part.folders | {f for f in glob.glob("/tmp/sk*") if any(int(n) in pids for n in re.findall(r"\d+", f))}
-    for path in mine:
-        if not os.path.lexists(path) or os.path.basename(path) in part.tmp_before or os.lstat(path).st_uid != os.getuid():
-            continue
-        for mount in reversed(mounts_in(path)):
-            subprocess.run(["fusermount3", "-u", "-z", mount], stderr=subprocess.DEVNULL)
-        if mounts_in(path):  # a pretend remote computer is the real root of this one: never delete through it
-            notes.append(f"{part.name} left {path} with something mounted in it; it stays")
-            continue
-        for link in (l for depth in ("", "/*", "/*/*") for l in glob.glob(f"{glob.escape(path)}{depth}/SingletonSocket")):  # Chromium's own
-            if os.path.islink(link) and re.fullmatch(r"/tmp/org\.chromium\.[\w.]+/SingletonSocket", os.readlink(link)):
-                subprocess.run(["rm", "-rf", "--one-file-system", "--", os.path.dirname(os.readlink(link))])
-        subprocess.run(["rm", "-rf", "--one-file-system", "--", path])
-        notes.append(f"{part.name} left {path}")
+    for path in part.folders | named_after({part.process.pid, *(int(pid) for pid, _ in part.seen)}):
+        if os.path.lexists(path) and os.path.basename(path) not in part.tmp_before and os.lstat(path).st_uid == os.getuid():
+            notes.append(f"{part.name} left {path}" + ("" if remove(path) else " with something mounted in it; it stays"))
+
+
+class Heir:
+    """A process that outlives the round when that is killed outright, and then ends its parts and removes their folders.
+    It hears of both through a pipe, whose end without a farewell is the news."""
+
+    def __init__(self, top):
+        read, self.pipe = os.pipe()
+        before = set(os.listdir("/tmp"))
+        if os.fork():
+            os.close(read)
+            return
+        os.close(self.pipe)
+        os.setsid()
+        for number in signal.SIGINT, signal.SIGTERM, signal.SIGHUP:
+            signal.signal(number, signal.SIG_IGN)
+        with open(read) as lines:
+            heard = lines.read().split("\n")
+        if "bye" not in heard:
+            for group in top.iterdir() if top else ():
+                if group.is_dir() and group.name != "round":
+                    with contextlib.suppress(OSError):
+                        (group / "cgroup.kill").write_text("1")
+            time.sleep(0.5)
+            pids = {int(l[4:]) for l in heard if l.startswith("pid ")}
+            for path in {l[7:] for l in heard if l.startswith("folder ")} | named_after(pids):
+                if os.path.basename(path) not in before and os.path.lexists(path) and os.lstat(path).st_uid == os.getuid():
+                    remove(path)
+        os._exit(0)
+
+    def tell(self, line):
+        os.write(self.pipe, (line + "\n").encode())
 
 
 def die_with(parent):
@@ -714,7 +758,7 @@ def main():
         if found:
             times = {name: t for name, t in times.items() if name in found.map["names"] and found.touches(name)}
         for name, t in sorted(times.items(), key=lambda x: -x[1]["seconds"]):
-            print(f"{name:52}{t['seconds']:6.0f} s{t['cores']:6.1f} cores{t['megabytes']:7} MB")
+            print(f"{name:52}{t['seconds']:6.0f} s{t.get('cores', 0):6.1f} cores{t.get('megabytes', 0):7} MB")
         return 0
     in_scope()
     os.nice(max(0, 8 - os.nice(0)))
