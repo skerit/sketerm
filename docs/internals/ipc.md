@@ -566,7 +566,12 @@ view and navigates it afterwards), and that blank load finishing satisfied the l
 page was blank. `openSettled` in mcp_web.zig wants a FINISHED load (`load_seq`, which both
 backends report — `loading:false` is equally true before the navigation starts), no load in
 flight, and a non-blank document; it deliberately does not compare against the requested url,
-because redirects and normalisation make the settled one legitimately different. Headless views
+because redirects and normalisation make the settled one legitimately different. "In flight"
+counts the page a script replaces the document by: that page's end comes while the engine still
+loads, 2 to 18 ms before the next one is asked for, and an answer from in between named a page
+that was already leaving. So an end under a loading engine holds the view for `REPLACEMENT_MS`
+(`webdrive.View.isLoading`), and the helper says again that it loads once the replacement is
+asked for; a frame added late looks the same and costs that long at most. Headless views
 avoid the blank document entirely (`view_create_url`, see `src/web/CLAUDE.md`), and `web_open`
 reports the engine's `document` counter so "no blank document was ever created" is checkable
 from the reply. A `web_open` that returns the moment its page loaded made a LATENT bug

@@ -2057,7 +2057,7 @@ pub fn viewRecord(arena: std.mem.Allocator, e: *webdrive.Engine, v: *const webdr
         .view = v.id,
         .url = if (v.url) |u| try arena.dupe(u8, u) else "",
         .title = if (v.title) |t| try arena.dupe(u8, t) else "",
-        .loading = v.loading,
+        .loading = v.isLoading(clock.nowMs()),
         .can_back = v.can_back,
         .can_fwd = v.can_fwd,
         .focused = focused,

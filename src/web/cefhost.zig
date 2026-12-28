@@ -500,6 +500,8 @@ pub const View = struct {
     nav_back: bool = false,
     nav_fwd: bool = false,
     nav_loading: bool = false,
+    /// The page ended (`EvLoad` finished) and the engine loads on.
+    ended_loading: bool = false,
     /// `view_discard` destroyed this view's browser; the record (id,
     /// geometry, scale, address, fps cap) is all that is left. Any
     /// frame that must show, navigate or reach the page revives it
@@ -9337,6 +9339,10 @@ fn onBeforeBrowse(
             if (browser.*.get_identifier) |get_id| cef.sk_web_untrusted_navigation(req, frame, get_id(browser), user_gesture);
         }
         if (settles) host.settleInitialNavigation(v, false);
+        // A script of the page that just ended replaces it. The engine's
+        // loading state never moved, so say again that it loads: the client
+        // took the end for the end of loading.
+        if (main and v.ended_loading) host.postNavState(v);
         return 0;
     }
     if (main) {
@@ -9370,6 +9376,7 @@ fn onLoadingStateChange(
     v.nav_back = host_past.canBack(v, can_back != 0);
     v.nav_fwd = host_past.canForward(v, can_fwd != 0);
     v.nav_loading = is_loading != 0;
+    v.ended_loading = false;
     if (is_loading == 0) host_past.look(host, v, .other);
     if (is_loading == 0 and v.error_page.allEnded()) host.postLoadFinished(v);
     host.post(proto.EvNavState{
@@ -9442,6 +9449,7 @@ fn onLoadStart(
     host.webNavEvent(v, f, "onBeforeNavigate", "", "");
     host.webNavEvent(v, f, "onCommitted", "", "\"transitionType\":\"link\",\"transitionQualifiers\":[]");
     if (!main) return;
+    v.ended_loading = false;
     v.load_retry.loadStarted();
     if (v.error_page != .none) v.error_page = .behind;
     if (!v.sem_nav.takeExpectedLoadStart()) {
@@ -9526,6 +9534,7 @@ fn onLoadEnd(
     if (!main) return;
     if (v.webext_popup) return;
     if (v.error_page.pageEnded()) host.postLoadFinished(v);
+    v.ended_loading = v.nav_loading;
     // The semantic content script is already in: it goes in at context
     // creation, before any page script, so by load end it is only
     // re-armed.

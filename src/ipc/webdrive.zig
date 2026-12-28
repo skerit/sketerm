@@ -115,6 +115,12 @@ const mux_cli = @import("mux_cli.zig");
 pub const DEFAULT_W: u16 = 1280;
 pub const DEFAULT_H: u16 = 800;
 
+/// How long an ended page counts as loading while the engine still loads:
+/// the page that a script of it asked for is announced within milliseconds
+/// (2 to 18 measured, on a busy machine). A frame added at the end of a page
+/// looks the same and costs an answer this much at most.
+const REPLACEMENT_MS: i64 = 500;
+
 /// How long a freshly spawned helper gets to bind its socket. CEF's
 /// startup (re-exec, zygote) dominates; matches the GUI's 150x100ms.
 const SPAWN_WAIT_MS: i64 = 15_000;
@@ -303,7 +309,13 @@ pub const View = struct {
     create_failed: ?[]u8 = null,
     url: ?[]u8 = null,
     title: ?[]u8 = null,
+    /// A main-frame load runs; `isLoading` is the question to ask.
     loading: bool = false,
+    /// The engine's own word, for every frame of the page (`ev_nav_state`).
+    engine_loading: bool = false,
+    /// A page ended while the engine still loads something: until then that
+    /// may be the page a script of it replaces it by (`REPLACEMENT_MS`).
+    replacement_until_ms: i64 = 0,
     can_back: bool = false,
     can_fwd: bool = false,
     /// Main-frame load-finished counter; a settle waits on this, not on
@@ -476,6 +488,12 @@ pub const View = struct {
             if (slot.*) |s| gpa.free(s.text);
             slot.* = null;
         }
+    }
+
+    /// Whether a page is on its way, the one that replaces an ended page
+    /// included.
+    pub fn isLoading(self: *const View, now_ms: i64) bool {
+        return self.loading or now_ms < self.replacement_until_ms;
     }
 };
 
@@ -5200,6 +5218,8 @@ pub const Engine = struct {
                     v.can_back = ev.can_back != 0;
                     v.can_fwd = ev.can_fwd != 0;
                     v.loading = ev.loading != 0;
+                    v.engine_loading = v.loading;
+                    v.replacement_until_ms = 0;
                     if (ev.url.len > 0 and !std.mem.eql(u8, v.url orelse "", ev.url)) {
                         self.setOwned(&v.url, ev.url);
                         if (self.current == ev.view) self.writePresence();
@@ -5212,11 +5232,13 @@ pub const Engine = struct {
                     switch (ev.state) {
                         @intFromEnum(proto.LoadState.started) => {
                             v.loading = true;
+                            v.replacement_until_ms = 0;
                             v.reader_guards.invalidate();
                             self.loadStarted(v, if (ev.url.len > 0) ev.url else (v.url orelse ""));
                         },
                         @intFromEnum(proto.LoadState.finished), @intFromEnum(proto.LoadState.failed) => {
                             v.loading = false;
+                            v.replacement_until_ms = if (v.engine_loading) clock.nowMs() + REPLACEMENT_MS else 0;
                             v.load_seq +%= 1;
                         },
                         else => {},
@@ -6983,6 +7005,47 @@ test "a new navigation is not read as the failure of the one before it" {
     try std.testing.expectEqual(@as(isize, @intCast(own.items.len)), c.write(p.peer, own.items.ptr, own.items.len));
     p.eng.pumpOnce(0);
     try std.testing.expectEqual(@as(i32, -105), v.load_error.?.code);
+}
+
+test "a page that ended while the engine still loads may be about to be replaced" {
+    const gpa = std.testing.allocator;
+    var p = try Pair.init(gpa);
+    defer p.deinit();
+    const v = try p.eng.openViewIn("https://a.test/", 800, 600, .default, null);
+    const Step = union(enum) { load: proto.LoadState, engine: bool };
+    const run = struct {
+        fn run(pair: *Pair, view: *View, steps: []const Step) !void {
+            var payload: std.ArrayList(u8) = .empty;
+            defer payload.deinit(std.testing.allocator);
+            for (steps) |step| {
+                payload.clearRetainingCapacity();
+                switch (step) {
+                    .load => |s| {
+                        try proto.encodePayload(std.testing.allocator, &payload, proto.EvLoad{ .view = view.id, .state = @intFromEnum(s), .url = "https://a.test/" });
+                        pair.eng.dispatch(.{ .tag = .ev_load, .payload = payload.items });
+                    },
+                    .engine => |on| {
+                        try proto.encodePayload(std.testing.allocator, &payload, proto.EvNavState{ .view = view.id, .can_back = 0, .can_fwd = 0, .loading = @intFromBool(on), .url = "https://a.test/" });
+                        pair.eng.dispatch(.{ .tag = .ev_nav_state, .payload = payload.items });
+                    },
+                }
+            }
+        }
+    }.run;
+    const expect = std.testing.expect;
+    // A frame added late holds the page back for a moment only.
+    try run(&p, v, &.{ .{ .engine = true }, .{ .load = .started }, .{ .load = .finished } });
+    const ended = clock.nowMs();
+    try expect(v.isLoading(ended));
+    try expect(!v.isLoading(ended + REPLACEMENT_MS));
+    // The replacement was asked for: it holds the view until it is there.
+    try run(&p, v, &.{.{ .engine = true }});
+    try expect(v.isLoading(ended + 10 * REPLACEMENT_MS));
+    try run(&p, v, &.{ .{ .load = .started }, .{ .load = .finished }, .{ .engine = false } });
+    try expect(!v.isLoading(ended));
+    // An end the engine did not announce a load for is an end.
+    try run(&p, v, &.{ .{ .load = .started }, .{ .load = .finished } });
+    try expect(!v.isLoading(ended));
 }
 
 test "a failed load leaves the view at the page it was on" {
