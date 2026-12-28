@@ -3680,7 +3680,7 @@ const TAKE_BUTTON_PX = 40;
 fn takeControl(app: *appdrive.App, win_id: u32, chip: ChipBox) bool {
     const right = chip.x + chip.w;
     app.clickEx(win_id, right + TAKE_BUTTON_PX, chip.y + chip.h / 2, 1, 100, 1) catch return false;
-    const deadline = clock.nowMs() + 10_000;
+    const deadline = clock.nowMs() + patience.wait(10_000);
     while (clock.nowMs() < deadline) {
         pumpFor(app, 25);
         const now = paneChipBox(app, win_id) orelse return true;
@@ -5411,7 +5411,7 @@ fn routeHostTypingStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: 
     // The menu is still there while it closes, so the popover is the popup
     // that is not the menu.
     var opened: ?u32 = null;
-    const open_deadline = clock.nowMs() + 15_000;
+    const open_deadline = clock.nowMs() + patience.wait(15_000);
     while (opened == null and clock.nowMs() < open_deadline) opened = newestPopupExcept(app, menu);
     const pop = opened orelse return "the Via server row opened no popover";
     if (!viewerWaitOcr(allocator, app, pop, "Permissions", 20_000)) return "the Via server row did not open the site popover";
@@ -5524,7 +5524,7 @@ fn webUploadPickerStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: 
     if (remote and !stagedUploadExists(leaf)) return "the remote helper's page read the file, but not from a staging tree of its helper";
     if (!closePaneGone(allocator, sock, pane)) return "the upload tab survived close-pane";
     if (remote) {
-        const deadline = clock.nowMs() + 10_000;
+        const deadline = clock.nowMs() + patience.wait(10_000);
         while (stagedUploadExists(leaf) and clock.nowMs() < deadline) pumpFor(app, 25);
         if (stagedUploadExists(leaf)) return "the delivered upload outlived its view on the helper's machine";
     }
@@ -7045,7 +7045,7 @@ fn expectNoPhantomToplevels(allocator: std.mem.Allocator, app: *appdrive.App) ?[
     // The replay lands after the attach snapshot and rebuilds every
     // surface in one pass: once the GUI's own window has its pixels back,
     // everything the replay was going to show is there.
-    const deadline = clock.nowMs() + 15_000;
+    const deadline = clock.nowMs() + patience.wait(15_000);
     while (clock.nowMs() < deadline) {
         _ = fresh.pumpOnce(100);
         for (fresh.windows.items) |w| {
@@ -7279,7 +7279,7 @@ fn expectOffload(allocator: std.mem.Allocator, app: *appdrive.App, mapped: u32, 
     const result = std.fmt.bufPrintSentinel(&result_buf, "{s}/offload-result", .{g_rt}, 0) catch return "offload result path";
     _ = allocator;
     var counts: [4]c_uint = @splat(0);
-    const deadline = clock.nowMs() + 10_000;
+    const deadline = clock.nowMs() + patience.wait(10_000);
     while (clock.nowMs() < deadline) {
         _ = c.unlink(result.ptr);
         if (!writeFile(request, "sample")) return "offload request write failed";
@@ -7535,7 +7535,7 @@ fn killSessionMenuStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_p
             std.debug.print("smoke-e2e: Kill Session: GUI pid {d} launched detached SSH proxy pid {d}, target {s}\n", .{ child_pid, proxy_pid, session });
         }
         if (transport == .auto) {
-            const deadline = clock.nowMs() + 20_000;
+            const deadline = clock.nowMs() + patience.wait(20_000);
             while (!pidGone(proxy_pid) and clock.nowMs() < deadline) pumpFor(app, 25);
             if (!pidGone(proxy_pid)) return "Kill Session: automatic attachment never retired its SSH proxy for UDP";
             const probe = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"send-text\",\"pane\":{d},\"data\":\"printf '%s%s\\\\n' UPGRADED UDP\\n\"}}\n", .{target}) catch return "Kill Session: upgrade probe format";
@@ -7560,7 +7560,7 @@ fn killSessionMenuStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_p
             const animate = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"send-text\",\"pane\":{d},\"data\":\"sh '{s}'\\n\"}}\n", .{ target, image_script }) catch return "Kill Session: animation request format";
             const sent = roundtrip(allocator, sock_path, animate) orelse return "Kill Session: animation request failed";
             defer allocator.free(sent);
-            const deadline = clock.nowMs() + 10_000;
+            const deadline = clock.nowMs() + patience.wait(10_000);
             while (clock.nowMs() < deadline) {
                 pumpFor(app, 100);
                 const w = app.winById(win) orelse return "Kill Session: image animation lost GUI window";
@@ -7586,7 +7586,7 @@ fn killSessionMenuStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_p
         };
         app.clickEx(menu, session_row.x, session_row.y, 1, 100, 1) catch return "Kill Session: Session submenu click failed";
         const submenu = blk: {
-            const deadline = clock.nowMs() + 10_000;
+            const deadline = clock.nowMs() + patience.wait(10_000);
             while (clock.nowMs() < deadline) {
                 pumpFor(app, 25);
                 // A paused viewer only learns about the new popup by resync.
@@ -7616,7 +7616,7 @@ fn killSessionMenuStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_p
         if (!waitPaneGone(allocator, sock_path, target, 10_000)) return "Kill Session: target pane survived or GUI stopped responding";
         if (!waitMuxSessionGone(allocator, mux_sock, session)) return "Kill Session: target durable session survived on daemon";
         if (transport == .ssh or transport == .auto) {
-            const deadline = clock.nowMs() + 10_000;
+            const deadline = clock.nowMs() + patience.wait(10_000);
             while (!pidGone(proxy_pid) and clock.nowMs() < deadline) pumpFor(app, 25);
             if (!pidGone(proxy_pid)) return "Kill Session: detached SSH proxy did not exit after teardown";
             std.debug.print("smoke-e2e: Kill Session: detached SSH proxy pid {d} is gone\n", .{proxy_pid});
@@ -8185,7 +8185,7 @@ fn castPlaybackStage(
     // cut short, while the duration stays the recording's own.
     app.pressKey(cast_win, "s") catch return "injecting s failed";
     {
-        const deadline = clock.nowMs() + 5_000;
+        const deadline = clock.nowMs() + patience.wait(5_000);
         while (!st.skip_silence and clock.nowMs() < deadline) {
             _ = castWaitState(allocator, &side, .playing, 1_000, &st);
         }
@@ -8987,7 +8987,7 @@ fn pdfFallbackStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: [:0]co
     {
         const launched = app.windowGeometry(child.win) orelse return "pdf fallback: the window has no size";
         app.resizeWindow(child.win, 1400, launched.h) catch return "pdf fallback: widening the window failed";
-        const deadline = clock.nowMs() + 10_000;
+        const deadline = clock.nowMs() + patience.wait(10_000);
         while ((app.windowGeometry(child.win) orelse return "pdf fallback: window vanished").w < 1400) {
             if (clock.nowMs() >= deadline) return "pdf fallback: the window never took the wider size";
             pumpFor(app, 25);
@@ -9458,7 +9458,7 @@ fn launchRenameFiles(
 
     var sock_buf: [108]u8 = undefined;
     const sock = std.fmt.bufPrint(&sock_buf, "{s}/sketerm/files-{d}.sock", .{ g_rt, pid }) catch return null;
-    const deadline = clock.nowMs() + 25_000;
+    const deadline = clock.nowMs() + patience.wait(25_000);
     while (clock.nowMs() < deadline) {
         if (newWindow(app, newest)) |win|
             return .{ .pid = pid, .win = win, .files = FilesPane.init(g_alloc, app, win, 1, sock) };
@@ -9667,7 +9667,7 @@ fn webLoginStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const u
 /// Ask both browser windows in turn to close, and wait for the process.
 fn closeBrowserWindows(app: *appdrive.App) bool {
     var ids: [2]u32 = undefined;
-    const shown_by = clock.nowMs() + 15_000;
+    const shown_by = clock.nowMs() + patience.wait(15_000);
     while (true) : (pumpFor(app, 25)) {
         var n: usize = 0;
         for (app.windows.items) |w| {
@@ -9683,7 +9683,7 @@ fn closeBrowserWindows(app: *appdrive.App) bool {
         app.closeWindow(id) catch return false;
         pumpFor(app, 25);
     }
-    const deadline = clock.nowMs() + 15_000;
+    const deadline = clock.nowMs() + patience.wait(15_000);
     while (clock.nowMs() < deadline) : (pumpFor(app, 25)) {
         var status: c_int = 0;
         if (c.waitpid(web2_pid, &status, c.WNOHANG) != web2_pid) continue;
@@ -10424,7 +10424,7 @@ fn filesMutationSelectStage(
         // The last offer can still belong to the now-closed local Files
         // window. Request bytes only after this client's offer arrives.
         const source_chan = (app.winById(rchild.win) orelse return "files select: remote window vanished").chan;
-        const offer_deadline = clock.nowMs() + 8_000;
+        const offer_deadline = clock.nowMs() + patience.wait(8_000);
         while (app.clip_offer == null or app.clip_offer.?.chan != source_chan) {
             if (clock.nowMs() >= offer_deadline) {
                 viewerShot(allocator, app, rchild.win, "files-select-clip");
@@ -10485,7 +10485,7 @@ fn filesMutationSelectStage(
         if (ed_pid <= 0) return "files select: spawning the editor failed";
         defer reap(ed_pid, c.SIGTERM, 3000);
         var first: ?u32 = null;
-        const deadline = clock.nowMs() + 25_000;
+        const deadline = clock.nowMs() + patience.wait(25_000);
         while (clock.nowMs() < deadline and first == null) first = hasToplevelOtherThan(app, known);
         const w1 = first orelse return "files select: the editor window never appeared";
         if (!viewerWaitOcr(allocator, app, w1, "REUSEONE", 30_000)) {
@@ -10523,7 +10523,7 @@ fn filesMutationSelectStage(
             return "files select: `sketerm edit --new-window` did not hand off";
         }
         var second: ?u32 = null;
-        const deadline2 = clock.nowMs() + 25_000;
+        const deadline2 = clock.nowMs() + patience.wait(25_000);
         while (clock.nowMs() < deadline2 and second == null) second = hasToplevelOtherThan(app, known2);
         const w2 = second orelse return "files select: --new-window opened no second editor window";
         if (!viewerWaitOcr(allocator, app, w2, "REUSETHREE", 20_000))
@@ -10989,12 +10989,13 @@ fn filesTransfersStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []c
             viewerShot(allocator, app, pop, "files-tx-conflict");
             return "files transfers: the conflict dialog lacks Replace or Skip";
         }
+        child.files.acted();
         // The decision must take: the dialog closes or moves on to the
         // other name. A click that did not land fails here, rather than
         // being counted and surfacing later as a stuck conflict row.
         const name = if (about_skip) "SKIPME" else "PAYLOAD";
         var moved_on = false;
-        const move_deadline = clock.nowMs() + 6_000;
+        const move_deadline = clock.nowMs() + patience.wait(6_000);
         while (!moved_on and clock.nowMs() < move_deadline) {
             pumpRenameFor(app, 50);
             const still = openPopup(app) orelse {
@@ -11014,7 +11015,7 @@ fn filesTransfersStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []c
         viewerShot(allocator, app, child.win, "files-tx-noconflict");
         return "files transfers: pasting onto two existing names did not ask about both";
     }
-    const deadline = clock.nowMs() + 20_000;
+    const deadline = clock.nowMs() + patience.wait(20_000);
     while (clock.nowMs() < deadline and !fileHas(d_pay, "new payload\n")) child.files.acted();
     if (!fileHas(d_pay, "new payload\n")) return "files transfers: Replace did not overwrite PAYLOAD.txt";
     if (!fileHas(d_skip, "old skip\n")) return "files transfers: Skip still overwrote SKIPME.txt";
@@ -11045,7 +11046,7 @@ fn filesTransfersStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []c
     // The paste is one batch card ("Copy 2 items"), finished, with
     // nothing left active or queued once the skipped member has settled.
     var center: [2]usize = .{ 0, 0 };
-    const settle_deadline = clock.nowMs() + 20_000;
+    const settle_deadline = clock.nowMs() + patience.wait(20_000);
     while (ocrCountsIn(allocator, app, child.win, null, &.{ "0 queued", "Copy 2" }, 2, 1, &center)) : (pumpRenameFor(app, 50))
         if (@min(center[0], center[1]) > 0 or clock.nowMs() >= settle_deadline) break;
     if (@min(center[0], center[1]) == 0) {
@@ -11194,7 +11195,7 @@ fn filesCompareSyncStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: [
         return "files compare: the background menu has no Paste Special";
     }
     var sub: ?u32 = null;
-    const sub_deadline = clock.nowMs() + 8_000;
+    const sub_deadline = clock.nowMs() + patience.wait(8_000);
     while (sub == null and clock.nowMs() < sub_deadline) sub = newestPopupExcept(app, menu);
     const submenu = sub orelse return "files compare: Paste Special opened no submenu";
     _ = app.waitVisualSettle(submenu, 120, 5_000, 0.1, null);
@@ -11203,7 +11204,7 @@ fn filesCompareSyncStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: [
         return "files compare: Paste Special offers no Compare / Sync";
     }
     var cmp_win: ?u32 = null;
-    const cmp_deadline = clock.nowMs() + 20_000;
+    const cmp_deadline = clock.nowMs() + patience.wait(20_000);
     while (cmp_win == null and clock.nowMs() < cmp_deadline) cmp_win = hasToplevelOtherThan(app, known[0..n_known]);
     const cw = cmp_win orelse return "files compare: no Compare / Sync window opened";
     if (!viewerWaitOcr(allocator, app, cw, "EXTRA", 30_000)) {
@@ -11282,7 +11283,7 @@ fn filesBrowserBugsStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: [
     {
         const launched = app.windowGeometry(child.win) orelse return "files bugs: the window has no size";
         app.resizeWindow(child.win, 1400, launched.h) catch return "files bugs: widening the window failed";
-        const deadline = clock.nowMs() + 10_000;
+        const deadline = clock.nowMs() + patience.wait(10_000);
         while ((app.windowGeometry(child.win) orelse return "files bugs: window vanished").w < 1400) {
             if (clock.nowMs() >= deadline) return "files bugs: the window never took the wider size";
             pumpFor(app, 100);
@@ -11460,7 +11461,7 @@ fn filesBrowserBugsStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: [
     defer allocator.free(open.px);
     if (wsChangedPixels(closed.px, open.px) == 0) return "files bugs: Information vanished before the close click";
     app.clickEx(child.win, toggle.x, toggle.y, 1, 80, 1) catch return "files bugs: closing Information failed";
-    const close_deadline = clock.nowMs() + 10_000;
+    const close_deadline = clock.nowMs() + patience.wait(10_000);
     while (true) {
         pumpRenameFor(app, 25);
         _ = app.drainLive(2_000);
@@ -11686,7 +11687,7 @@ fn filesSelectionBugsStage(allocator: std.mem.Allocator, app: *appdrive.App, rt:
         return "files selection: the link's menu has no Properties";
     }
     const props_win = blk: {
-        const deadline = clock.nowMs() + 15_000;
+        const deadline = clock.nowMs() + patience.wait(15_000);
         while (clock.nowMs() < deadline) {
             if (newWindow(app, newest)) |w| break :blk w;
         }
@@ -15875,7 +15876,7 @@ fn themeSingletonStage(allocator: std.mem.Allocator, maybe_app: ?*appdrive.App, 
     if (!told(allocator, sock, .{ .cmd = "action", .pane = pane, .data = "detach_tab" })) return "detaching from the secondary was not ok";
     // Wall clock, as in `waitPopup`: a pump-counted budget ran out while
     // the teardown was still queued behind the main window's frames.
-    const gone_deadline = clock.nowMs() + 20_000;
+    const gone_deadline = clock.nowMs() + patience.wait(20_000);
     while (clock.nowMs() < gone_deadline) {
         _ = app.drainLive(250);
         if (app.windowGone(secondary) and app.windowGone(prefs_id)) break;
@@ -17536,7 +17537,7 @@ fn capturePickPath(app: *appdrive.App, pick: u32, path: []const u8) bool {
 /// the write, so the file is polled with a bound rather than read once.
 fn waitCapturePng(allocator: std.mem.Allocator, app: *appdrive.App, path: [:0]const u8) ?[]const u8 {
     var bytes: ?[]u8 = null;
-    const deadline = clock.nowMs() + 10_000;
+    const deadline = clock.nowMs() + patience.wait(10_000);
     while (bytes == null and clock.nowMs() < deadline) {
         bytes = readFileAlloc(allocator, path);
         if (bytes == null) pumpFor(app, 25);
@@ -17621,7 +17622,7 @@ fn pixelBox(shot: appdrive.App.RgbaShot, rgb: [3]u8) PixelBox {
 
 /// Pump frames until `done` accepts the window's colour box, or 12 s.
 fn waitPixelBox(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, rgb: [3]u8, ctx: anytype, comptime done: fn (@TypeOf(ctx), PixelBox) bool) ?PixelBox {
-    const deadline = clock.nowMs() + 12_000;
+    const deadline = clock.nowMs() + patience.wait(12_000);
     while (clock.nowMs() < deadline) {
         _ = app.drainLive(250);
         const shot = app.snapshotRgba(win, null) catch continue;
@@ -18683,7 +18684,7 @@ fn quakeToggleStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path:
     const cfg_path = std.fmt.bufPrintSentinel(&cfg_buf, "{s}/sketerm/config.conf", .{rt}, 0) catch return "config path";
     if (!writeFile(cfg_path, "# smoke-e2e\napp_view = window\ngraphics_offload = true\n" ++ QUAKE_CONFIG_LINE ++ "quake_height_percent = 25\n"))
         return "could not rewrite config.conf";
-    const deadline = clock.nowMs() + 20_000;
+    const deadline = clock.nowMs() + patience.wait(20_000);
     while (clock.nowMs() < deadline) {
         if (app.windowGeometry(back)) |size| {
             if (size.w == 1920 and size.h == 270) break;
@@ -18725,7 +18726,7 @@ fn quakeStart(wl: [*:0]const u8, args: []const [*:0]const u8) ?[]const u8 {
     const pid = spawnSketermChild(g_app_id, wl, args);
     if (pid <= 0) return "fork for a second start failed";
     var status: c_int = 0;
-    const deadline = clock.nowMs() + 30_000;
+    const deadline = clock.nowMs() + patience.wait(30_000);
     while (clock.nowMs() < deadline) {
         if (c.waitpid(pid, &status, c.WNOHANG) == pid) {
             if (c.WIFEXITED(status) and c.WEXITSTATUS(status) == 0) return null;
@@ -19373,7 +19374,7 @@ fn badgeLayoutStage(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u3
     const want = std.fmt.bufPrint(&want_buf, "{d} idle", .{IDLE_PROBES}) catch return "summary text";
     var expander_id: ?[]u8 = null;
     defer if (expander_id) |id| allocator.free(id);
-    const deadline = clock.nowMs() + 20_000;
+    const deadline = clock.nowMs() + patience.wait(20_000);
     while (clock.nowMs() < deadline and expander_id == null) {
         if (a11yDump(allocator, app)) |json| {
             defer allocator.free(json);
