@@ -47,6 +47,7 @@ const Row = struct {
     alt: bool = false,
 };
 const Listing = struct {
+    frame: i64 = 0,
     scroll: f64 = 0,
     upper: f64 = 0,
     page: f64 = 0,
@@ -74,7 +75,14 @@ fn rows(label: []const u8, want: ?u32) !Listing {
     var wait = rig.within(5_000);
     if (want) |n| while (wait.more()) if (listing()) |l| if (l.n_items == n) break;
     rig.settle();
-    const l = listing() orelse return rig.fail("{s}: no rows: {s}", .{ label, rig.answer[0..@min(rig.answer.len, 600)] });
+    // Rows stand where they are said to once they are at the same place a frame later.
+    wait = rig.within(5_000);
+    var before: ?Listing = null;
+    const l = while (wait.more()) {
+        const now = listing() orelse continue;
+        if (before) |b| if (now.frame > b.frame and samePlaces(b, now)) break now;
+        before = now;
+    } else return rig.fail("{s}: no rows at rest: {s}", .{ label, rig.answer[0..@min(rig.answer.len, 600)] });
     rig.say("{s}: scroll {d:.0}/{d:.0}, {d} items, {d} rows visible ({s} .. {s}), focus {d} {s}, selected {d}{s}{s}, binds {d}, unmapped {d}", .{
         label,                             l.scroll,                            l.upper,
         l.n_items,                         l.rows.len,                          base(l.rows[0].path),
@@ -83,6 +91,12 @@ fn rows(label: []const u8, want: ?u32) !Listing {
         l.binds,                           l.unmapped,
     });
     return l;
+}
+
+fn samePlaces(a: Listing, b: Listing) bool {
+    if (a.rows.len != b.rows.len or a.scroll != b.scroll) return false;
+    for (a.rows, b.rows) |x, y| if (x.y != y.y or !std.mem.eql(u8, x.path, y.path)) return false;
+    return true;
 }
 
 const base = std.fs.path.basename;

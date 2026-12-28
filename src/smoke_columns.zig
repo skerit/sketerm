@@ -93,6 +93,14 @@ fn run() !void {
     try rig.start(.{});
     try rig.resize(WIDTH, HEIGHT);
     try rig.tell(.{ .cmd = "browser-here", .pane = 1, .data = rig.path("files", .{}) });
+    // Before their first layout all of them are a few pixels wide; after it they fill the view, since Name expands.
+    var wait = rig.within(10_000);
+    while (wait.more()) {
+        const l = (rig.ask(struct { listing: Listing = .{} }, .{ .cmd = "browser-columns", .pane = 1 }) orelse continue).listing;
+        var total: f64 = 1;
+        for (l.columns) |col| total += col.width;
+        if (l.viewport > 0 and total >= @as(f64, @floatFromInt(l.viewport))) break;
+    }
     const first = try columns("initial");
     rig.shot("1-initial", .{});
     if (check(first)) |why| return rig.fail("initial: {s}", .{why});
