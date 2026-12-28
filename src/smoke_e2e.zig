@@ -615,6 +615,8 @@ const Part = struct {
     /// More lines for config.conf.
     config: []const u8 = "",
     env: []const [2][*:0]const u8 = &.{},
+    /// A stage ends a process by a crash, whose memory takes ten seconds to be kept.
+    crashes: bool = false,
     gui_arg: ?[*:0]const u8 = null,
     /// The file the main GUI's stderr goes to, for a stage that reads it.
     gui_log: ?[:0]const u8 = null,
@@ -719,7 +721,7 @@ const PARTS = [_]Part{
     .{ .name = "PANEL_PICKER", .stages = &.{
         stage(panelPickerStage, .{ .app, .sock, .rt }, "panel picker: palette/keybind open in a tab and in a window, close, teardown"),
     } },
-    .{ .name = "WEB_HUNG", .needs_web = true, .env = &.{.{ "SKETERM_WEB_HUNG_MS", "2500" }}, .stages = &.{
+    .{ .name = "WEB_HUNG", .needs_web = true, .crashes = true, .env = &.{.{ "SKETERM_WEB_HUNG_MS", "1500" }}, .stages = &.{
         stage(webHungStage, .{ .app, .sock }, "web hung page: the strip came up over a page that loops, Stop ended its script, then the page, and Reload brought it back"),
     } },
     .{ .name = "FILES_TRANSFERS", .own_windows = true, .stages = &.{
@@ -730,7 +732,7 @@ const PARTS = [_]Part{
         displayStage(debugEventsLogStage, .{}, "--debug-events: applied daemon events and snapshot swaps reached stderr"),
     } },
     .{ .name = "FILES_SELECT", .stages = &.{files_select} },
-    .{ .name = "OFFLOAD", .gui_log = "zig-out/smoke-e2e-offload-wayland.log", .env = &.{WAYLAND_TRACE}, .stages = &.{
+    .{ .name = "OFFLOAD", .gui_log = "zig-out/smoke-e2e-offload-wayland.log", .env = &.{ WAYLAND_TRACE, .{ "SKETERM_OFFLOAD_FRAMES", std.fmt.comptimePrint("{d}", .{OFFLOAD_FRAMES}) } }, .stages = &.{
         stage(offloadPolicyStage, .{ .app, .sock }, null),
         stage(offloadTraceStage, .{ .app, .win }, null),
     } },
@@ -1263,8 +1265,15 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (!writeFile(cfg, config_text)) return fail("could not write the isolated config.conf");
     }
 
+    if (the_part.crashes) {
+        var limit: c.struct_rlimit = undefined;
+        if (c.getrlimit(c.RLIMIT_CORE, &limit) != 0) return fail("reading the limit of a core file");
+        limit.rlim_cur = 0;
+        if (c.setrlimit(c.RLIMIT_CORE, &limit) != 0) return fail("setting the limit of a core file");
+    }
     if (isPart("OFFLOAD") and !rejectOffloadedContent(rt)) return fail("offload CSS write");
 
+    if (!platform.is_macos and !desktopSettings(rt)) return fail("writing the desktop's settings failed");
     // The runs that keep the GUI's stderr for themselves have no use for it.
     var icon_tee: c_int = -1;
     if (!platform.is_macos and the_part.gui_log == null) {
@@ -1615,7 +1624,7 @@ fn offloadTraceStage(allocator: std.mem.Allocator, app: *appdrive.App, win: u32)
     child_pid = 0;
     if (status != 0) return "offload GUI exited abnormally";
     if (c.system("python3 dist/test-offload-trace.py --self-test") != 0) return "offload trace parser self-tests failed";
-    if (c.system("python3 dist/test-offload-trace.py zig-out/smoke-e2e-offload-wayland.log") != 0) return "offload callback generation bound failed";
+    if (c.system(std.fmt.comptimePrint("python3 dist/test-offload-trace.py --limit {d} zig-out/smoke-e2e-offload-wayland.log", .{OFFLOAD_FRAMES + 32})) != 0) return "offload callback generation bound failed";
     return null;
 }
 
@@ -7254,6 +7263,9 @@ fn expectOffload(allocator: std.mem.Allocator, app: *appdrive.App, mapped: u32, 
     return whyf("offload properties: mapped={d}, enabled={d}, hidden={d}, hidden-enabled={d}; expected mapped/enabled={d}, hidden>={d}, hidden-enabled=0", .{ counts[0], counts[1], counts[2], counts[3], mapped, min_hidden });
 }
 
+/// After as many frames the part's GUI retires a surface (`ui/offload.zig` has more).
+const OFFLOAD_FRAMES = 48;
+
 fn offloadPolicyStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]const u8) ?[]const u8 {
     if (platform.is_macos) return null;
     const keep = listedPaneIds(allocator, sock) orelse return "offload initial roster failed";
@@ -7296,7 +7308,7 @@ fn offloadPolicyStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:
     if (!told(allocator, sock, .{ .cmd = "send-text", .pane = panes[1], .data = "sh -c 'trap exit INT; i=0; while :; do printf \\rFRAME-%s $i; i=$((i+1)); sleep 0.02; done'\n" })) return "offload redraw command failed";
     // Two renewals and a half: a surface that is never renewed asks for
     // more callbacks than the trace checker allows it well before the end.
-    const frames_wanted = @import("ui/offload.zig").FRAME_BUDGET * 5 / 2;
+    const frames_wanted = OFFLOAD_FRAMES * 5 / 2;
     // A wall-clock budget for the frames measured the build, not the
     // offload: the dev-profile daemon (self-hosted codegen) filters this
     // full-width damage at ~4 frames/s, where the release daemon does
@@ -17133,6 +17145,25 @@ const WATCH_GUI_LOG: [:0]const u8 = "zig-out/smoke-e2e-watch-gui.log";
 /// menus and the palette draw, and what a real theme got wrong.
 const LYING_ICONS = [_][]const u8{ "utilities-terminal-symbolic", "system-file-manager-symbolic", "text-javascript" };
 
+/// The desktop's settings are the rig's own. No caret in an entry blinks: GTK
+/// fades it, and that draws the whole window sixty times a second for ten.
+fn desktopSettings(rt: [:0]const u8) bool {
+    var buf: [512:0]u8 = undefined;
+    for ([_][]const u8{ "gtk-4.0", "glib-2.0", "glib-2.0/settings" }) |dir| {
+        const path = std.fmt.bufPrintSentinel(&buf, "{s}/{s}", .{ rt, dir }, 0) catch return false;
+        if (c.mkdir(path.ptr, 0o700) != 0 and std.posix.errno(-1) != .EXIST) return false;
+    }
+    const keyfile = std.fmt.bufPrintSentinel(&buf, "{s}/glib-2.0/settings/keyfile", .{rt}, 0) catch return false;
+    if (!writeFile(keyfile, "[org/gnome/desktop/interface]\ncursor-blink=false\n")) return false;
+    // Read where the schema of the desktop is not installed.
+    const ini = std.fmt.bufPrintSentinel(&buf, "{s}/gtk-4.0/settings.ini", .{rt}, 0) catch return false;
+    if (!writeFile(ini, "[Settings]\ngtk-cursor-blink=false\n")) return false;
+    _ = c.setenv("GSETTINGS_BACKEND", "keyfile", 1);
+    // Else the desktop's settings portal names the user's own theme.
+    _ = c.setenv("GDK_DEBUG", "no-portals", 1);
+    return true;
+}
+
 /// Give the GUI an icon theme whose cache names files that are gone, and
 /// keep its stderr, where GTK reports each one it was sent to.
 /// @return the descriptor for the GUI's stderr; -1 when GTK's cache tool is missing.
@@ -17140,19 +17171,16 @@ fn lyingIconTheme(rt: [:0]const u8) !c_int {
     var cmd_buf: [2048]u8 = undefined;
     const cmd = try std.fmt.bufPrintSentinel(&cmd_buf,
         \\set -e; command -v gtk4-update-icon-cache >/dev/null || exit 7
-        \\cd {s}; mkdir -p icons/Liar/apps/16 gtk-4.0 glib-2.0/settings
+        \\cd {s}; mkdir -p icons/Liar/apps/16
         \\printf '[Icon Theme]\nName=Liar\nInherits=Adwaita,hicolor\nDirectories=apps/16\n[apps/16]\nSize=16\nType=Scalable\nMinSize=8\nMaxSize=512\n' > icons/Liar/index.theme
         \\for n in {s} {s} {s}; do echo '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"/>' > icons/Liar/apps/16/$n.svg; done
         \\gtk4-update-icon-cache -q -f icons/Liar; rm icons/Liar/apps/16/*.svg
-        \\printf '[Settings]\ngtk-icon-theme-name=Liar\ngtk-print-backends=file\n' > gtk-4.0/settings.ini
-        \\printf "[org/gnome/desktop/interface]\nicon-theme='Liar'\n" > glib-2.0/settings/keyfile
+        \\printf 'gtk-icon-theme-name=Liar\ngtk-print-backends=file\n' >> gtk-4.0/settings.ini
+        \\printf "icon-theme='Liar'\n" >> glib-2.0/settings/keyfile
     , .{ rt, LYING_ICONS[0], LYING_ICONS[1], LYING_ICONS[2] }, 0);
     const status = c.system(cmd.ptr);
     if (c.WIFEXITED(status) and c.WEXITSTATUS(status) == 7) return -1;
     if (status != 0) return error.ThemeFailed;
-    _ = c.setenv("GSETTINGS_BACKEND", "keyfile", 1);
-    // Else the desktop's settings portal names the user's own theme.
-    _ = c.setenv("GDK_DEBUG", "no-portals", 1);
 
     // Through tee: a failing run still shows the GUI's own words.
     var pipe: [2]c_int = undefined;
