@@ -886,7 +886,7 @@ fn addSpinRowU16(
     c.adw_action_row_set_subtitle(@ptrCast(@alignCast(row)), subtitle);
     const sctx = ctx.allocator.create(SpinU16Ctx) catch return;
     sctx.* = .{ .allocator = ctx.allocator, .parent = ctx, .field = field, .on_change = on_change };
-    const handler = c.g_signal_connect_data(row, "changed", @ptrCast(&spinU16Changed), @ptrCast(sctx), @ptrCast(cast.destroyCtx(SpinU16Ctx)), c.G_CONNECT_DEFAULT);
+    const handler = c.g_signal_connect_data(row, "notify::value", @ptrCast(&spinU16Changed), @ptrCast(sctx), @ptrCast(cast.destroyCtx(SpinU16Ctx)), c.G_CONNECT_DEFAULT);
     if (field == &ctx.cfg.tab_sidebar_width) {
         ctx.tab_sidebar_width_row = row;
         ctx.tab_sidebar_width_handler = handler;
@@ -894,7 +894,7 @@ fn addSpinRowU16(
     c.adw_preferences_group_add(group, @ptrCast(@alignCast(row)));
 }
 
-fn spinU16Changed(spin: *c.AdwSpinRow, user: ?*anyopaque) callconv(.c) void {
+fn spinU16Changed(spin: *c.AdwSpinRow, _: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
     const sctx = cast.userData(SpinU16Ctx, user);
     const v = c.adw_spin_row_get_value(spin);
     sctx.field.* = @intFromFloat(@max(0.0, v));
@@ -917,11 +917,11 @@ fn addSpinRowU32(
     c.adw_action_row_set_subtitle(@ptrCast(@alignCast(row)), subtitle);
     const sctx = ctx.allocator.create(SpinU32Ctx) catch return;
     sctx.* = .{ .allocator = ctx.allocator, .parent = ctx, .field = field, .on_change = on_change };
-    _ = c.g_signal_connect_data(row, "changed", @ptrCast(&spinU32Changed), @ptrCast(sctx), @ptrCast(cast.destroyCtx(SpinU32Ctx)), c.G_CONNECT_DEFAULT);
+    _ = c.g_signal_connect_data(row, "notify::value", @ptrCast(&spinU32Changed), @ptrCast(sctx), @ptrCast(cast.destroyCtx(SpinU32Ctx)), c.G_CONNECT_DEFAULT);
     c.adw_preferences_group_add(group, @ptrCast(@alignCast(row)));
 }
 
-fn spinU32Changed(spin: *c.AdwSpinRow, user: ?*anyopaque) callconv(.c) void {
+fn spinU32Changed(spin: *c.AdwSpinRow, _: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
     const sctx = cast.userData(SpinU32Ctx, user);
     const v = c.adw_spin_row_get_value(spin);
     sctx.field.* = @intFromFloat(@max(0.0, v));
@@ -944,11 +944,11 @@ fn addSpinRowI16(
     c.adw_action_row_set_subtitle(@ptrCast(@alignCast(row)), subtitle);
     const sctx = ctx.allocator.create(SpinI16Ctx) catch return;
     sctx.* = .{ .allocator = ctx.allocator, .parent = ctx, .field = field, .on_change = on_change };
-    _ = c.g_signal_connect_data(row, "changed", @ptrCast(&spinI16Changed), @ptrCast(sctx), @ptrCast(cast.destroyCtx(SpinI16Ctx)), c.G_CONNECT_DEFAULT);
+    _ = c.g_signal_connect_data(row, "notify::value", @ptrCast(&spinI16Changed), @ptrCast(sctx), @ptrCast(cast.destroyCtx(SpinI16Ctx)), c.G_CONNECT_DEFAULT);
     c.adw_preferences_group_add(group, @ptrCast(@alignCast(row)));
 }
 
-fn spinI16Changed(spin: *c.AdwSpinRow, user: ?*anyopaque) callconv(.c) void {
+fn spinI16Changed(spin: *c.AdwSpinRow, _: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
     const sctx = cast.userData(SpinI16Ctx, user);
     const v = c.adw_spin_row_get_value(spin);
     sctx.field.* = @intFromFloat(v);
@@ -986,11 +986,11 @@ fn addSpinRowF32Step(
     c.adw_action_row_set_subtitle(@ptrCast(@alignCast(row)), subtitle);
     const sctx = ctx.allocator.create(SpinF32Ctx) catch return;
     sctx.* = .{ .allocator = ctx.allocator, .parent = ctx, .field = field, .on_change = on_change };
-    _ = c.g_signal_connect_data(row, "changed", @ptrCast(&spinF32Changed), @ptrCast(sctx), @ptrCast(cast.destroyCtx(SpinF32Ctx)), c.G_CONNECT_DEFAULT);
+    _ = c.g_signal_connect_data(row, "notify::value", @ptrCast(&spinF32Changed), @ptrCast(sctx), @ptrCast(cast.destroyCtx(SpinF32Ctx)), c.G_CONNECT_DEFAULT);
     c.adw_preferences_group_add(group, @ptrCast(@alignCast(row)));
 }
 
-fn spinF32Changed(spin: *c.AdwSpinRow, user: ?*anyopaque) callconv(.c) void {
+fn spinF32Changed(spin: *c.AdwSpinRow, _: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
     const sctx = cast.userData(SpinF32Ctx, user);
     const v: f32 = @floatCast(c.adw_spin_row_get_value(spin));
     sctx.field.* = v;
