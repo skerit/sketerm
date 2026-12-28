@@ -4291,7 +4291,13 @@ fn expectMouseOffset(m: *Mcp, arena: std.mem.Allocator, want: []const u8, compti
     const got = while (true) {
         const off = capSc(arena, m.callTool("web_eval", "{\"code\":\"String(window.off)\"}"), "mouse offset probe", false).get("value").?.object.get("value").?.string;
         if (!std.mem.eql(u8, off, "undefined")) break off;
-        if (nowMs() > until) fail("the click never reached the page: " ++ what);
+        if (nowMs() > until) {
+            // Whether the page had painted when the click came, and whether it hears a second one.
+            say(m.callTool("web_eval", "{\"code\":\"JSON.stringify([document.visibilityState,performance.now(),performance.getEntriesByType('paint')])\"}"));
+            say(m.callToolTimeout("web_act", "{\"name\":\"Probe\"}", 30_000));
+            say(m.callTool("web_eval", "{\"code\":\"'after a second click: '+window.off\"}"));
+            fail("the click never reached the page: " ++ what);
+        }
         _ = c.usleep(20_000);
     };
     if (!std.mem.eql(u8, got, want)) {
@@ -8743,12 +8749,18 @@ fn webNavStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u
         const r = capSc(arena, m.recvLine(40_000), "wn: a wait past the timeout", false);
         if (!r.get("wait").?.object.get("met").?.bool) fail("wn: a wait past the timeout was not met by the page that came");
     }
-    // Back and forward come from the page cache, with no load to see.
+    // Back and forward come from the page cache, with no load to see. An engine
+    // short of memory asks the server again, which answers for these two.
+    _ = capSc(arena, m.callTool("web_navigate", std.fmt.bufPrint(&args, "{{\"url\":\"http://127.0.0.1:{d}/page\"}}", .{http.lis.port}) catch unreachable), "wn: a page to go back to", false);
     _ = capSc(arena, m.callTool("web_navigate", std.fmt.bufPrint(&args, "{{\"url\":\"http://127.0.0.1:{d}/final\"}}", .{http.lis.port}) catch unreachable), "wn: a page to go back from", false);
     for ([_]struct { action: []const u8, title: []const u8 }{ .{ .action = "back", .title = "nav-page" }, .{ .action = "forward", .title = "nav-final" }, .{ .action = "reload", .title = "nav-final" } }) |case| {
         const t0 = nowMs();
-        const r = capSc(arena, m.callTool("web_navigate", std.fmt.bufPrint(&args, "{{\"action\":\"{s}\"}}", .{case.action}) catch unreachable), "wn: a history step", false);
-        if (!r.get("settled").?.bool) fail("wn: a history step did not settle");
+        const line = arena.dupe(u8, m.callTool("web_navigate", std.fmt.bufPrint(&args, "{{\"action\":\"{s}\"}}", .{case.action}) catch unreachable)) catch fail("oom");
+        const r = capSc(arena, line, "wn: a history step", false);
+        if (!r.get("settled").?.bool) {
+            say(line);
+            fail("wn: a history step did not settle");
+        }
         expectFact(r, "title", case.title, "wn: a history step ended on the wrong page");
         if (nowMs() - t0 > 5000) fail("wn: a history step waited out its budget");
     }
