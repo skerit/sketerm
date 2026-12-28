@@ -343,16 +343,8 @@ pub fn applyPendingSelect(self: *BrowserView, tab: *BTab) void {
         },
         .icons => {
             const flowbox = tab.flowbox orelse return;
-            var index: c_int = 0;
-            while (c.gtk_flow_box_get_child_at_index(flowbox, index)) |child| : (index += 1) {
-                const data = c.g_object_get_data(@ptrCast(child), "sketerm-row") orelse continue;
-                const row: *RowCtx = @ptrCast(@alignCast(data));
-                if (tab.selected.contains(row.path)) {
-                    c.gtk_flow_box_select_child(flowbox, child);
-                } else {
-                    c.gtk_flow_box_unselect_child(flowbox, child);
-                }
-            }
+            pushGridSelection(tab, flowbox);
+            if (!tab.rendering) onGridSelectionChanged(flowbox, tab);
         },
     }
     if (tab.selected.items.len == 1) {
@@ -1224,7 +1216,16 @@ pub fn renderGrid(self: *BrowserView, tab: *BTab) void {
         }
         position += 1;
     }
-    // Restore selection.
+    pushGridSelection(tab, fb);
+}
+
+/// Exactly the tiles in `tab.selected` end up selected. It is not read back
+/// after each tile: the first one would add those that still are, and the
+/// files selected before a paste stayed so beside the pasted one.
+fn pushGridSelection(tab: *BTab, fb: *c.GtkFlowBox) void {
+    const was = tab.rendering;
+    tab.rendering = true;
+    defer tab.rendering = was;
     var i: c_int = 0;
     while (c.gtk_flow_box_get_child_at_index(fb, i)) |child| : (i += 1) {
         const data = c.g_object_get_data(@ptrCast(child), "sketerm-row") orelse continue;
