@@ -524,15 +524,6 @@ pub fn run(allocator: std.mem.Allocator, sock_path: []const u8, exe: [*:0]const 
         if (c.symlink(target.ptr, link.ptr) != 0) fail("symlink the per-user socket to the rig broker");
     }
 
-    // 1. carol registers once and leaves: her durable address is known
-    //    from now on (the expiry case mails her while she is away).
-    {
-        var carol = stage.server("carol", null);
-        carol.initialize();
-        expectStr(registered(&carol, arena, "carol"), "alias", "carol", "1. carol's alias");
-        carol.closeStdinWait();
-    }
-
     // -- a. two named servers see each other --
     // 2. alice and bob register under SKETERM_PEER_NAME: capabilities
     //    report peers available, durable, with that name as their alias.
@@ -742,7 +733,15 @@ pub fn run(allocator: std.mem.Allocator, sock_path: []const u8, exe: [*:0]const 
     std.debug.print("smoke: peers: a pane server is p-<origin id>, durable across a restart, handed mail not redelivered, a standing-in server takes the address over ok\n", .{});
 
     // -- e. expiry --
-    // 16. alice -> carol (away since step 1): queued; past the TTL
+    // 15f. carol registers and leaves: her durable address is known for a
+    //    mail TTL from now, so this stands right before the mail to her.
+    {
+        var carol = stage.server("carol", null);
+        carol.initialize();
+        expectStr(registered(&carol, arena, "carol"), "alias", "carol", "15f. carol's alias");
+        carol.closeStdinWait();
+    }
+    // 16. alice -> carol (away since 15f): queued; past the TTL
     //     alice's peer_read says that nobody read it, and that it is kept.
     const late = send(&alice, arena, "carol", "you will read this late", "16. send to away carol");
     expectStr(late, "outcome", "queued", "16. outcome");
