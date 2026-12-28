@@ -1,8 +1,7 @@
 //! A loopback HTTPS server with a throwaway self-signed certificate,
 //! for the smoke rigs (smoke-web's certificate stages, smoke-mcp's
-//! refused open). Needs `openssl`; when it is missing or the port never
-//! comes up, `start` answers null and the caller SKIPS rather than
-//! fails. Libc only, so both dependency sets can import it.
+//! refused open). Needs `openssl`; when it is missing, `start` answers
+//! null and the caller SKIPS rather than fails. Libc only, so both dependency sets can import it.
 
 const std = @import("std");
 const c = @import("c.zig").c;
@@ -68,10 +67,32 @@ pub fn start(dir: []const u8) ?Server {
         "1",       "-nodes", "-subj", "/CN=localhost",
     })) return null;
 
-    // A port derived from the pid keeps two concurrent rigs apart
-    // without a discovery protocol; a busy one simply fails to serve
-    // and the stage skips.
-    const port: u16 = @intCast(20000 + @mod(c.getpid(), 20000));
+    // One that another program takes meanwhile ends openssl at once.
+    for (0..5) |_| if (serve(dir, key, crt)) |server| return server;
+    return null;
+}
+
+/// A loopback port nobody listens on right now, by the kernel's choice.
+fn freePort() ?u16 {
+    const fd = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
+    if (fd < 0) return null;
+    defer _ = c.close(fd);
+    var addr = loopback(0);
+    var len: c.socklen_t = @sizeOf(c.struct_sockaddr_in);
+    if (c.bind(fd, @ptrCast(&addr), len) != 0 or c.getsockname(fd, @ptrCast(&addr), &len) != 0) return null;
+    return std.mem.bigToNative(u16, addr.sin_port);
+}
+
+fn loopback(port: u16) c.struct_sockaddr_in {
+    var addr = std.mem.zeroes(c.struct_sockaddr_in);
+    addr.sin_family = c.AF_INET;
+    addr.sin_port = std.mem.nativeToBig(u16, port);
+    addr.sin_addr.s_addr = std.mem.nativeToBig(u32, 0x7f000001);
+    return addr;
+}
+
+fn serve(dir: []const u8, key: [:0]const u8, crt: [:0]const u8) ?Server {
+    const port = freePort() orelse return null;
     var port_buf: [16]u8 = undefined;
     const port_z = std.fmt.bufPrintSentinel(&port_buf, "{d}", .{port}, 0) catch return null;
 
@@ -103,14 +124,13 @@ pub fn start(dir: []const u8) ?Server {
         _ = c.execvp("openssl", @ptrCast(@constCast(&vec)));
         c._exit(127);
     }
-    // Wait for the port to accept, which is also how a dead openssl
-    // (missing binary, busy port) is noticed.
-    const deadline = clock.nowMs() + 5000;
+    const deadline = clock.nowMs() + 30_000;
     while (clock.nowMs() < deadline) {
+        const up = probePort(port);
         var status: c_int = 0;
         if (c.waitpid(pid, &status, c.WNOHANG) == pid) return null;
-        if (probePort(port)) return .{ .pid = pid, .port = port };
-        _ = c.usleep(100_000);
+        if (up) return .{ .pid = pid, .port = port };
+        _ = c.usleep(20_000);
     }
     _ = c.kill(pid, c.SIGKILL);
     var status: c_int = 0;
@@ -122,9 +142,6 @@ pub fn probePort(port: u16) bool {
     const fd = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
     if (fd < 0) return false;
     defer _ = c.close(fd);
-    var addr = std.mem.zeroes(c.struct_sockaddr_in);
-    addr.sin_family = c.AF_INET;
-    addr.sin_port = std.mem.nativeToBig(u16, port);
-    addr.sin_addr.s_addr = std.mem.nativeToBig(u32, 0x7f000001);
+    var addr = loopback(port);
     return c.connect(fd, @ptrCast(&addr), @sizeOf(c.struct_sockaddr_in)) == 0;
 }
