@@ -81,6 +81,7 @@ RIGS = {
 # Not here: smoke-a11y needs a Mac.
 NOT_HERE = {"smoke-a11y-macos"}
 # These are not rigs in a program of many; each name is one test in a script or a share of the unit tests.
+COMPILES = ("zig16/compiles",)  # after the build, which the others wait for; how long it takes says nothing about next time
 CHECKS = ("check-core", "portable-x86_64-linux-musl", "portable-aarch64-macos")
 
 
@@ -451,7 +452,7 @@ class Round:
         others = [p for p in self.running if p is not self.build]
         if part.alone:
             return not self.running
-        if any(p.alone for p in others):
+        if any(p.alone for p in others) or (self.build and part.name in COMPILES):
             return False
         for kind in part.kinds:
             if sum(kind in p.kinds for p in others) >= KINDS[kind]:
@@ -503,7 +504,7 @@ class Round:
     def reap(self):
         for part in [p for p in self.running if p is not self.build]:
             seconds = time.monotonic() - part.started
-            most = max(180, 5 * part.expected("seconds", 80))
+            most = LIMIT if part.name in COMPILES else max(180, 5 * part.expected("seconds", 80))
             if part.process.poll() is None:
                 if seconds > most and not part.killed:
                     part.killed = f"ended after {seconds:.0f} s, {most:.0f} was the limit"
