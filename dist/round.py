@@ -266,6 +266,13 @@ def carries(pid, mark):
     return False
 
 
+def threads_used():
+    """Seconds that the round's threads have worked, for anybody."""
+    ours = {f"cpu{n}" for n in os.sched_getaffinity(0)}
+    rows = (l.split() for l in open("/proc/stat"))
+    return sum(sum(map(int, r[1:4] + r[6:9])) for r in rows if r[0] in ours) / os.sysconf("SC_CLK_TCK")
+
+
 def cpu_seconds(group):
     return int(re.search(r"usage_usec (\d+)", (group / "cpu.stat").read_text())[1]) / 1e6
 
@@ -364,6 +371,7 @@ class Round:
         self.build = None
         self.build_cores = self.most_memory = self.busy = 0
         self.busy_was = None
+        self.used_before = threads_used()
         self.free = min(GIGABYTES << 10, available() - 3000)
 
     def clock(self):
@@ -482,13 +490,14 @@ class Round:
         for kind in part.kinds:
             if sum(kind in p.kinds for p in others) >= KINDS[kind]:
                 return False
-        if others and self.busy + 0.5 > THREADS * self.options.load:
+        if len(others) > 1 and self.busy + 0.5 > THREADS * self.options.load:  # whoever it is that keeps them busy
             return False
         cores = self.build_cores + sum(p.expected("cores", 1) for p in others)
         memory = (megabytes(self.build.group) + 1500 if self.build and self.build.group else 0) \
             + sum(max(p.peak, p.expected("megabytes", 700)) for p in others)
         return not others or (cores + part.expected("cores", 1) <= THREADS * self.options.load
-                              and memory + part.expected("megabytes", 700) <= self.free)
+                              and memory + part.expected("megabytes", 700) <= self.free
+                              and part.expected("megabytes", 700) + 3000 <= available())
 
     def start_parts(self):
         for part in list(self.waiting):
@@ -515,11 +524,10 @@ class Round:
                 self.build_was = cpu, at
         elif not self.build:
             self.build_cores = 0
-        if self.groups.top:
-            cpu, at = cpu_seconds(self.groups.top), time.monotonic()
-            was, then = self.busy_was or (cpu, at - 1)
-            self.busy = (self.busy + (cpu - was) / (at - then)) / 2
-            self.busy_was = cpu, at
+        used, at = threads_used(), time.monotonic()
+        was, then = self.busy_was or (used, at - 1)
+        self.busy = (self.busy + (used - was) / (at - then)) / 2
+        self.busy_was = used, at
 
     def finish_numbers(self, part):
         part.seconds = time.monotonic() - part.started
@@ -643,7 +651,7 @@ class Round:
             f.write("part\tseconds\tcpu\tMB\n" + "".join(f"{p.name}\t{p.seconds:.1f}\t{p.cpu:.1f}\t{p.peak}\n" for p in slowest))
         tests = sum(len(l) for name, l in self.skips.items() if name.startswith("unit"))
         if tests:
-            say(f"note: {tests} unit tests say SKIP (need a Mac or a screen): grep SKIP zig-out/round/logs/unit*/*.log")
+            say(f"note: {tests} unit tests say SKIP (they need a Mac, or a screen, which only unit-screen has): grep SKIP zig-out/round/logs/unit*/*.log")
         for name, lines in self.skips.items():
             self.notes += [f"{name}: {l}" for l in lines if not name.startswith("unit")]
         for note in self.notes:
@@ -657,6 +665,9 @@ class Round:
         cpu = sum(p.cpu for p in self.finished)
         say(f"\nround: {len(self.done)} passed, {len(self.failed)} failed, {total:.0f} s; processor {cpu:.0f} s in the parts, "
             f"memory at most {self.most_memory / 1024:.1f} GB, {resource.getrusage(resource.RUSAGE_CHILDREN).ru_oublock / (2 << 20):.1f} GB written to disk")
+        others = (threads_used() - self.used_before - cpu_seconds(self.groups.top)) / total if self.groups.top else 0
+        if others > 1:
+            say(f"round: others kept {others:.1f} of its {THREADS} threads busy meanwhile, so it took longer than it needs")
         if late:
             say(f"round: FAILED, it takes at most {LIMIT} s")
         return 1 if self.failed or late else 0

@@ -93,11 +93,11 @@ python3 dist/round.py --list      # the names, with seconds, cores and memory of
 One `zig build round-build` makes every program in one graph. The rigs are three programs there
 (`src/smoke_rigs_{gui,core,web}.zig`, chosen by file name in `src/smoke/many.zig`), so what they
 share is compiled once. A part starts as soon as its programs are built, the slowest of last time
-first, while there is room: 12 processor threads of which three quarters may be busy, 16 GB, a
-number of windows and browser helpers. Everything runs in one systemd scope behind the user's
-programs and each part in a cgroup of its own, which measures it and ends whatever it leaves
-running. Logs are in `zig-out/round/logs/`, the numbers of each part in `zig-out/round/times.tsv`,
-and what the scheduler remembers in `~/.cache/sketerm/round/`.
+first, while there is room: 12 processor threads of which three quarters may be busy, with the
+work of others counted, 16 GB, a number of windows and browser helpers. Everything runs in one
+systemd scope behind the user's programs and each part in a cgroup of its own, which measures it
+and ends whatever it leaves running. Logs are in `zig-out/round/logs/`, the numbers of each part
+in `zig-out/round/times.tsv`, and what the scheduler remembers in `~/.cache/sketerm/round/`.
 
 **The round fails when it takes more than 10 minutes**, and prints the ten slowest parts each
 time. There is no second try: a part that fails has failed. A rig that fails on a busy machine has
