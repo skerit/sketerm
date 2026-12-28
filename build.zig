@@ -2545,10 +2545,7 @@ fn configureCoreDeps(
 ) void {
     mod.addImport("cbindings", cbindings_mod);
     addPkgConfig(b, mod, "fribidi");
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/stb_image_impl.c"),
-        .flags = &.{ "-O2", "-Wno-unused-function", "-Wno-unused-but-set-variable" },
-    });
+    addCObject(b, mod, "vendor/stb_image_impl.c", &.{ "-O2", "-Wno-unused-function", "-Wno-unused-but-set-variable" });
     addZstd(b, mod);
     mod.addIncludePath(b.path("vendor"));
     addAgentAdapters(b, mod); // the daemon reads its peers' screens (mux/peerwork.zig)
@@ -2564,13 +2561,27 @@ fn configureShippableCoreDeps(
 ) void {
     mod.addImport("cbindings", cbindings_mod);
     addPkgConfigIncludes(b, mod, "fribidi");
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/stb_image_impl.c"),
-        .flags = &.{ "-O2", "-Wno-unused-function", "-Wno-unused-but-set-variable" },
-    });
+    addCObject(b, mod, "vendor/stb_image_impl.c", &.{ "-O2", "-Wno-unused-function", "-Wno-unused-but-set-variable" });
     addZstd(b, mod);
     mod.addIncludePath(b.path("vendor"));
     addAgentAdapters(b, mod);
+}
+
+/// A C file as an object of its own, built the way `mod` is. Added to the module itself it is compiled again for
+/// every program that has the module: zstd takes clang 21 s, and there are 25 of them. Objects with the same
+/// settings are one entry of the cache, so each is compiled once.
+fn addCObject(b: *std.Build, mod: *std.Build.Module, comptime file: []const u8, flags: []const []const u8) void {
+    const own = b.createModule(.{
+        .target = mod.resolved_target,
+        .optimize = mod.optimize,
+        .link_libc = true,
+        .strip = mod.strip,
+        .sanitize_c = mod.sanitize_c,
+        .pic = mod.pic,
+        .omit_frame_pointer = mod.omit_frame_pointer,
+    });
+    own.addCSourceFile(.{ .file = b.path(file), .flags = flags });
+    mod.addObject(b.addObject(.{ .name = comptime std.fs.path.stem(file), .root_module = own }));
 }
 
 /// Vendored single-file zstd, compiled statically into every artifact
@@ -2579,10 +2590,7 @@ fn configureShippableCoreDeps(
 /// so it links the native daemon, the GUI, AND the musl-static portable
 /// binary alike. See vendor/zstd/PROVENANCE.txt.
 fn addZstd(b: *std.Build, mod: *std.Build.Module) void {
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/zstd/zstd.c"),
-        .flags = &.{ "-O3", "-Wno-unused-function", "-Wno-unused-but-set-variable", "-Wno-unused-parameter" },
-    });
+    addCObject(b, mod, "vendor/zstd/zstd.c", &.{ "-O3", "-Wno-unused-function", "-Wno-unused-but-set-variable", "-Wno-unused-parameter" });
     addPixfilterObject(b, mod);
 }
 
@@ -2983,10 +2991,7 @@ fn configureSysDeps(
         addPkgConfig(b, mod, "libpulse");
         addPkgConfig(b, mod, "libpulse-mainloop-glib");
     }
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/stb_image_impl.c"),
-        .flags = &.{ "-O2", "-Wno-unused-function", "-Wno-unused-but-set-variable" },
-    });
+    addCObject(b, mod, "vendor/stb_image_impl.c", &.{ "-O2", "-Wno-unused-function", "-Wno-unused-but-set-variable" });
     // VP9/WebM app-window recording (videorec.zig) — GUI-side only; the
     // daemon (configureCoreDeps) links no libvpx and stays libc-clean.
     addPkgConfig(b, mod, "vpx");
