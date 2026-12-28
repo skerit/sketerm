@@ -93,6 +93,8 @@ pub const OpenFile = struct {
     /// A look at the file on disk came to nothing because of a save; it is
     /// taken when that ends.
     look_again: bool = false,
+    /// A save was asked for during a save, which has the text of its start.
+    save_again: bool = false,
     /// Undoing to the old disk state while a different write is pending still needs protection.
     saving_state: ?u64 = null,
     save_as_spec: ?[]u8 = null,

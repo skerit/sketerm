@@ -609,7 +609,8 @@ pub fn saveTab(view: *EditorView, tab: *ETab) void {
         return;
     }
     if (tab.file.io_gen != 0) {
-        view.setStatusText("A save is already in flight.");
+        tab.file.save_again = true;
+        view.setStatusText("It is saved again when this save is done.");
         return;
     }
     if (tab.file.spec == null) {
@@ -707,6 +708,9 @@ fn onIoDone(file: *OpenFile, job: *IoJob) void {
             onSaveDone(view, tab, job);
             // It may have closed with the save.
             const f = openfile.find(id) orelse return;
+            const again = f.save_again and job.ok and !job.conflict;
+            f.save_again = false;
+            if (again and f.front().isDirty()) return saveTab(f.front().view, f.front());
             // A refused save has just said what is there.
             if (f.look_again and !job.conflict) lookAgain(f);
             f.look_again = false;
