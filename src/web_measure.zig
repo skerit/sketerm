@@ -10,11 +10,15 @@
 //!   only way to reproduce fractional-scale geometry on a headless box.
 //! - `--secs N` pumps that long; the GUI's own `SKETERM_WEB_LAT` /
 //!   `SKETERM_WEB_STATS` probes print to stderr meanwhile.
+//! - `--size WxH` and `--gpu` set the display's pixels and use the real
+//!   graphics card, for what only shows on a big window or a real driver.
+//! - `--screen WxH` is what a window that maximizes itself gets, in the
+//!   window's own (scaled) units.
 //! - `--shot PATH` writes the LAST composited frame (physical pixels,
 //!   exactly what the compositor was handed) as PNG for pixel metrics.
 //!
 //! Usage: sketerm-web-measure --url file:///... [--scale120 180]
-//!        [--secs 20] [--shot /tmp/out.png] [--env K=V]...
+//!        [--secs 20] [--shot /tmp/out.png] [--size WxH] [--gpu] [--screen WxH] [--env K=V]...
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -22,6 +26,7 @@ const c = @import("c.zig").c;
 const unsetEnv = @import("util/env.zig").unset;
 const platform = @import("util/platform.zig");
 const appdrive = @import("ipc/appdrive.zig");
+const clock = @import("util/clock.zig");
 
 const SESSION = "web-measure";
 
@@ -88,6 +93,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var shot_path: ?[]const u8 = null;
     var extra_env: [16][]const u8 = undefined;
     var n_env: usize = 0;
+    var size: []const u8 = "1920x1080";
+    var gpu = false;
+    var screen: ?[2]u32 = null;
     var i: usize = 1;
     while (i < argv.len) : (i += 1) {
         const a = std.mem.span(argv[i]);
@@ -100,6 +108,16 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         } else if (std.mem.eql(u8, a, "--secs") and i + 1 < argv.len) {
             i += 1;
             secs = std.fmt.parseInt(u32, std.mem.span(argv[i]), 10) catch 20;
+        } else if (std.mem.eql(u8, a, "--size") and i + 1 < argv.len) {
+            i += 1;
+            size = std.mem.span(argv[i]);
+        } else if (std.mem.eql(u8, a, "--screen") and i + 1 < argv.len) {
+            i += 1;
+            var it = std.mem.splitScalar(u8, std.mem.span(argv[i]), 'x');
+            const w = std.fmt.parseInt(u32, it.first(), 10) catch return 2;
+            screen = .{ w, std.fmt.parseInt(u32, it.rest(), 10) catch return 2 };
+        } else if (std.mem.eql(u8, a, "--gpu")) {
+            gpu = true;
         } else if (std.mem.eql(u8, a, "--shot") and i + 1 < argv.len) {
             i += 1;
             shot_path = std.mem.span(argv[i]);
@@ -146,7 +164,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     }
     g_mux_sock = mux_sock;
 
-    const r = runDisplayCli(allocator, &.{ "create", "--name", SESSION, "--ttl", "600", "--json", "--socket", mux_sock });
+    const create = [_][]const u8{ "create", "--name", SESSION, "--ttl", "600", "--json", "--socket", mux_sock, "--size", size, "--gpu" };
+    const r = runDisplayCli(allocator, create[0 .. create.len - @intFromBool(!gpu)]);
     defer allocator.free(r.out);
     if (r.code != 0) return fail("display create failed");
     display_ready = true;
@@ -163,6 +182,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     drive = appdrive.App.attachExisting(allocator, SESSION, null, mux_sock, null) catch
         return fail("viewer attach failed");
     const app = drive.?;
+    if (screen) |wh| {
+        app.output_width = wh[0];
+        app.output_height = wh[1];
+    }
 
     // GUI child.
     const pid = c.fork();
@@ -173,7 +196,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         _ = c.setenv("WAYLAND_DISPLAY", &wl_z, 1);
         _ = c.setenv("GDK_BACKEND", "wayland", 1);
         _ = unsetEnv("DISPLAY");
-        _ = c.setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
+        if (!gpu) _ = c.setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
         _ = c.setenv("GTK_A11Y", "none", 1);
         // No first-run tour: a modal dialog would sit over the
         // browser frames this rig measures.
@@ -213,11 +236,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
     // Pump the viewer for the requested duration; the GUI's env-gated
     // probes do the talking on stderr.
-    var elapsed_ms: u64 = 0;
-    while (elapsed_ms < @as(u64, secs) * 1000) {
-        _ = app.pumpOnce(50);
-        elapsed_ms += 50;
-    }
+    const end = clock.nowMs() + @as(i64, secs) * 1000;
+    while (clock.nowMs() < end) _ = app.pumpOnce(50);
 
     if (shot_path) |sp| {
         const win_id: u32 = if (app.windows.items.len > 0) app.windows.items[0].id else return fail("no window for shot");
