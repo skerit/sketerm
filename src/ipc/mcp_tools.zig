@@ -1016,7 +1016,7 @@ const TOOL_DECLS = [_]ToolDef{
         .input_schema =
         \\{"type":"object","properties":{"app":{"type":"integer"},"timeout_ms":{"type":"integer","description":"Max wait (default 5000, max 120000 - larger values are clamped). A little before it is over you get what is known, and `unanswered` names the programs that hang or are slower"}}}
         ,
-        .output_schema = "{\"type\":\"object\",\"properties\":{\"bare\":{\"type\":\"boolean\"},\"unanswered\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"tree\":{\"type\":\"object\"}},\"required\":[\"bare\",\"tree\"]}",
+        .output_schema = "{\"type\":\"object\",\"properties\":{\"bare\":{\"type\":\"boolean\"},\"unanswered\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Only when the tree is incomplete: the programs that did not answer in time; their node ids begin with these names\"},\"tree\":{\"type\":\"object\"}},\"required\":[\"bare\",\"tree\"]}",
     },
     .{
         .name = "app_record_start",
