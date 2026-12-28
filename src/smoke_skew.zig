@@ -26,6 +26,11 @@
 //!     write (`fsjournal.Refused`). The old daemon must not delete its source at
 //!     Retry, nor this build after that; without the mark it does.
 //!
+//!   peer mail: this build's sessions on the old daemon, an old server on this
+//!     build's, a mailbox that goes from one to the other and back, and a link
+//!     between the two, either way round. Mail arrives, nothing is asked back
+//!     of who cannot, and nobody is told that it was.
+//!
 //! Not exercised, with a printed SKIP: an OLD CLIENT attaching. The old
 //! GUI needs its commit's GTK build, and an old sketerm-mux has no
 //! attaching client of its own. What an old client would make the old
@@ -65,6 +70,9 @@ const attachprobe = @import("mux/attachprobe.zig");
 const fsjournal = @import("mux/fsjournal.zig");
 const fsdrive = @import("ipc/fsdrive.zig");
 const Daemon = @import("mux/daemon.zig").Daemon;
+const peerclient = @import("mux/peerclient.zig");
+const peeraddr = @import("ipc/peeraddr.zig");
+const vocab = @import("agent/vocab.zig");
 
 const RIG = "test-skew";
 const alive = muxrig.alive;
@@ -660,6 +668,214 @@ fn refusedCut(allocator: std.mem.Allocator, n: usize, short: []const u8, old_bin
     if (c.access(src.ptr, c.F_OK) != 0 or c.access(dst.ptr, c.F_OK) != 0) fail("a file is gone", .{});
 }
 
+/// A session's peer link to the daemon at `sock`, registered as `address`.
+const Session = struct {
+    conn: *client_mod.Conn,
+    peer: peerclient.Peer,
+    arena: std.mem.Allocator,
+
+    fn open(arena: std.mem.Allocator, sock: []const u8, address: []const u8, recalls: bool) Session {
+        const conn = arena.create(client_mod.Conn) catch unreachable;
+        conn.* = connect(arena, sock);
+        var s = Session{ .conn = conn, .peer = .init(conn), .arena = arena };
+        s.peer.register(.{ .address = address, .durable = true, .slow_mail = true, .wakes_held = true, .recalls = recalls }) catch fail("register {s}", .{address});
+        while (true) {
+            const push = (s.peer.nextPush(arena, STEP_MS) catch |err| fail("register {s}: {s}", .{ address, @errorName(err) })) orelse fail("{s} is not registered", .{address});
+            if (push == .registered) return s;
+            // Mail that waited may come before what follows is read.
+            if (push != .deliver) fail("{s} is told {s}", .{ address, @tagName(push) });
+        }
+    }
+
+    fn close(s: *Session) void {
+        s.peer.deinit();
+        s.conn.deinit();
+    }
+
+    fn send(s: *Session, to: []const u8, text: []const u8) []const u8 {
+        const r = s.peer.send(s.arena, .{ .to = to, .text = text, .quiet = true }, STEP_MS) catch |err| fail("send to {s}: {s}", .{ to, @errorName(err) });
+        if (r.value.outcome == .refused) fail("mail to {s} was refused: {s}", .{ to, @tagName(r.value.reason.?) });
+        return r.value.id;
+    }
+
+    /// The next mail is `text`, and it is acked.
+    fn gets(s: *Session, text: []const u8) void {
+        const push = (s.peer.nextPush(s.arena, STEP_MS) catch |err| fail("mail: {s}", .{@errorName(err)})) orelse fail("'{s}' never came", .{text});
+        if (push != .deliver) fail("{s} came instead of '{s}'", .{ @tagName(push), text });
+        const d = push.deliver.value;
+        if (!std.mem.eql(u8, d.text, text)) fail("'{s}' came instead of '{s}'", .{ d.text, text });
+        s.peer.ack(&.{d.id}) catch |err| fail("ack: {s}", .{@errorName(err)});
+    }
+
+    fn getsNothing(s: *Session, comptime what: []const u8) void {
+        if (s.peer.nextPush(s.arena, 500) catch |err| fail(what ++ ": {s}", .{@errorName(err)})) |push| fail(what ++ ": {s} came", .{@tagName(push)});
+    }
+
+    fn expect(s: *Session, id: []const u8, why: vocab.RetractReason) void {
+        const r = s.peer.retract(s.arena, id, STEP_MS) catch |err| fail("retract: {s}", .{@errorName(err)});
+        const x = r.value.results[0];
+        if (x.outcome != .not_confirmed or x.reason != why) fail("retract says {s} ({s}), not {s}", .{ @tagName(x.outcome), if (x.reason) |q| @tagName(q) else "-", @tagName(why) });
+    }
+
+    /// The address under which this session's daemon lists `name` of the other computer.
+    fn far(s: *Session, name: []const u8) []const u8 {
+        const deadline = nowMs() + 30_000;
+        while (nowMs() < deadline) : (_ = c.usleep(100_000)) {
+            const l = s.peer.list(s.arena, STEP_MS) catch |err| fail("peer list: {s}", .{@errorName(err)});
+            for (l.value.peers) |p| {
+                const slash = std.mem.indexOfScalar(u8, p.address, '/') orelse continue;
+                if (std.mem.eql(u8, p.address[slash + 1 ..], name) and p.live) return p.address;
+            }
+        }
+        fail("{s} of the other computer is never listed", .{name});
+    }
+};
+
+/// @return whether the old daemon links computers.
+fn peerMail(allocator: std.mem.Allocator, n: usize, short: []const u8, old_bin: [:0]const u8, head_bin: [:0]const u8) bool {
+    var w: World = .{};
+    w.init(n);
+    defer w.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    step("{s} peer mail: this build's sessions on the old daemon", .{short});
+    var pid = muxrig.execBroker(RIG, old_bin, w.sock());
+    const links = blk: {
+        var probe = connect(arena, w.sock());
+        defer probe.deinit();
+        if (probe.caps.peers) break :blk probe.caps.peer_federation;
+        endBroker(pid);
+        std.debug.print(RIG ++ ": SKIP [{s} peer mail]: it has no peers\n", .{short});
+        return false;
+    };
+    const id = blk: {
+        var a = Session.open(arena, w.sock(), "p-a", true);
+        defer a.close();
+        var b = Session.open(arena, w.sock(), "p-b", true);
+        defer b.close();
+        if (a.peer.retracts()) fail("an old daemon says it takes messages back", .{});
+        const first = a.send("p-b", "one");
+        if (a.peer.retract(arena, first, STEP_MS)) |_| fail("an old daemon was asked for a message", .{}) else |err| if (err != error.Unsupported) fail("retract: {s}", .{@errorName(err)});
+        b.gets("one");
+        // Two wait for a session that is closed.
+        var closed = Session.open(arena, w.sock(), "p-c", true);
+        closed.close();
+        _ = c.usleep(200_000);
+        const waits = a.send("p-c", "two");
+        _ = a.send("p-c", "three");
+        break :blk arena.dupe(u8, waits) catch unreachable;
+    };
+    endBroker(pid);
+
+    step("{s} peer mail: this build's daemon goes on with its mailboxes", .{short});
+    pid = muxrig.execBroker(RIG, head_bin, w.sock());
+    {
+        var a = Session.open(arena, w.sock(), "p-a", true);
+        defer a.close();
+        // Whether the old daemon ever gave it to a server is not known.
+        a.expect(id, .no_record);
+        // An older server is asked for nothing.
+        var old = Session.open(arena, w.sock(), "p-old", false);
+        defer old.close();
+        const held = a.send("p-old", "four");
+        old.gets("four");
+        const more = a.send("p-old", "five");
+        a.expect(more, .older_server);
+        old.gets("five");
+        old.getsNothing("an old server after a retraction");
+        const read = a.peer.retract(arena, held, STEP_MS) catch |err| fail("retract: {s}", .{@errorName(err)});
+        if (read.value.results[0].outcome != .already_read) fail("mail an old server read is not known to be", .{});
+        // Taken back for good, one to a session that is closed.
+        var closed = Session.open(arena, w.sock(), "p-d", true);
+        closed.close();
+        _ = c.usleep(200_000);
+        const gone = a.peer.retract(arena, a.send("p-d", "six"), STEP_MS) catch |err| fail("retract: {s}", .{@errorName(err)});
+        if (gone.value.results[0].outcome != .retracted) fail("mail of a closed session is not taken back", .{});
+    }
+    const seven = blk: {
+        var a = Session.open(arena, w.sock(), "p-a", true);
+        defer a.close();
+        break :blk arena.dupe(u8, a.send("p-d", "seven")) catch unreachable;
+    };
+    endBroker(pid);
+
+    step("{s} peer mail: and the old daemon with this build's", .{short});
+    pid = muxrig.execBroker(RIG, old_bin, w.sock());
+    {
+        var d = Session.open(arena, w.sock(), "p-d", true);
+        defer d.close();
+        d.gets("seven");
+        d.getsNothing("a message this build took back");
+    }
+    endBroker(pid);
+
+    step("{s} peer mail: what the old one did meanwhile is not known", .{short});
+    pid = muxrig.execBroker(RIG, head_bin, w.sock());
+    defer endBroker(pid);
+    var a = Session.open(arena, w.sock(), "p-a", true);
+    defer a.close();
+    a.expect(seven, .no_record);
+    return links;
+}
+
+/// A hub and a member, one of each build. Mail goes both ways before and
+/// after this build was asked for a message: the old one was sent nothing
+/// that it cannot read.
+fn peerLink(allocator: std.mem.Allocator, n: usize, short: []const u8, hub_bin: [:0]const u8, member_bin: [:0]const u8, comptime old_is: enum { hub, member }) void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var mem: World = .{};
+    mem.init(n);
+    defer mem.deinit();
+    const mem_pid = muxrig.execBroker(RIG, member_bin, mem.sock());
+    defer endBroker(mem_pid);
+    step("{s} peer link: the old build is the " ++ @tagName(old_is), .{short});
+    var hub: World = .{};
+    hub.init(n + 1);
+    defer hub.deinit();
+    const ssh = std.fmt.allocPrintSentinel(arena, "{s}/ssh", .{hub.dir()}, 0) catch unreachable;
+    writeScript(ssh,
+        \\#!/bin/sh
+        \\[ "$1" = -G ] && {{ echo hostname 127.0.0.1; exit 0; }}
+        \\export XDG_RUNTIME_DIR="{s}" XDG_STATE_HOME="{s}/state" XDG_CONFIG_HOME="{s}/config"
+        \\exec "{s}" --proxy
+        \\
+    , .{ mem.dir(), mem.dir(), mem.dir(), member_bin });
+    const conf = std.fmt.allocPrintSentinel(arena, "{s}/config/sketerm", .{hub.dir()}, 0) catch unreachable;
+    mkdirZ(conf);
+    writeScript(std.fmt.allocPrintSentinel(arena, "{s}/config.conf", .{conf}, 0) catch unreachable, "peer_hub = true\n\n[domain.skewbox]\nhost = skewbox\ntransport = ssh\npeers = true\n", .{});
+    setenvZ("SKETERM_SSH", ssh);
+    setenvZ(peeraddr.HOST_ENV, "skewhub");
+    const hub_pid = muxrig.execBroker(RIG, hub_bin, hub.sock());
+    _ = unsetEnv("SKETERM_SSH");
+    _ = unsetEnv(peeraddr.HOST_ENV);
+    defer endBroker(hub_pid);
+
+    // This build's side asks; the other one has never heard of it.
+    const head_sock, const old_sock = switch (old_is) {
+        .hub => .{ mem.sock(), hub.sock() },
+        .member => .{ hub.sock(), mem.sock() },
+    };
+    var a = Session.open(arena, head_sock, "p-a", true);
+    defer a.close();
+    var b = Session.open(arena, old_sock, "p-b", true);
+    defer b.close();
+    const to_b = arena.dupe(u8, a.far("p-b")) catch unreachable;
+    const to_a = arena.dupe(u8, b.far("p-a")) catch unreachable;
+    const id = a.send(to_b, "one");
+    a.expect(id, .older_daemon);
+    b.gets("one");
+    _ = b.send(to_a, "two");
+    a.gets("two");
+    // The link is the one from before: nothing broke it.
+    _ = a.send(to_b, "three");
+    b.gets("three");
+    a.getsNothing("this build's side");
+    b.getsNothing("the old side");
+}
+
 pub fn main(init: std.process.Init.Minimal) u8 {
     const argv = init.args.vector;
     if (argv.len < 4 or (argv.len - 2) % 2 != 0) {
@@ -683,8 +899,12 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         reverse(allocator, n + 1, short, old_bin, head_bin);
         refusedCut(allocator, n + 2, short, old_bin, head_bin, false);
         refusedCut(allocator, n + 3, short, old_bin, head_bin, true);
+        if (peerMail(allocator, n + 4, short, old_bin, head_bin)) {
+            peerLink(allocator, n + 5, short, old_bin, head_bin, .hub);
+            peerLink(allocator, n + 7, short, head_bin, old_bin, .member);
+        } else std.debug.print(RIG ++ ": SKIP [{s} peer link]: it links no computers\n", .{short});
         std.debug.print(RIG ++ ": PASS {s}: old->head handover + adoption + GUI attach + probe, head->old likewise\n", .{short});
-        n += 4;
+        n += 9;
     }
     std.debug.print(RIG ++ ": PASS: {d} baseline(s)\n", .{(argv.len - 2) / 2});
     return 0;
