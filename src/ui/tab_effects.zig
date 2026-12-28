@@ -172,6 +172,9 @@ const SUSTAIN_THRESHOLD_US: f64 = 4_500_000;
 const SUSTAIN_FACTOR: f64 = 2.2;
 /// Cap on the sustain window so even near-threshold sources fade eventually.
 const SUSTAIN_MAX_US: f64 = 9_000_000;
+/// The shortest hold. Without it a source that draws ten times a second dims
+/// a little before each update, so its tab looks different in every frame.
+const STEADY_US: f64 = 300_000;
 
 fn auroraEnabled(s: TabSettings) bool {
     return s.show_activity;
@@ -191,15 +194,14 @@ fn auroraEval(page: *c.AdwTabPage, _: *const Config, _: TabSettings) Activation 
 /// inter-refresh EMA. Pure: no clock, no GTK — the testable core.
 fn auroraIntensity(elapsed_us: i64, ema_us: i64) f64 {
     const elapsed: f64 = @floatFromInt(elapsed_us);
-    if (elapsed <= 0) return 1.0;
 
     // Adaptive sustain: while a source keeps updating faster than the
     // threshold, hold the glow at full so it sweeps continuously instead
     // of fading and snapping on every update (e.g. htop's 2s refresh).
-    var hold: f64 = 0;
+    var hold: f64 = STEADY_US;
     if (ema_us > 0) {
         const ema: f64 = @floatFromInt(ema_us);
-        if (ema < SUSTAIN_THRESHOLD_US) hold = @min(ema * SUSTAIN_FACTOR, SUSTAIN_MAX_US);
+        if (ema < SUSTAIN_THRESHOLD_US) hold = @max(hold, @min(ema * SUSTAIN_FACTOR, SUSTAIN_MAX_US));
     }
     if (elapsed <= hold) return 1.0;
 
@@ -208,13 +210,19 @@ fn auroraIntensity(elapsed_us: i64, ema_us: i64) f64 {
     return 1.0 - fade / GLOW_DECAY_US;
 }
 
+/// Without a tick for this long, what is on show is of an earlier glow.
+const STALE_US = 500_000;
+
 /// Shared by every tab in one strip. The old Cairo path rasterized and
 /// uploaded two gradients into a full-size image for EACH tab EVERY frame.
 /// The colour field is identical across tabs: only geometry and opacity
 /// differ. Upload 65x5 + 65x1 texels once per frame and let GSK interpolate
 /// the same 64 horizontal colour stops and piecewise-linear vertical mask.
 pub const Renderer = struct {
-    frame_time: i64 = -1,
+    /// The moment that is on show.
+    shown_us: i64 = 0,
+    /// The next frame shows a later one.
+    due: bool = true,
     wash: ?*c.GdkTexture = null,
     border: ?*c.GdkTexture = null,
 
@@ -224,8 +232,17 @@ pub const Renderer = struct {
         self.* = .{};
     }
 
+    /// The tick of the strip was here. Until the next one the glow stands
+    /// still, whatever else has the strip drawn again: a title that changes
+    /// does, and with a dozen assistants one changes ten times a second.
+    pub fn advance(self: *Renderer) void {
+        self.due = true;
+    }
+
     fn prepare(self: *Renderer, frame_time: i64) bool {
-        if (self.frame_time == frame_time and self.wash != null and self.border != null) return true;
+        const age = frame_time - self.shown_us;
+        const fresh = !self.due and age >= 0 and age <= STALE_US;
+        if (fresh and self.wash != null and self.border != null) return true;
         const colors = auroraColors(@floatFromInt(frame_time));
         // Rows at y=0, .25, .5, .75, 1 reproduce the original mask's
         // stops (alpha .04 at 0, .16 at .75, .38 at 1) exactly.
@@ -243,7 +260,7 @@ pub const Renderer = struct {
             return false;
         };
         self.deinit();
-        self.* = .{ .frame_time = frame_time, .wash = next_wash, .border = next_border };
+        self.* = .{ .shown_us = frame_time, .due = false, .wash = next_wash, .border = next_border };
         return true;
     }
 };
@@ -524,17 +541,19 @@ const inactive_warning_effect = Effect{
 };
 
 test "aurora intensity: full at the stamp, fades to zero past decay" {
-    // No EMA: full while elapsed <= 0, linear fade, zero past the decay.
+    // No EMA: full until the next update of a busy source is overdue, then
+    // a linear fade, zero past the decay.
     try std.testing.expectEqual(@as(f64, 1.0), auroraIntensity(0, 0));
-    try std.testing.expectApproxEqAbs(@as(f64, 0.5), auroraIntensity(@intFromFloat(GLOW_DECAY_US / 2.0), 0), 1e-9);
-    try std.testing.expectEqual(@as(f64, 0.0), auroraIntensity(@intFromFloat(GLOW_DECAY_US), 0));
+    try std.testing.expectEqual(@as(f64, 1.0), auroraIntensity(@intFromFloat(STEADY_US), 0));
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), auroraIntensity(@intFromFloat(STEADY_US + GLOW_DECAY_US / 2.0), 0), 1e-9);
+    try std.testing.expectEqual(@as(f64, 0.0), auroraIntensity(@intFromFloat(STEADY_US + GLOW_DECAY_US), 0));
 }
 
 test "aurora sustain: a steady source holds full past the bare decay" {
     // A 1.5s-refresh source (htop) is held full for SUSTAIN_FACTOR× its
     // period, well past where the no-sustain curve would have faded out.
     const ema: i64 = 1_500_000;
-    const at_decay: i64 = @intFromFloat(GLOW_DECAY_US);
+    const at_decay: i64 = @intFromFloat(STEADY_US + GLOW_DECAY_US);
     try std.testing.expectEqual(@as(f64, 0.0), auroraIntensity(at_decay, 0));
     try std.testing.expectEqual(@as(f64, 1.0), auroraIntensity(at_decay, ema));
 }
@@ -612,8 +631,10 @@ test "a glow that is drawn half as often goes just as fast" {
             var renderer: Renderer = .{};
             defer renderer.deinit();
             var frame: i64 = 0;
-            while (frame <= 2 * fps) : (frame += 1)
+            while (frame <= 2 * fps) : (frame += 1) {
+                renderer.advance();
                 try std.testing.expect(renderer.prepare(1_000_000 + @divTrunc(frame * 1_000_000, fps)));
+            }
             var pixels: [65 * 5]u32 = undefined;
             c.gdk_texture_download(renderer.wash.?, @ptrCast(&pixels), 65 * 4);
             return pixels;
@@ -622,4 +643,20 @@ test "a glow that is drawn half as often goes just as fast" {
     const often = try Shown.after(30);
     try std.testing.expectEqualSlices(u32, &often, &try Shown.after(15));
     try std.testing.expectEqualSlices(u32, &often, &try Shown.after(5));
+}
+
+test "the glow stands still until the next tick" {
+    const t = std.testing;
+    var renderer: Renderer = .{};
+    defer renderer.deinit();
+    try t.expect(renderer.prepare(1_000_000));
+    const first = renderer.wash.?;
+    try t.expect(renderer.prepare(1_100_000));
+    try t.expectEqual(first, renderer.wash.?);
+    renderer.advance();
+    try t.expect(renderer.prepare(1_100_000));
+    try t.expectEqual(@as(i64, 1_100_000), renderer.shown_us);
+    // One that ended a while ago does not begin again where it was.
+    try t.expect(renderer.prepare(5_000_000));
+    try t.expectEqual(@as(i64, 5_000_000), renderer.shown_us);
 }

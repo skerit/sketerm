@@ -1247,6 +1247,7 @@ fn onTick(user: ?*anyopaque) callconv(.c) c.gboolean {
     }
     // Never the tabs themselves: `snapshotTab` changes what is in their slot.
     if (dragging or slides_changed or effects_changed) c.gtk_widget_queue_draw(self.box);
+    self.effect_renderer.advance();
     if (any_active or dragging or self.verify_teardown) self.ensureTick();
     // One-shot: ensureTick also handles map/unmap and teardown.
     return 0;
