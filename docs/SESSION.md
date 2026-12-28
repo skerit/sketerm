@@ -25023,7 +25023,7 @@ is `zig fmt`-clean under 0.16.
 - The round before a landing was 38 `zig build` steps one after the other: 60 minutes at night and
   84 by day, mostly compiling the same code into 25 rig programs and waiting for timers with one
   or four parts at a time. `python3 dist/round.py` (`zig build round`) builds everything once, in
-  one graph, and runs some 190 parts side by side from one queue, on 12 threads behind the user's
+  one graph, and runs some 250 parts side by side from one queue, on 12 threads behind the user's
   programs, with limits on memory, windows and browser helpers. It fails above ten minutes.
 - The rigs are three programs in the round, told apart by the name of their link
   (`src/smoke/many.zig`). Each part has a cgroup of its own, so what it used is known, what it
@@ -25033,3 +25033,11 @@ is `zig fmt`-clean under 0.16.
 - Zig 0.16 now looks at every program and rig for compile errors and writes none of them.
 - Found on the way: the coverage library put its traps into OLD daemons of the same name (the skew
   gate's), and smoke-fs read a git record from a loop's copy of it.
+- What running side by side found in the program: the browser helper died when an untrusted view with
+  hundreds of waiting loads ran out of time (they were let go after `stop_load`, now before it), and
+  an ended MCP server left its folder when the daemon still tidied up in it.
+- `smoke-unit-screen` runs the 17 unit tests that need a screen; nothing had ever set their variables.
+- zstd and stb_image are objects of their own in `build.zig`: a build from nothing compiled them 25
+  times, a third of its processor time. The rigs' watch over the browser's processes cost a core.
+- On Zig 0.17 a release build after a commit carried the stamp of the commit before: git is asked
+  every time now.
