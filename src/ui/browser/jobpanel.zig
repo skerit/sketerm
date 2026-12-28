@@ -21,14 +21,18 @@ const c = @import("../../c.zig").c;
 const clipboard = @import("../clipboard.zig");
 const progress = @import("../../filebrowser/progress.zig");
 const xferlist = @import("../../filebrowser/xferlist.zig");
+const transfer = @import("../../filebrowser/transfer.zig");
+const file_transfers = @import("../file_transfers.zig");
 
 const ActiveTransfer = @import("types.zig").ActiveTransfer;
 const BrowserView = @import("view.zig").BrowserView;
 const HostConn = @import("types.zig").HostConn;
 const JobOp = @import("types.zig").JobOp;
 const classicmenu = @import("classicmenu.zig");
+const pointAt = @import("colview.zig").Controls.center;
 const cssutil = @import("../cssutil.zig");
 const copyZ = @import("../../filebrowser/format.zig").copyZN;
+const clipUtf8 = @import("../../util/strz.zig").clipUtf8;
 const fmtSize = @import("../../filebrowser/format.zig").fmtSize;
 const jobs = @import("jobs.zig");
 const cast = @import("../../util/cast.zig");
@@ -256,6 +260,8 @@ const Card = struct {
     bar_data: ?*BarData = null,
     spark: ?*c.GtkWidget = null,
     spark_data: ?*Spark = null,
+    /// The X of a transfer that is over.
+    dismiss: ?*c.GtkWidget = null,
 };
 
 /// Per-row measurement plus the widgets of each surface's current build.
@@ -305,6 +311,8 @@ pub const Panel = struct {
     center_signature: u64 = 0,
     center_built: bool = false,
     summary: ?*c.GtkLabel = null,
+    center_clear: ?*c.GtkWidget = null,
+    center_note: ?*c.GtkLabel = null,
     scroller: ?*c.GtkWidget = null,
     scroll_restore: c.guint = 0,
     scroll_state: ?ScrollState = null,
@@ -319,10 +327,15 @@ pub const Panel = struct {
     pop_rows: ?*c.GtkWidget = null,
     pop_summary: ?*c.GtkLabel = null,
     pop_clear: ?*c.GtkWidget = null,
+    pop_note: ?*c.GtkLabel = null,
+    pop_show_all: ?*c.GtkWidget = null,
     pop_scroller: ?*c.GtkWidget = null,
     pop_signature: u64 = 0,
     pop_built: bool = false,
     pulse_src: c.guint = 0,
+    /// Why the last click on an X or on "Clear Finished" left something in the
+    /// list, or what went with an entry: said below the heading, where he looks.
+    note_buf: [900:0]u8 = @splat(0),
 
     /// Disarm the rate/stall tick and the pulse timer. Idempotent, and
     /// the one to call when the widget tree dies: both end in widgets.
@@ -1338,14 +1351,14 @@ fn wireJobsButton(self: *BrowserView, btn: *c.GtkWidget, ctx_in: JobBtnCtx) bool
         .pause => "Pause",
         .resume_ => "Resume",
         .cancel => "Cancel",
-        .dismiss => "Dismiss",
+        .dismiss => "Dismiss: take it off this list; no file is changed",
         .move_up => "Move up in the queue",
         .move_down => "Move down in the queue",
         .expand => "Show details",
         .retry => "Retry this transfer using its saved progress; completed items stay completed",
         .close_center => "Close the Transfer Center",
         .show_all => "Open the Transfer Center",
-        .clear_done => "Clear Finished",
+        .clear_done => "Clear Finished: take all that is done, canceled or failed off this list; no file is changed",
     };
     c.gtk_widget_set_tooltip_text(btn, tip);
     _ = c.g_signal_connect_data(btn, "clicked", @ptrCast(&onJobBtn), @ptrCast(ctx), @ptrCast(&JobBtnCtx.free), c.G_CONNECT_DEFAULT);
@@ -1355,6 +1368,8 @@ fn wireJobsButton(self: *BrowserView, btn: *c.GtkWidget, ctx_in: JobBtnCtx) bool
 pub fn onJobBtn(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(JobBtnCtx, user);
     const self = ctx.view;
+    // What was said about the click before this one is over.
+    if (ctx.kind == .dismiss or ctx.kind == .clear_done or ctx.kind == .retry) setNote(self, "");
     if (ctx.kind == .expand) {
         // Expansion is view state, kept on the meter so it survives the
         // rebuild that repaints the expander icon.
@@ -1391,10 +1406,7 @@ pub fn onJobBtn(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
                 self.setStatus("could not persist transfer cancellation");
                 return;
             },
-            .dismiss => if (!service.dismissMediated(token)) {
-                self.setStatus("could not persist transfer dismissal");
-                return;
-            },
+            .dismiss => _ = dismissToken(self, service, token),
             .pause => service.setPaused(token, true),
             .resume_ => service.setPaused(token, false),
             .retry => if (!jobs.retryAfterAck(self, token)) service.retryMediated(token),
@@ -1477,13 +1489,7 @@ pub fn onJobBtn(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
                             return;
                         }
                         self.cancelScheduledRetry(retry.token);
-                        if (j.undo_op) |u| u.destroy(self.allocator);
-                        if (j.undo_trash_orig) |o| self.allocator.free(o);
-                        if (j.history_op) |op| op.destroy(self.allocator);
-                        retry.destroy(self.allocator);
-                        self.allocator.free(j.label);
-                        self.allocator.destroy(j);
-                        _ = self.jobs.orderedRemove(i);
+                        jobs.removeJobRow(self, i);
                         self.setStatus("canceling transfer safely; cleaning destination staging data");
                         self.renderJobs();
                         return;
@@ -1505,77 +1511,126 @@ pub fn onJobBtn(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
                 }
             }
         },
-        .dismiss => {
-            var i: usize = 0;
-            while (i < self.jobs.items.len) : (i += 1) {
-                const j = self.jobs.items[i];
-                if (j.hc == hc and j.job == ctx.job) {
-                    if (j.retry) |retry| {
-                        if (self.transfer_service) |service| {
-                            if (!service.dismissMediated(retry.token)) {
-                                self.setStatus("could not persist transfer dismissal");
-                                return;
-                            }
-                        }
-                        self.cancelScheduledRetry(retry.token);
-                    }
-                    if (j.undo_op) |u| u.destroy(self.allocator);
-                    if (j.undo_trash_orig) |o| self.allocator.free(o);
-                    if (j.retry) |r| r.destroy(self.allocator);
-                    self.allocator.free(j.label);
-                    self.allocator.destroy(j);
-                    _ = self.jobs.orderedRemove(i);
-                    break;
-                }
-            }
+        .dismiss => for (self.jobs.items, 0..) |j, i| {
+            if (j.hc != hc or j.job != ctx.job) continue;
+            dismissJob(self, i);
+            break;
         },
         .move_up, .move_down, .expand, .close_center, .show_all, .clear_done => {},
     }
     self.renderJobs();
 }
 
-/// Dismiss every settled row in one go: the Transfer Center's "Clear
-/// finished" and the strip's dismiss on a green/red summary line. Same
-/// semantics as pressing each row's own dismiss.
-fn clearFinished(self: *BrowserView) void {
+/// Say what a click on an X or on "Clear Finished" came to, or take that back.
+fn setNote(self: *BrowserView, text: []const u8) void {
+    const panel = &self.jobs_panel;
+    _ = copyZ(&panel.note_buf, clipUtf8(text, panel.note_buf.len - 1));
+    for ([_]?*c.GtkLabel{ panel.pop_note, panel.center_note }) |label| showNote(panel, label orelse continue);
+    // The popover may close with the click.
+    if (text.len > 0) self.setStatus(std.mem.sliceTo(&panel.note_buf, 0));
+}
+
+fn showNote(panel: *const Panel, label: *c.GtkLabel) void {
+    c.gtk_label_set_text(label, &panel.note_buf);
+    c.gtk_widget_set_visible(@ptrCast(@alignCast(label)), @intFromBool(panel.note_buf[0] != 0));
+}
+
+/// Take one entry off the list for good, and say what it was the only word on.
+pub fn dismissToken(self: *BrowserView, service: *file_transfers.Service, token: []const u8) file_transfers.Service.Dismissed {
+    var words_buf: [700]u8 = undefined;
+    const words = service.lastWords(&words_buf, token);
+    const came_to = service.dismissMediated(token);
+    var buf: [900]u8 = undefined;
+    setNote(self, switch (came_to) {
+        .gone => if (words.len == 0) "" else std.fmt.bufPrint(&buf, "Taken off the list. {s}", .{words}) catch words,
+        .canceling => "Not taken off the list: it is still being canceled, and goes when that is done.",
+        .unsaved => "Not taken off the list: its record cannot be written. Is the disk full?",
+    });
+    return came_to;
+}
+
+fn dismissJob(self: *BrowserView, index: usize) void {
+    if (self.jobs.items[index].retry) |retry| {
+        if (self.transfer_service) |service| if (dismissToken(self, service, retry.token) != .gone) return;
+        self.cancelScheduledRetry(retry.token);
+    }
+    jobs.removeJobRow(self, index);
+}
+
+/// What "Clear Finished" did with the entries, and why some are still there.
+const Cleared = struct {
+    gone: usize = 0,
+    canceling: usize = 0,
+    unsaved: usize = 0,
+    owed: usize = 0,
+    /// The one that is named of those left for the user. Its record stays.
+    name: []const u8 = "",
+    worst: transfer.Owed = .nothing,
+
+    fn count(self: *Cleared, came_to: file_transfers.Service.Dismissed) void {
+        switch (came_to) {
+            .gone => self.gone += 1,
+            .canceling => self.canceling += 1,
+            .unsaved => self.unsaved += 1,
+        }
+    }
+
+    fn leave(self: *Cleared, name: []const u8, owed: transfer.Owed) void {
+        if (@intFromEnum(owed) > @intFromEnum(self.worst)) {
+            self.name = name;
+            self.worst = owed;
+        }
+        self.owed += 1;
+    }
+
+    fn note(self: Cleared, buf: []u8) []const u8 {
+        var w = std.Io.Writer.fixed(buf);
+        if (self.owed == 1) w.print("{s} stays in the list: {s}. Retry it, or take it off with its X. ", .{ self.name, self.worst.why() }) catch {};
+        if (self.owed > 1) w.print("{d} stay in the list because they need you. {s}: {s}. Retry them, or take each off with its X. ", .{ self.owed, self.name, self.worst.why() }) catch {};
+        if (self.canceling > 0) w.print("{d} still being canceled. ", .{self.canceling}) catch {};
+        if (self.unsaved > 0) w.print("{d} not taken off: the records cannot be written. Is the disk full? ", .{self.unsaved}) catch {};
+        if (w.buffered().len == 0 and self.gone == 0) w.writeAll("Nothing in the list is over yet.") catch {};
+        return std.mem.trimEnd(u8, w.buffered(), " ");
+    }
+};
+
+/// Take everything that is over off the list in one go, save what the user has
+/// to see to and only its entry tells him.
+pub fn clearFinished(self: *BrowserView) void {
+    var arena = std.heap.ArenaAllocator.init(self.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cleared: Cleared = .{};
     if (self.transfer_service) |service| {
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        if (service.rows(arena.allocator(), @ptrCast(self))) |rows| {
-            for (rows) |d| {
-                const terminal = d.state == .done or d.state == .failed or d.state == .canceled;
-                if (!terminal) continue;
-                if (!service.dismissMediated(d.token)) {
-                    self.setStatus("could not persist transfer dismissal");
-                    break;
-                }
-            }
-        } else |_| {}
+        for (service.rows(a, @ptrCast(self)) catch &.{}) |d| {
+            if (transfer.active(d.state)) continue;
+            if (d.owed != .nothing) cleared.leave(d.label, d.owed) else cleared.count(service.dismissMediated(d.token));
+        }
     }
     var i: usize = 0;
     while (i < self.jobs.items.len) {
         const j = self.jobs.items[i];
-        const successor_active = jobs.copySuccessorActive(self, j);
-        if (!j.terminal() or j.retry_scheduled or successor_active) {
+        if (!j.terminal() or j.retry_scheduled or jobs.copySuccessorActive(self, j)) {
             i += 1;
             continue;
         }
-        if (j.retry) |retry| {
-            if (self.transfer_service) |service| {
-                if (!service.dismissMediated(retry.token)) {
-                    self.setStatus("could not persist transfer dismissal");
-                    return;
-                }
-            }
-            self.cancelScheduledRetry(retry.token);
+        var owed: transfer.Owed = if (j.state == .failed) .of(j.messageText()) else .nothing;
+        var came_to: file_transfers.Service.Dismissed = .gone;
+        if (j.retry) |retry| if (self.transfer_service) |service| {
+            if (owed == .nothing) owed = service.owedTo(retry.token);
+            if (owed == .nothing) came_to = service.dismissMediated(retry.token);
+        };
+        if (owed != .nothing) cleared.leave(j.label, owed) else cleared.count(came_to);
+        if (owed != .nothing or came_to != .gone) {
+            i += 1;
+            continue;
         }
-        if (j.undo_op) |u| u.destroy(self.allocator);
-        if (j.undo_trash_orig) |o| self.allocator.free(o);
-        if (j.retry) |r| r.destroy(self.allocator);
-        self.allocator.free(j.label);
-        self.allocator.destroy(j);
-        _ = self.jobs.orderedRemove(i);
+        if (j.retry) |retry| self.cancelScheduledRetry(retry.token);
+        jobs.removeJobRow(self, i);
     }
+    if (cleared.gone > 0) self.setStatusFmt("{d} taken off the list of transfers", .{cleared.gone});
+    var buf: [900]u8 = undefined;
+    setNote(self, cleared.note(&buf));
     self.renderJobs();
 }
 
@@ -1896,6 +1951,7 @@ fn applyRow(row: Row, meter: *Meter, card: *Card) void {
         var z: [512:0]u8 = undefined;
         c.gtk_label_set_text(label, copyZ(&z, row.message));
         c.gtk_widget_set_visible(@ptrCast(@alignCast(label)), if (row.message.len > 0) 1 else 0);
+        c.gtk_widget_set_tooltip_text(@ptrCast(@alignCast(label)), if (row.message.len > 0) &z else null);
     }
     if (card.spark_data) |data| data.take(&meter.sampler);
     if (card.spark) |spark| c.gtk_widget_queue_draw(spark);
@@ -2045,8 +2101,7 @@ fn buildCard(self: *BrowserView, parent: *c.GtkWidget, row: Row, meter: *Meter) 
         jobsButton(self, head, "view-refresh-symbolic", identityCtx(self, row, .retry));
     if (row.controls.cancel)
         jobsButton(self, head, "process-stop-symbolic", identityCtx(self, row, .cancel));
-    if (row.controls.dismiss)
-        jobsButton(self, head, "window-close-symbolic", identityCtx(self, row, .dismiss));
+    const dismiss = if (row.controls.dismiss) jobsButtonIn(self, head.?, "window-close-symbolic", identityCtx(self, row, .dismiss)) else null;
     c.gtk_box_append(@ptrCast(card), head);
 
     var bar: ?*c.GtkWidget = null;
@@ -2133,6 +2188,7 @@ fn buildCard(self: *BrowserView, parent: *c.GtkWidget, row: Row, meter: *Meter) 
         .bar_data = bar_data,
         .spark = spark,
         .spark_data = spark_data,
+        .dismiss = dismiss,
     };
     applyRow(row, meter, &meter.center);
 }
@@ -2219,7 +2275,7 @@ fn buildPopCard(self: *BrowserView, parent: *c.GtkWidget, row: Row, meter: *Mete
     if (row.controls.cancel)
         jobsButton(self, head, "process-stop-symbolic", identityCtx(self, row, .cancel));
     if (row.controls.dismiss)
-        jobsButton(self, head, "window-close-symbolic", identityCtx(self, row, .dismiss));
+        out.dismiss = jobsButtonIn(self, head.?, "window-close-symbolic", identityCtx(self, row, .dismiss));
     c.gtk_box_append(@ptrCast(card), head);
 
     const route = captionLabel(c.PANGO_ELLIPSIZE_MIDDLE);
@@ -2287,6 +2343,8 @@ pub fn buildButton(self: *BrowserView, bar: *c.GtkWidget) void {
     c.gtk_box_append(@ptrCast(header), summary);
     const clear = jobsButtonIn(self, header, "edit-clear-all-symbolic", identityCtx(self, .{ .key = .{ .kind = .batch }, .label = "", .state = .finished }, .clear_done));
     c.gtk_box_append(@ptrCast(content), header);
+    const note = noteLabel();
+    c.gtk_box_append(@ptrCast(content), note);
 
     const scroller = c.gtk_scrolled_window_new();
     c.gtk_scrolled_window_set_policy(@ptrCast(scroller), c.GTK_POLICY_NEVER, c.GTK_POLICY_AUTOMATIC);
@@ -2300,6 +2358,7 @@ pub fn buildButton(self: *BrowserView, bar: *c.GtkWidget) void {
     c.gtk_widget_add_css_class(show_all, "flat");
     if (wireJobsButton(self, show_all, identityCtx(self, .{ .key = .{ .kind = .batch }, .label = "", .state = .running }, .show_all))) {
         c.gtk_box_append(@ptrCast(content), show_all);
+        panel.pop_show_all = show_all;
     } else {
         _ = c.g_object_ref_sink(@ptrCast(show_all));
         c.g_object_unref(@ptrCast(show_all));
@@ -2321,6 +2380,19 @@ pub fn buildButton(self: *BrowserView, bar: *c.GtkWidget) void {
     panel.pop_scroller = scroller;
     panel.pop_summary = @ptrCast(@alignCast(summary));
     panel.pop_clear = clear;
+    panel.pop_note = @ptrCast(@alignCast(note));
+}
+
+fn noteLabel() *c.GtkWidget {
+    const label = captionLabel(c.PANGO_ELLIPSIZE_NONE);
+    c.gtk_label_set_wrap(@ptrCast(label), 1);
+    c.gtk_label_set_wrap_mode(@ptrCast(label), c.PANGO_WRAP_WORD_CHAR);
+    c.gtk_label_set_selectable(@ptrCast(label), 1);
+    // Names in it must not make the popover wider.
+    c.gtk_label_set_max_width_chars(@ptrCast(label), 1);
+    c.gtk_widget_set_hexpand(label, 1);
+    c.gtk_widget_set_visible(label, 0);
+    return label;
 }
 
 fn onPopoverShow(_: ?*c.GtkWidget, user: ?*anyopaque) callconv(.c) void {
@@ -2331,8 +2403,10 @@ fn onPopoverShow(_: ?*c.GtkWidget, user: ?*anyopaque) callconv(.c) void {
 }
 
 fn onPopoverClosed(_: ?*c.GtkPopover, user: ?*anyopaque) callconv(.c) void {
+    const self = cast.userData(BrowserView, user);
+    if (!self.jobs_panel.center_open) setNote(self, "");
     // Re-evaluates the button: an empty list hides it again.
-    cast.userData(BrowserView, user).renderJobs();
+    self.renderJobs();
 }
 
 /// Briefly flash the header button: a new transfer started. It never
@@ -2543,6 +2617,8 @@ fn clearCenter(self: *BrowserView) void {
     for (panel.meters.items) |m| m.center = .{};
     panel.summary = null;
     panel.scroller = null;
+    panel.center_clear = null;
+    panel.center_note = null;
     panel.center_built = false;
 }
 
@@ -2573,9 +2649,13 @@ fn rebuildCenter(self: *BrowserView, rows: []const Row) void {
     c.gtk_box_append(@ptrCast(header), summary);
     panel.summary = @ptrCast(@alignCast(summary));
     const anchor: Row = .{ .key = .{ .kind = .batch }, .label = "", .state = .finished };
-    if (rows.len > 0) jobsButton(self, header, "edit-clear-all-symbolic", identityCtx(self, anchor, .clear_done));
+    if (rows.len > 0) panel.center_clear = jobsButtonIn(self, header.?, "edit-clear-all-symbolic", identityCtx(self, anchor, .clear_done));
     jobsButton(self, header, "window-close-symbolic", identityCtx(self, anchor, .close_center));
     c.gtk_box_append(@ptrCast(center), header);
+    const note = noteLabel();
+    c.gtk_box_append(@ptrCast(center), note);
+    panel.center_note = @ptrCast(@alignCast(note));
+    showNote(panel, panel.center_note.?);
 
     if (rows.len == 0) {
         panel.scroll_state = null;
@@ -2695,6 +2775,47 @@ fn orderedRows(self: *BrowserView, arena: std.mem.Allocator, rows: []const Row) 
         }
     }
     return out.items;
+}
+
+/// One entry as the `browser-transfers` verification command reports it.
+pub const EntryReport = struct {
+    name: []const u8,
+    state: xferlist.State,
+    message: []const u8,
+    /// Centre of its X on the surface it is shown on.
+    dismiss: ?c.graphene_point_t = null,
+};
+
+/// The list of transfers, for a rig: the open popover, else the Transfer
+/// Center, with points on that surface.
+pub const Report = struct {
+    popover: bool,
+    clear: ?c.graphene_point_t = null,
+    show_all: ?c.graphene_point_t = null,
+    note: []const u8,
+    entries: []const EntryReport,
+};
+
+pub fn report(self: *BrowserView, arena: std.mem.Allocator) Report {
+    const panel = &self.jobs_panel;
+    const popover = panel.popoverOpen();
+    var entries: std.ArrayList(EntryReport) = .empty;
+    for (groupedRows(self, arena, collectRows(self, arena))) |r| {
+        const meter = panel.find(r.key);
+        entries.append(arena, .{
+            .name = r.name,
+            .state = r.state,
+            .message = r.message,
+            .dismiss = if (meter) |m| pointAt(if (popover) m.pop.dismiss else m.center.dismiss) else null,
+        }) catch break;
+    }
+    return .{
+        .popover = popover,
+        .clear = pointAt(if (popover) panel.pop_clear else panel.center_clear),
+        .show_all = if (popover) pointAt(panel.pop_show_all) else null,
+        .note = std.mem.sliceTo(&panel.note_buf, 0),
+        .entries = entries.items,
+    };
 }
 
 /// Render every transfers surface: the header button (with its popover

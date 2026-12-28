@@ -28,6 +28,8 @@ pub const startDiskUsage = @import("browser/diskusage.zig").start;
 /// The sidebar's rows, for the `browser-places` verification command.
 pub const PlaceGeometry = @import("browser/places.zig").PlaceGeometry;
 pub const placesReport = @import("browser/places.zig").placesReport;
+/// The list of transfers, for the `browser-transfers` verification command.
+pub const transfersReport = @import("browser/jobpanel.zig").report;
 
 /// Location specs are plain data, so the parser and the network-mount
 /// bypass live GTK-free under src/filebrowser.

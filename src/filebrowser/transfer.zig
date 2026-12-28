@@ -132,6 +132,59 @@ test "a copy replaces only the version it names" {
     try t.expectEqual(@as(?OnlyIf, null), OnlyIf.ofConflict("exists"));
 }
 
+/// What the user still has to see to after a transfer that failed, where only
+/// its entry in the list tells him. Such an entry goes when he takes away that
+/// one, never with all the others. The worst comes last.
+pub const Owed = enum {
+    nothing,
+    /// An edit or a finished download did not get to where it belongs.
+    arrival,
+    /// A file, mostly the original of a cut, may still have a hidden name.
+    name,
+    /// The originals of a cut are his to delete, once he saw the copies.
+    originals,
+
+    // What the daemon writes then (`crosscopy.emitFailure`, `daemon_fsjobs.sayBrokenOff`).
+    pub const source_is = "the source is called ";
+    pub const source_may_be = "the source may be called ";
+    pub const without_name = " could not get its name back, and is called ";
+    pub const retained = "could not restore source; retained it at ";
+    pub const refused = "The disk refused a write, so the originals were kept.";
+
+    /// By the words of the daemon, which are all that an older record has.
+    pub fn of(message: []const u8) Owed {
+        if (std.mem.indexOf(u8, message, refused) != null) return .originals;
+        // The last one is of 0.2.6 and before.
+        for ([_][]const u8{ source_is, source_may_be, without_name, retained, "quarantined source" }) |words|
+            if (std.mem.indexOf(u8, message, words) != null) return .name;
+        return .nothing;
+    }
+
+    /// Why an entry stays when the others go.
+    pub fn why(self: Owed) []const u8 {
+        return switch (self) {
+            .nothing => "",
+            .arrival => "it did not get to where it belongs",
+            .name => "a file of it may still have a hidden name",
+            .originals => "its originals are yours to delete",
+        };
+    }
+};
+
+test "what a failed cut left behind is read from the words of the daemon, older ones too" {
+    const t = std.testing;
+    for ([_][]const u8{
+        "the copy is complete and installed; delete /a/b on local: ACCES; the source is called .b.sketerm-move-7 until this is tried again",
+        "this broke off three times; the source may be called .b.sketerm-move-7 until it is tried again",
+        "/a/b could not get its name back, and is called .b.skwas-0a1b2c3d now: ACCES",
+        "could not restore source; retained it at /a/.b.sketerm-move-7",
+        "quarantined source identity changed; retained it at /a/.b.sketerm-move-7",
+    }) |message| try t.expectEqual(Owed.name, Owed.of(message));
+    try t.expectEqual(Owed.originals, Owed.of(Owed.refused ++ " Unmount that disk"));
+    for ([_][]const u8{ "", "stat /a/b on box: NOENT", "/a/b: no space left at the destination", "the copy is complete and installed; delete /a/b on local: ACCES" }) |message|
+        try t.expectEqual(Owed.nothing, Owed.of(message));
+}
+
 /// What a record says about its own liveness, independent of any
 /// view's working set.
 pub const Liveness = struct {

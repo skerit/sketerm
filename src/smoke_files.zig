@@ -25,6 +25,9 @@
 //! question it asked, during a rename, with a menu open, or for a session, and
 //! the program goes on.
 //!
+//! "Clear Finished" and the X take a failed transfer off the list for good,
+//! those that an older version left there too, and the window says why one stays.
+//!
 //! State is read back with the `browser-rows` verification command.
 //! Screenshots land in zig-out/smoke-files-*.png.
 
@@ -35,7 +38,7 @@ const pathz = @import("util/pathz.zig");
 const rig = @import("smoke/guirig.zig");
 const FilesPane = @import("smoke/filespane.zig").FilesPane;
 
-const PARTS = rig.Parts("files", &.{ .{ "PANES", panes }, .{ "LOGIN", login }, .{ "TABS", folderAndWindowTabs }, .{ "PATHS", paths } });
+const PARTS = rig.Parts("files", &.{ .{ "PANES", panes }, .{ "LOGIN", login }, .{ "TABS", folderAndWindowTabs }, .{ "PATHS", paths }, .{ "TRANSFERS", transfers } });
 pub const SUITE = PARTS.suite;
 
 pub fn main(init: std.process.Init.Minimal) !u8 {
@@ -669,6 +672,101 @@ fn panesClose() !void {
     if (std.mem.indexOf(u8, complaints(), "children left") != null) return rig.fail("something stayed on a widget that is gone", .{});
 }
 
+// ── the list of transfers ─────────────────────────────────────────
+
+const Point = struct { x: f64, y: f64 };
+
+const List = struct {
+    popover: bool = false,
+    clear: ?Point = null,
+    show_all: ?Point = null,
+    note: []const u8 = "",
+    entries: []const struct { name: []const u8, state: []const u8, dismiss: ?Point = null } = &.{},
+
+    fn now() List {
+        return (rig.ask(struct { transfers: List = .{} }, .{ .cmd = "browser-transfers", .pane = folder }) orelse return .{}).transfers;
+    }
+
+    /// Wait until it has `count` entries and says `note`.
+    fn reaches(what: []const u8, count: usize, note: []const u8) !List {
+        var wait = rig.within(10_000);
+        var last: List = .{};
+        while (wait.more()) {
+            last = now();
+            if (last.entries.len == count and std.mem.indexOf(u8, last.note, note) != null and (note.len > 0 or last.note.len == 0)) {
+                // The places are those of the frame that follows.
+                rig.settle();
+                return now();
+            }
+        }
+        rig.shot("transfers", .{});
+        return rig.fail("{s}: {d} entries, wanted {d}; it says \"{s}\", wanted \"{s}\"", .{ what, last.entries.len, count, last.note, note });
+    }
+
+    fn xOf(self: List, name: []const u8) !Point {
+        for (self.entries) |e| if (std.mem.eql(u8, e.name, name)) return e.dismiss orelse break;
+        return rig.fail("{s} has no X", .{name});
+    }
+
+    fn clickOn(win: u32, at: ?Point, what: []const u8) !void {
+        const p = at orelse return rig.fail("{s} is not on screen", .{what});
+        try rig.app.click(win, p.x, p.y, 1);
+    }
+};
+
+/// What 0.2.7 left behind: files dragged to another program that could not be
+/// fetched, whose records say failed and stopped. With them a cut that left its
+/// original under another name, and an edit that did not get back.
+fn oldFailures() !void {
+    for (1..10) |i| try oldRecord(try std.fmt.allocPrint(rig.arena, "shot-{d}", .{i}), i,
+        \\"kind":"upload","cancel_requested":true,"src":{"host":"box","path":"/s/x"},"message":"stat /s/x on box: NOENT"
+    );
+    try oldRecord("cut", 20,
+        \\"kind":"download","mediated":true,"user_copy":true,"coordinator_set":true,"delete_src_after":true,"src":{"path":"/s/cut"},"message":"no permission; the source is called .cut.sketerm-move-7 until this is tried again"
+    );
+    try oldRecord("edit", 21,
+        \\"kind":"upload","watch_token":"gone","src":{"path":"/cache/edit"},"message":"changed there since you opened it"
+    );
+}
+
+fn oldRecord(name: []const u8, order: usize, more: []const u8) !void {
+    _ = try rig.file(
+        try std.fmt.allocPrint(rig.arena, "sketerm/file-transfers.d/i-{s}.json", .{name}),
+        try std.fmt.allocPrint(rig.arena, "{{\"version\":6,\"rtype\":\"intent\",\"intent\":{{\"token\":\"{0s}\",\"client_token\":\"c-{0s}\",\"dst\":{{\"path\":\"/d/{0s}\"}},\"state\":\"failed\",\"job\":{1d},\"order\":{1d},{2s}}}}}", .{ name, order, more }),
+    );
+}
+
+fn failuresGo() !void {
+    _ = try List.reaches("the entries of an older version", 11, "");
+    try press("ctrl+shift+j");
+    const popover = try rig.popup("the list of transfers");
+    // The newest that is over is on top.
+    try List.clickOn(popover, try List.now().xOf("shot-9"), "the X of a failed transfer");
+    const less = try List.reaches("the X of a failed transfer", 10, "");
+    for (less.entries) |e| if (std.mem.eql(u8, e.name, "shot-9")) return rig.fail("the X took off another entry", .{});
+    try List.clickOn(popover, less.clear, "Clear Finished");
+    _ = try List.reaches("Clear Finished", 2, "2 stay in the list because they need you. cut: a file of it may still have a hidden name.");
+    rig.shotOf(popover, "cleared", .{});
+
+    // The next program finds what is left, and nothing of what went.
+    try press("Escape");
+    try rig.app.closeWindow(rig.win);
+    const status = try rig.ended();
+    if (status != 0) return rig.fail("the process did not end cleanly (status {x})", .{@as(c_uint, @bitCast(status))});
+    try startThere();
+    folder = (try rig.tabsReach(1))[0].panes[0].id;
+    _ = try List.reaches("the list after a restart", 2, "");
+    try press("ctrl+shift+j");
+    try List.clickOn(try rig.popup("the list of transfers"), List.now().show_all, "Show All Transfers");
+    try rig.noPopup();
+    try List.clickOn(rig.win, try List.now().xOf("edit"), "the X of an edit");
+    _ = try List.reaches("the X of an edit", 1, "Taken off the list. /cache/edit did not get to /d/edit");
+    try List.clickOn(rig.win, try List.now().xOf("cut"), "the X of a cut");
+    _ = try List.reaches("the X of a cut", 0, "the source is called .cut.sketerm-move-7");
+    rig.shot("center", .{});
+    if (c.rmdir(rig.path("sketerm/file-transfers.d", .{})) != 0) return rig.fail("records of the transfers are left", .{});
+}
+
 /// Every ssh leads to a computer that greets at length, refuses the login and counts.
 fn refusingComputer() !void {
     const ssh = try rig.file("refusing-ssh", try std.fmt.allocPrint(rig.arena,
@@ -793,6 +891,15 @@ fn paths() !void {
     rig.stage = "an empty trash";
     try emptyTrash();
     rig.say("PASS: a path is one of the folder it was typed in, and the trash may be empty", .{});
+}
+
+fn transfers() !void {
+    defer std.debug.print("{s}", .{complaints()});
+    try oldFailures();
+    try begin();
+    rig.stage = "failed transfers";
+    try failuresGo();
+    rig.say("PASS: failed transfers leave the list for good", .{});
 }
 
 fn login() !void {

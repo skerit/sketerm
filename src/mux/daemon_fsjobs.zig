@@ -11,6 +11,7 @@ const fsjournal = @import("fsjournal.zig");
 const fsjob = @import("fsjob.zig");
 const copy_stage = @import("jobs/copy_stage.zig");
 const CopyJournal = copy_stage.Journal;
+const transfer = @import("../filebrowser/transfer.zig");
 const platform = @import("../util/platform.zig");
 const selfexec = @import("selfexec.zig");
 const pathZ = @import("../util/pathz.zig").pathZ;
@@ -981,7 +982,7 @@ fn phaseNeedsSafetyRecovery(rec: fsjournal.Record) bool {
 fn sayBrokenOff(job: *FsJob, rec: fsjournal.Record) void {
     var buf: [512]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
-    w.print("this broke off three times; the source may be called {s} until it is tried again", .{std.fs.path.basename(rec.source_quarantine)}) catch {};
+    w.print("this broke off three times; " ++ transfer.Owed.source_may_be ++ "{s} until it is tried again", .{std.fs.path.basename(rec.source_quarantine)}) catch {};
     job.setMessage(w.buffered());
 }
 

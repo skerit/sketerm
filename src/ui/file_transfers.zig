@@ -451,6 +451,8 @@ pub const QueueRow = struct {
     delete_src_after: bool = false,
     attempts: u8 = 0,
     retry_due_ms: i64 = 0,
+    /// What the user has to see to that only this entry tells him.
+    owed: transfer.Owed = .nothing,
 };
 
 /// One client-mediated transfer as handed to a driver.
@@ -1098,7 +1100,7 @@ pub const Service = struct {
         self.attach(conn);
     }
 
-    fn attach(self: *Service, link: muxclient.Conn) void {
+    pub fn attach(self: *Service, link: muxclient.Conn) void {
         var conn = link;
         conn.setNonBlocking();
         self.conn = conn;
@@ -2021,9 +2023,11 @@ pub const Service = struct {
             self.refreshViews();
             return scheduled;
         }
+        // It is over, whoever asks, and nothing would answer a cancel any more.
+        if (!it.mediated and it.state == .failed) return if (it.job == 0) self.cancelUnsubmitted(it) else true;
         if (it.mediated and (it.state == .waiting_retry or it.state == .failed))
             return self.cancelIdleMediated(it);
-        if (it.job == 0 and (it.state == .queued or it.state == .waiting_retry or it.state == .failed))
+        if (it.job == 0 and (it.state == .queued or it.state == .waiting_retry))
             return self.cancelUnsubmitted(it);
         return self.flagCancelRequested(it);
     }
@@ -2169,6 +2173,7 @@ pub const Service = struct {
                 .delete_src_after = it.delete_src_after,
                 .attempts = it.attempts,
                 .retry_due_ms = it.retry_due_ms,
+                .owed = owedBy(it),
             });
         }
         return out.toOwnedSlice(allocator);
@@ -3207,21 +3212,59 @@ pub const Service = struct {
         return true;
     }
 
-    /// User dismissed a terminal mediated attempt. Preserve any owed
-    /// daemon acknowledgment and delete the record only after it lands.
-    pub fn dismissMediated(self: *Service, token: []const u8) bool {
-        const it = self.intentByToken(token) orelse return true;
-        if (it.cancel_requested and it.state != .canceled and it.state != .done) return false;
-        if (it.ack_job == 0) {
-            it.retired = true;
-            self.setState(it, .canceled);
-            if (!self.writeIntentOk(it)) return false;
-            if (!self.childManifestExists(it.token, it.batch_token)) self.removeIntent(it);
-            return true;
-        }
+    pub const Dismissed = enum {
+        gone,
+        /// Its cancel is still under way, and ends the entry by itself.
+        canceling,
+        /// The record could not be written: a restart would bring the entry back.
+        unsaved,
+    };
+
+    /// The user takes the entry of a transfer that is over off the list. A
+    /// record that owes the daemon an acknowledgment goes once that landed,
+    /// however long its computer is away, and is not shown until then.
+    pub fn dismissMediated(self: *Service, token: []const u8) Dismissed {
+        const it = self.intentByToken(token) orelse return .gone;
+        // One that failed is over, also if somebody asked it to stop: versions
+        // before 0.2.8 write that down for a drag to another program whose
+        // files could not be fetched.
+        if (it.cancel_requested and transfer.active(it.state)) return .canceling;
+        const txn = IntentTxn.begin(self, it);
         it.retired = true;
-        self.setState(it, .canceled);
-        return self.writeIntentOk(it);
+        if (it.state != .done) self.setState(it, .canceled);
+        if (!txn.commit()) return .unsaved;
+        if (it.ack_job == 0 and !self.childManifestExists(it.token, it.batch_token)) self.removeIntent(it);
+        return .gone;
+    }
+
+    fn owedBy(it: *const Intent) transfer.Owed {
+        if (it.state != .failed) return .nothing;
+        // A drag to another program delivers as well, but its files are copies for that one drop.
+        if (it.kind == .upload) return if (it.watch_token.len > 0 or it.delete_src_after) .arrival else .nothing;
+        // Nobody confirmed that a cut which was stopped gave its source the name back, or knows how far an old one got.
+        if (it.delete_src_after and (it.cancel_requested or it.record_version < store.VERSION)) return .name;
+        return transfer.Owed.of(it.message);
+    }
+
+    pub fn owedTo(self: *Service, token: []const u8) transfer.Owed {
+        return owedBy(self.intentByToken(token) orelse return .nothing);
+    }
+
+    /// What the entry of `token` told the user that nothing tells him once it is
+    /// gone, or "".
+    pub fn lastWords(self: *Service, buf: []u8, token: []const u8) []const u8 {
+        const it = self.intentByToken(token) orelse return "";
+        var w = std.Io.Writer.fixed(buf);
+        switch (owedBy(it)) {
+            .nothing => {},
+            .arrival => {
+                w.print("{s} did not get to ", .{it.src_path}) catch {};
+                if (it.dst_host.len > 0) w.print("{s}:", .{it.dst_host}) catch {};
+                w.writeAll(it.dst_path) catch {};
+            },
+            .name, .originals => w.writeAll(it.message) catch {},
+        }
+        return w.buffered();
     }
 
     /// Switch a user-copy intent to the client-mediated fallback used
@@ -4150,7 +4193,7 @@ test "a sync-back replaces only the version it was edited from, until the user s
 
     // Turned down: this version is not sent again, a later one is.
     service.setState(it, .failed);
-    try t.expect(service.dismissMediated(it.token));
+    try t.expectEqual(.gone, service.dismissMediated(it.token));
     service.detectOfflineEdit(w);
     service.queueDirtyWatches();
     try t.expectEqual(@as(usize, 1), service.intents.items.len);
@@ -4201,7 +4244,7 @@ test "unresolved cancellation retains both recovery ledgers" {
     try t.expect(!it.retired);
     try t.expectEqual(@as(u64, 0), it.ack_job);
     try t.expectEqual(@as(u64, 91), it.job);
-    try t.expect(!service.dismissMediated(it.token));
+    try t.expectEqual(.canceling, service.dismissMediated(it.token));
     const record = (try store.readToken(t.allocator, .intent, it.token)) orelse return error.MissingRecord;
     defer record.deinit();
     try t.expect(record.value.intent.cancel_requested);
@@ -4351,6 +4394,78 @@ test "failed scheduled-cancel persistence restores every retry field" {
     try t.expect(!service.cancel(it.token));
     try t.expect(!it.cancel_requested);
     try t.expectEqual(@as(u64, 91), it.ack_job);
+}
+
+test "an entry that was taken off the list stays away, or says why it is still there" {
+    const t = std.testing;
+    const td = pathz.TempDir.make("xfer-dismiss") orelse return error.SkipZigTest;
+    defer td.remove();
+    var saved_state: EnvSave = .{};
+    try saved_state.override("XDG_STATE_HOME", td.pathZ());
+    defer saved_state.restore();
+    const Rig = struct {
+        fn end(s: *Service) void {
+            for (s.intents.items) |it| {
+                it.handle.release();
+                it.destroy(t.allocator);
+            }
+            s.intents.deinit(t.allocator);
+            s.pending.deinit(t.allocator);
+        }
+        fn shown(s: *Service) !usize {
+            const list = try s.rows(t.allocator, null);
+            defer t.allocator.free(list);
+            return list.len;
+        }
+    };
+    // As 0.2.7 wrote them; the second was cut and then stopped while its computer was away.
+    const records = [_]store.Intent{
+        .{ .token = "drag", .kind = .upload, .src = .{ .host = "far", .path = "/s/shot" }, .dst = .{ .path = "/cache/shot" }, .state = .failed, .job = 7, .cancel_requested = true, .message = "stat /s/shot on far: NOENT" },
+        .{ .token = "cut", .src = .{ .path = "/s/a" }, .dst = .{ .host = "far", .path = "/d/a" }, .state = .failed, .cancel_requested = true, .delete_src_after = true, .message = "away" },
+        .{ .token = "edit", .kind = .upload, .src = .{ .path = "/cache/notes" }, .dst = .{ .host = "far", .path = "/d/notes" }, .state = .failed, .watch_token = "w", .message = "changed there" },
+        .{ .token = "stopping", .kind = .upload, .src = .{ .path = "/s/b" }, .dst = .{ .path = "/d/b" }, .state = .waiting_retry, .job = 8, .cancel_requested = true },
+        .{ .token = "unheard", .kind = .upload, .src = .{ .path = "/s/c" }, .dst = .{ .path = "/d/c" }, .state = .failed, .job = 9, .ack_job = 9 },
+    };
+    for (records) |value| {
+        var handle = (try store.open(t.allocator, .intent, value.token)).?;
+        defer handle.release();
+        try handle.write(.{ .intent = value });
+    }
+    {
+        var service = Service{ .allocator = t.allocator, .shutting_down = true };
+        defer Rig.end(&service);
+        service.adoptOrphans();
+        try t.expectEqual(@as(usize, 5), try Rig.shown(&service));
+        var owed: usize = 0;
+        for ([_]transfer.Owed{ .nothing, .name, .arrival, .nothing, .nothing }, records) |want, r| {
+            try t.expectEqual(want, service.owedTo(r.token));
+            owed += @intFromBool(want != .nothing);
+        }
+        try t.expectEqual(@as(usize, 2), owed);
+        var buf: [256]u8 = undefined;
+        try t.expectEqualStrings("/cache/notes did not get to far:/d/notes", service.lastWords(&buf, "edit"));
+        try t.expectEqualStrings("away", service.lastWords(&buf, "cut"));
+        try t.expectEqualStrings("", service.lastWords(&buf, "drag"));
+
+        // A record that cannot be written is still there after a restart, so it is still in the list.
+        const drag = service.intentByToken("drag").?;
+        const real = drag.handle.json_path;
+        drag.handle.json_path = @constCast("/proc/self/none.json");
+        try t.expectEqual(.unsaved, service.dismissMediated("drag"));
+        drag.handle.json_path = real;
+        try t.expect(drag.state == .failed and !drag.retired);
+        try t.expectEqual(.canceling, service.dismissMediated("stopping"));
+        for ([_][]const u8{ "drag", "cut", "edit", "unheard", "never" }) |token| try t.expectEqual(.gone, service.dismissMediated(token));
+        try t.expectEqual(@as(usize, 1), try Rig.shown(&service));
+        try t.expectEqual(@as(u32, 0), service.illegal_transitions);
+    }
+    // Another window, later. The daemon has yet to hear of one.
+    var later = Service{ .allocator = t.allocator, .shutting_down = true };
+    defer Rig.end(&later);
+    later.adoptOrphans();
+    try t.expectEqual(@as(usize, 1), try Rig.shown(&later));
+    try t.expectEqual(@as(usize, 2), later.intents.items.len);
+    try t.expect(later.intentByToken("unheard").?.retired and later.intentByToken("stopping") != null);
 }
 
 pub fn acquire(allocator: std.mem.Allocator, notify_ctx: ?*anyopaque, notify_fn: ?NotifyFn) !*Service {

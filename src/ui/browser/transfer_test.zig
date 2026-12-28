@@ -19,6 +19,7 @@ const types = @import("types.zig");
 const conn = @import("conn.zig");
 const conflict = @import("conflict.zig");
 const jobs = @import("jobs.zig");
+const jobpanel = @import("jobpanel.zig");
 const ops = @import("ops.zig");
 const tabmove = @import("tabmove.zig");
 const hostlink = @import("../hostlink.zig");
@@ -684,6 +685,114 @@ test "a computer that refuses the login holds back neither a paste nor a Retry, 
     try t.expectEqual(before + 1, hostlink.dial_count);
     try pane.settle();
     try t.expect(rig.holds("far/dst/late", "near/src/late") and !rig.exists("near/src/late") and rig.ledgerEmpty());
+}
+
+/// The service hears its daemon and `done` comes true of the record of `token`.
+fn untilState(pane: *Pane, token: []const u8, state: store.State) !void {
+    const Want = struct { token: []const u8, state: store.State };
+    try pane.until("the transfer to end", Want{ .token = token, .state = state }, &struct {
+        fn done(want: Want, p: *Pane) bool {
+            const it = record(p, want.token) orelse return false;
+            return it.state == want.state and it.ack_job == 0;
+        }
+    }.done);
+}
+
+fn record(pane: *Pane, token: []const u8) ?@TypeOf(pane.rig.service.intents.items[0]) {
+    for (pane.rig.service.intents.items) |it| if (std.mem.eql(u8, it.token, token)) return it;
+    return null;
+}
+
+fn inList(pane: *Pane) usize {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    return jobpanel.report(&pane.view, arena.allocator()).entries.len;
+}
+
+test "Clear Finished takes off what failed as well, a drag that could not be fetched too, but not what the user has to see to" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    var pane: Pane = undefined;
+    try pane.open(&rig);
+    defer pane.close();
+    const service = rig.service;
+    service.shutting_down = false;
+    var bufs: [2][256]u8 = undefined;
+    service.attach(try muxclient.Conn.connectLocalAutostartAt(t.allocator, rig.path(&bufs[0], "near/sketerm/mux.sock")));
+    const said = struct {
+        fn f(p: *Pane, words: []const u8) !void {
+            const note = std.mem.sliceTo(&p.view.jobs_panel.note_buf, 0);
+            if (words.len == 0) return t.expectEqualStrings("", note);
+            if (std.mem.indexOf(u8, note, words) == null) return t.expectEqualStrings(words, note);
+        }
+    }.f;
+
+    // A file dragged to another program that is not on its computer any more:
+    // whoever asked for it lets go of it (`dragout.failFetch`).
+    for (0..3) |i| {
+        const token = service.submitDelivery(t.allocator, FAR, rig.path(&bufs[0], "far/src/shot"), "", rig.path(&bufs[1], "near/dst/shot"), false, false, @ptrCast(&pane.view)).?;
+        defer t.allocator.free(token);
+        try untilState(&pane, token, .failed);
+        try t.expect(service.cancel(token));
+        const it = record(&pane, token).?;
+        try t.expect(it.state == .failed and !it.cancel_requested and std.mem.indexOf(u8, it.message, "NOENT") != null);
+        // What the versions before 0.2.8 have left in the record.
+        if (i > 0) it.cancel_requested = true;
+        // One by its own X.
+        if (i == 1) try t.expectEqual(.gone, jobpanel.dismissToken(&pane.view, service, token));
+        try t.expectEqual(@max(i, 1), inList(&pane));
+    }
+    jobpanel.clearFinished(&pane.view);
+    try t.expect(inList(&pane) == 0 and rig.ledgerEmpty());
+    try said(&pane, "");
+
+    // A copy whose computer has yet to hear that its end was seen, and is away.
+    const far = pane.tabs[Pane.far].hc;
+    far.state = .dead;
+    hostlink.test_dial = nobodyAnswers;
+    logins.reset();
+    defer {
+        hostlink.test_dial = null;
+        logins.reset();
+    }
+    const away = service.newUserCopy("", rig.path(&bufs[0], "near/src/a"), FAR, rig.path(&bufs[1], "far/dst/a"), false, true, 0, 1, FAR, @ptrCast(&pane.view)).?;
+    try t.expect(service.noteMediatedTerminal(away, FAR, 77, false));
+    service.setMediatedFailed(away, "broke off", true);
+    try t.expectEqual(@as(usize, 1), inList(&pane));
+    jobpanel.clearFinished(&pane.view);
+    try t.expect(inList(&pane) == 0 and !rig.ledgerEmpty());
+    far.state = .ready;
+    for (pane.view.copy_acks.items) |*ack| {
+        ack.hc = far;
+        ack.retry_due_ms = 0;
+    }
+    jobs.pumpCopyAcks(&pane.view);
+
+    // Two cuts, one of which left its original under another name.
+    const words = "the copy is complete and installed; gone; the source is called .b.sketerm-move-7 until this is tried again";
+    for ([_][]const u8{ "b", "c" }, [_][]const u8{ words, "broke off" }) |name, message| {
+        const token = service.newUserCopy("", name, FAR, name, true, true, 0, 1, FAR, @ptrCast(&pane.view)).?;
+        service.setMediatedFailed(token, message, true);
+    }
+    jobpanel.clearFinished(&pane.view);
+    try t.expectEqual(@as(usize, 1), inList(&pane));
+    try said(&pane, "b stays in the list: a file of it may still have a hidden name.");
+    const left = try t.allocator.dupe(u8, service.intents.items[service.intents.items.len - 1].token);
+    defer t.allocator.free(left);
+    try t.expectEqual(.gone, jobpanel.dismissToken(&pane.view, service, left));
+    try said(&pane, "Taken off the list. " ++ words);
+    try t.expectEqual(@as(usize, 0), inList(&pane));
+
+    // Nothing that is over: a click still says something.
+    const waits = service.newUserCopy("", "d", FAR, "d", false, true, 0, 1, FAR, @ptrCast(&pane.view)).?;
+    try t.expect(service.recordMediatedFailure(waits, "away", true));
+    jobpanel.clearFinished(&pane.view);
+    try said(&pane, "Nothing in the list is over yet.");
+    service.setMediatedFailed(waits, "away", true);
+    jobpanel.clearFinished(&pane.view);
+    try pane.settle();
+    try t.expect(inList(&pane) == 0 and rig.ledgerEmpty());
 }
 
 test "a move, a merge and a delete of many leave behind only what they name" {

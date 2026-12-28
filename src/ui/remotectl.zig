@@ -1011,6 +1011,17 @@ pub fn ipcDispatch(self: *Window, req: ipc_protocol.Request, out: *std.ArrayList
         const view = browser.BrowserView.fromPane(pane) orelse return ipc_protocol.writeErr(out, allocator, .not_found, "pane has no file view");
         var buf: [128]browser.PlaceGeometry = undefined;
         try ipc_protocol.writeOk(out, allocator, "places", browser.placesReport(view, &buf));
+    } else if (eql(u8, req.cmd, "browser-transfers")) {
+        // Verification hook for smoke rigs: the entries in the list of
+        // transfers of the addressed pane's file view and its buttons.
+        if (c.getenv("SKETERM_VERIFY_TREE") == null)
+            return ipc_protocol.writeErr(out, allocator, .unavailable, "browser transfers are reported only under SKETERM_VERIFY_TREE");
+        const pane = reqPaneExact(self, req) orelse return ipc_protocol.writeErr(out, allocator, .not_found, "no such pane");
+        const browser = @import("browser.zig");
+        const view = browser.BrowserView.fromPane(pane) orelse return ipc_protocol.writeErr(out, allocator, .not_found, "pane has no file view");
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        try ipc_protocol.writeOk(out, allocator, "transfers", browser.transfersReport(view, arena.allocator()));
     } else if (eql(u8, req.cmd, "browser-usage")) {
         // Verification hook for smoke rigs: the addressed pane's current
         // file-view tab's disk-usage analyzer; `data` starts one there.

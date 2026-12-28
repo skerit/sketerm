@@ -1012,7 +1012,7 @@ pub const Controls = struct {
         };
     }
 
-    fn center(widget: ?*c.GtkWidget) ?c.graphene_point_t {
+    pub fn center(widget: ?*c.GtkWidget) ?c.graphene_point_t {
         const w = widget orelse return null;
         // One that has no place yet still has bounds: its padding.
         if (c.gtk_widget_get_mapped(w) == 0 or c.gtk_widget_get_width(w) == 0) return null;

@@ -48,7 +48,8 @@ const strz = @import("../util/strz.zig");
 const pathz = @import("../util/pathz.zig");
 const platform = @import("../util/platform.zig");
 const mounts = @import("../util/mounts.zig");
-const OnlyIf = @import("../filebrowser/transfer.zig").OnlyIf;
+const transfer = @import("../filebrowser/transfer.zig");
+const OnlyIf = transfer.OnlyIf;
 
 fn connectHostFs(allocator: std.mem.Allocator, host: []const u8) !fsdrive.Fs {
     const conn = if (host.len == 0)
@@ -383,7 +384,7 @@ const CrossCopy = struct {
         var buf: [fsjob.MESSAGE_MAX]u8 = undefined;
         var w = std.Io.Writer.fixed(&buf);
         w.print("{s}{s}", .{ if (installed) "the copy is complete and installed; " else "", self.failedReason() }) catch {};
-        if (hidden) w.print("; the source is called {s} until this is tried again", .{std.fs.path.basename(self.hidden)}) catch {};
+        if (hidden) w.print("; " ++ transfer.Owed.source_is ++ "{s} until this is tried again", .{std.fs.path.basename(self.hidden)}) catch {};
         return emitErrorKind(if (self.retryable_transport) "transport" else if (installed) "permanent" else self.fail_kind, w.buffered());
     }
 
@@ -430,7 +431,7 @@ const CrossCopy = struct {
         self.unproven = true;
         self.fail_len = 0;
         var buf: [64]u8 = undefined;
-        self.fail("The disk refused a write, so the originals were kept.{s} Unmount that disk and mount it again, on the computer it is in (a stick: take it out and put it back), before you check the copies: until then they can look right without being there. Then delete the originals yourself.", .{
+        self.fail(transfer.Owed.refused ++ "{s} Unmount that disk and mount it again, on the computer it is in (a stick: take it out and put it back), before you check the copies: until then they can look right without being there. Then delete the originals yourself.", .{
             if (moved == 0) "" else std.fmt.bufPrint(&buf, " {d} file{s} had been moved before that.", .{ moved, if (moved == 1) "" else "s" }) catch "",
         });
         return self.emitFailure();
@@ -2049,7 +2050,7 @@ const CrossCopy = struct {
                     if (!self.reconnect(.src)) return false;
                     continue;
                 }
-                self.fail("could not restore source; retained it at {s}", .{quarantine});
+                self.fail(transfer.Owed.retained ++ "{s}", .{quarantine});
                 return false;
             };
             return true;
@@ -2400,7 +2401,7 @@ const CrossCopy = struct {
                     // sshfs gives the new name first and then takes the old one. Not every server allows that.
                     if (self.dst.rename(hidden, path)) |_| return true else |_| {}
                 }
-                self.fail("{s} could not get its name back, and is called {s} now: {s}", .{ tailOf(path), std.fs.path.basename(hidden), self.dst.lastErr() });
+                self.fail("{s}" ++ transfer.Owed.without_name ++ "{s} now: {s}", .{ tailOf(path), std.fs.path.basename(hidden), self.dst.lastErr() });
                 return false;
             };
             return true;

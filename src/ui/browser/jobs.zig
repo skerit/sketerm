@@ -615,6 +615,17 @@ fn clearPredecessorRetryState(self: *BrowserView, token: []const u8) void {
     }
 }
 
+/// Take a job out of the list, with all that its row owns.
+pub fn removeJobRow(self: *BrowserView, index: usize) void {
+    const j = self.jobs.orderedRemove(index);
+    if (j.undo_op) |u| u.destroy(self.allocator);
+    if (j.undo_trash_orig) |o| self.allocator.free(o);
+    if (j.history_op) |op| op.destroy(self.allocator);
+    if (j.retry) |r| r.destroy(self.allocator);
+    self.allocator.free(j.label);
+    self.allocator.destroy(j);
+}
+
 /// The resumed attempt's row replaces the failed one it came from:
 /// without this, every dropped link left a spent `.failed` row (with a
 /// live Retry button) stacked next to the copy that superseded it.
@@ -627,13 +638,7 @@ pub fn dropSupersededRetryRows(self: *BrowserView, fresh: *JobRow) void {
         if (j != fresh and j.terminal() and jr != null and
             std.mem.eql(u8, jr.?.token, fr.token))
         {
-            if (j.undo_op) |u| u.destroy(self.allocator);
-            if (j.undo_trash_orig) |o| self.allocator.free(o);
-            if (j.history_op) |op| op.destroy(self.allocator);
-            jr.?.destroy(self.allocator);
-            self.allocator.free(j.label);
-            self.allocator.destroy(j);
-            _ = self.jobs.orderedRemove(i);
+            removeJobRow(self, i);
             continue;
         }
         i += 1;

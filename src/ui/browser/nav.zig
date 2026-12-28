@@ -635,10 +635,8 @@ pub fn setStatus(self: *BrowserView, msg: []const u8) void {
     // the label is finalized by then.
     if (self.widgets_dead) return;
     var buf: [256:0]u8 = undefined;
-    const n = @min(msg.len, buf.len - 1);
-    @memcpy(buf[0..n], msg[0..n]);
-    buf[n] = 0;
-    c.gtk_label_set_text(self.status_label, &buf);
+    const strz = @import("../../util/strz.zig");
+    c.gtk_label_set_text(self.status_label, strz.copyZ(&buf, strz.clipUtf8(msg, buf.len - 1)));
 }
 
 pub fn setStatusFmt(self: *BrowserView, comptime fmt: []const u8, args: anytype) void {
