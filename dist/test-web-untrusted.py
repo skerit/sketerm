@@ -1346,7 +1346,13 @@ return result;
                 self.mcp.tool("web_close", pane=pane)
 
     def test_10_first_document_emulation_and_scale(self):
-        for mode in (False, True):
+        self.emulation(False)
+
+    def test_10_first_document_emulation_and_scale_untrusted(self):
+        self.emulation(True)
+
+    def emulation(self, *modes):
+        for mode in modes:
             for color, motion in (("light", "no-preference"), ("dark", "reduce")):
                 for dpr in (0.5, 1, 1.5, 4):
                     with self.subTest(untrusted=mode, color=color, motion=motion, dpr=dpr):
@@ -1835,7 +1841,13 @@ r.onerror=r.ontimeout=()=>resolve({ok:false});r.send();});
                     self.assertEqual(views["structuredContent"]["views"], [], views)
 
     def test_22_budgets_latch_and_reads_survive(self):
-        for mode in (False, True):
+        self.budgets(False)
+
+    def test_22_budgets_latch_and_reads_survive_untrusted(self):
+        self.budgets(True)
+
+    def budgets(self, *modes):
+        for mode in modes:
             for field, reason in (("max_requests", "request_cap"), ("max_bytes", "byte_cap"),
                                   ("max_navigations", "nav_cap"), ("deadline_ms", "deadline")):
                 with self.subTest(untrusted=mode, budget=field):

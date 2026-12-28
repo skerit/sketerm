@@ -365,7 +365,7 @@ class Round:
             for part in fixed_parts():
                 if part.name.startswith(asked.removeprefix("smoke-")):
                     needs |= part.needs
-        return needs
+        return needs | {"coverage"} if needs and self.options.map else needs
 
     def start_build(self):
         shutil.rmtree(OUT / "ready", ignore_errors=True)
