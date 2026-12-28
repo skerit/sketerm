@@ -1023,6 +1023,12 @@ pub fn ipcDispatch(self: *Window, req: ipc_protocol.Request, out: *std.ArrayList
         defer specs.deinit(allocator);
         for (view.tabs.items) |t| try specs.append(allocator, t.file.spec);
         try ipc_protocol.writeOk(out, allocator, "tabs", specs.items);
+    } else if (eql(u8, req.cmd, "editor-status")) {
+        // All of the pane's status line, as a screen reader gets it.
+        const pane = reqPane(self, req) orelse return ipc_protocol.writeErr(out, allocator, .not_found, "no such pane");
+        const view = @import("editorview.zig").EditorView.fromPane(pane) orelse
+            return ipc_protocol.writeErr(out, allocator, .unsupported, "pane has no editor face");
+        try ipc_protocol.writeOk(out, allocator, "status", view.status_text[0..view.status_text_len]);
     } else if (eql(u8, req.cmd, "focus")) {
         if (req.pane != null or req.session != null) {
             const pane = reqPane(self, req) orelse return ipc_protocol.writeErr(out, allocator, .not_found, "no such pane");

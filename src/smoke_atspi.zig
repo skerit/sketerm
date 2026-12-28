@@ -1522,6 +1522,7 @@ fn editorChromeStage(allocator: std.mem.Allocator, rt: []const u8, sock_path: [:
     var line_no: [16]u8 = undefined;
     var line_len: usize = 0;
     {
+        var got: []const u8 = "nothing";
         var wait = rig.within(10_000);
         while (wait.more()) {
             if (app.getClipboard(3_000)) |text| {
@@ -1532,9 +1533,14 @@ fn editorChromeStage(allocator: std.mem.Allocator, rt: []const u8, sock_path: [:
                     line_len = t.len;
                     break;
                 }
-            } else |_| {}
+                got = "something else";
+            } else |err| got = @errorName(err);
         }
-        if (line_len == 0) return "Copy Line Number put no line number on the clipboard";
+        if (line_len == 0) {
+            const said = rig.ask(struct { status: []const u8 = "" }, .{ .cmd = "editor-status", .pane = epane });
+            rig.say("on the clipboard: {s}; the status line: {s}", .{ got, if (said) |r| r.status else rig.answer });
+            return "Copy Line Number put no line number on the clipboard";
+        }
     }
     var msg_buf: [64]u8 = undefined;
     const msg = std.fmt.bufPrint(&msg_buf, "Copied line number {s}.", .{line_no[0..line_len]}) catch return "fmt";
@@ -1548,14 +1554,13 @@ fn editorChromeStage(allocator: std.mem.Allocator, rt: []const u8, sock_path: [:
     // the label rather than POSTED is gone by the first one.
     if (typeInto(allocator, sock_path, epane, "abcdef")) |m| return m;
     {
-        // Tight budget on purpose: the message is TRANSIENT (8s), so a
-        // slow poll here would race its own expiry and report an
-        // erasure that never happened.
+        // The message goes by itself after 8 s, and a walk through the tree
+        // on a busy machine takes as long: the window says its line itself.
         var wait = rig.within(4_000);
         var moved = false;
         while (wait.more()) {
-            var buf: [512]u8 = undefined;
-            if (statusLineText(allocator, &buf)) |txt| {
+            if (rig.ask(struct { status: []const u8 = "" }, .{ .cmd = "editor-status", .pane = epane })) |r| {
+                const txt = r.status;
                 // The caret really moved (so rebuilds really happened)
                 // AND the message is still there.
                 if (std.mem.indexOf(u8, txt, "Col 7") != null or std.mem.indexOf(u8, txt, "Col 8") != null) {
