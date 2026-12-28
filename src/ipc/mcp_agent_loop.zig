@@ -76,7 +76,7 @@ pub fn observeScreen(e: *screen_source.Engine, o: Observation, now_ms: i64) !voi
 }
 
 /// Every fd the loop should wake for: agent terminals, API streams and
-/// requests, the waiter socket and its clients.
+/// requests, running host probes, the waiter socket and its clients.
 pub fn pollFds(out: []c.struct_pollfd) usize {
     var n: usize = 0;
     for (state.entries.items) |e| {
@@ -88,6 +88,9 @@ pub fn pollFds(out: []c.struct_pollfd) usize {
             .screen => {},
         }
     }
+    for (state.hosts.items) |p| if (p.term) |t| {
+        n = addFd(out, n, t);
+    };
     n += state.waiter.pollFds(out[n..]);
     return n;
 }
