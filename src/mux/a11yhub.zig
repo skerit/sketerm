@@ -356,7 +356,7 @@ pub const Hub = struct {
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         var w = Walker{ .arena = arena.allocator(), .allocator = allocator, .conn = &bus, .out = &out, .count = 0 };
-        w.siblings(&.{.{ .dest = ATSPI_REGISTRY_DEST, .path = REGISTRY_ROOT }}, 0) catch {
+        w.tree(.{ .dest = ATSPI_REGISTRY_DEST, .path = REGISTRY_ROOT }) catch {
             out.deinit(allocator);
             return null;
         };
@@ -854,6 +854,8 @@ const Ref = struct { dest: []const u8, path: []const u8 };
 
 /// Walks the tree with one trip over the bus per group of siblings: a
 /// window has thousands of facts, and asked one by one they took seconds.
+/// A program that hangs or is slow may not cost the others their place: while
+/// it owes answers it is asked nothing more, and the others are.
 const Walker = struct {
     /// An arena's: what the walk learns lives as long as it.
     arena: std.mem.Allocator,
@@ -861,55 +863,132 @@ const Walker = struct {
     conn: *Conn,
     out: *std.ArrayList(u8),
     count: usize,
+    /// All that was asked, in the order of the serials, so that an answer counts however late it comes.
+    asked: std.ArrayList(Question) = .empty,
+    /// How many of those are open, and of which program.
+    open: usize = 0,
+    owed: std.StringHashMapUnmanaged(usize) = .empty,
+    /// A program gave the last answer it owed: there may be more to ask of it.
+    woke: bool = false,
+    /// After so long without an answer the others are asked first.
+    quiet_ms: i64 = 1_000,
 
     /// Siblings asked at once.
     const TOGETHER = 16;
 
     /// What is asked of each node, and the body of the answer to it.
     const Ask = enum { role, name, accessible_id, description, states, extents, value, children };
-    const Answers = std.EnumArray(Ask, ?[]u8);
+    const Answers = std.EnumArray(Ask, ?[]const u8);
 
-    /// `refs` and what is below them, comma-separated.
-    fn siblings(self: *Walker, refs: []const Ref, depth: usize) error{OutOfMemory}!void {
+    const Node = struct {
+        ref: Ref,
+        asked: bool = false,
+        answers: Answers = .initFill(null),
+        kids: []Node = &.{},
+    };
+
+    /// `node` is null once it was answered.
+    const Question = struct { node: ?*Node, kind: Ask };
+
+    /// `root` and what is below it. What is not told before the deadline stays empty.
+    fn tree(self: *Walker, root: Ref) error{OutOfMemory}!void {
+        var nodes = [_]Node{.{ .ref = root }};
+        while (true) {
+            self.count = 0;
+            self.woke = false;
+            try self.gather(&nodes, 0);
+            while (!self.woke and self.open > 0) _ = try self.take(self.conn.deadline_ms) orelse break;
+            if (!self.woke) break;
+        }
+        self.count = 0;
+        try self.siblings(&nodes, 0);
+    }
+
+    /// Ask what was not asked yet of `nodes` and what is below them, in the order `siblings` writes it.
+    fn gather(self: *Walker, nodes: []Node, depth: usize) error{OutOfMemory}!void {
         var at: usize = 0;
-        while (at < refs.len and self.count < MAX_NODES) : (at += TOGETHER) {
-            const some = refs[at..@min(refs.len, at + TOGETHER)];
-            var answers: [TOGETHER]Answers = undefined;
-            try self.ask(some, answers[0..some.len]);
-            for (some, answers[0..some.len], at..) |ref, *answer, i| {
+        while (at < nodes.len and self.count < MAX_NODES) : (at += TOGETHER) {
+            const some = nodes[at..@min(nodes.len, at + TOGETHER)];
+            try self.ask(some);
+            for (some) |*one| {
                 if (self.count >= MAX_NODES) return;
-                if (i > 0) try self.out.append(self.allocator, ',');
-                try self.node(ref, answer, depth);
+                self.count += 1;
+                if (depth < MAX_DEPTH) try self.gather(one.kids, depth + 1);
             }
         }
     }
 
-    /// Ask everything of all of them. A bus that is gone or late answers nothing.
-    fn ask(self: *Walker, refs: []const Ref, answers: []Answers) error{OutOfMemory}!void {
-        const kinds = comptime std.enums.values(Ask);
-        const msgs = try self.arena.alloc(dbus.Message, refs.len * kinds.len);
-        for (refs, 0..) |ref, i| for (kinds, 0..) |kind, k| {
-            var msg: dbus.Message = switch (kind) {
-                .role => .{ .interface = ATSPI_ACCESSIBLE, .member = "GetRole" },
-                .states => .{ .interface = ATSPI_ACCESSIBLE, .member = "GetState" },
-                .children => .{ .interface = ATSPI_ACCESSIBLE, .member = "GetChildren" },
-                .extents => .{ .interface = "org.a11y.atspi.Component", .member = "GetExtents", .signature = "u", .body = &.{ 0, 0, 0, 0 } }, // coordinate type: screen
-                .name => try self.property(ATSPI_ACCESSIBLE, "Name"),
-                .accessible_id => try self.property(ATSPI_ACCESSIBLE, "AccessibleId"),
-                .description => try self.property(ATSPI_ACCESSIBLE, "Description"),
-                .value => try self.property("org.a11y.atspi.Value", "CurrentValue"),
-            };
-            msg.path = ref.path;
-            msg.destination = ref.dest;
-            msgs[i * kinds.len + k] = msg;
-        };
-        const bodies = try self.arena.alloc(?[]u8, msgs.len);
-        self.conn.client.callMany(msgs, bodies, self.conn.deadline_ms) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
-        for (answers, 0..) |*answer, i| for (kinds, 0..) |kind, k| {
-            const body = bodies[i * kinds.len + k];
-            defer if (body) |b| self.conn.client.allocator.free(b);
-            answer.set(kind, if (body) |b| try self.arena.dupe(u8, b) else null);
-        };
+    /// Take one answer, which may be to a question of long ago.
+    /// @return the place of that in `asked`, or null when none came in time or the bus is gone.
+    fn take(self: *Walker, until: i64) error{OutOfMemory}!?usize {
+        const client = &self.conn.client;
+        while (true) {
+            const reply = client.nextReply(self.arena, @min(until, self.conn.deadline_ms)) catch |err|
+                return if (err == error.OutOfMemory) error.OutOfMemory else null;
+            // The last question has the serial before the client's next.
+            const at = reply.to -% (client.serial -% @as(u32, @intCast(self.asked.items.len)));
+            if (at >= self.asked.items.len) continue;
+            const question = &self.asked.items[at];
+            const one = question.node orelse continue;
+            question.node = null;
+            one.answers.set(question.kind, reply.body);
+            if (question.kind == .children) one.kids = try self.children(reply.body);
+            self.open -= 1;
+            const owed = self.owed.getPtr(one.ref.dest).?;
+            owed.* -= 1;
+            if (owed.* == 0) self.woke = true;
+            return at;
+        }
+    }
+
+    /// `nodes` and what is below them, comma-separated.
+    fn siblings(self: *Walker, nodes: []const Node, depth: usize) error{OutOfMemory}!void {
+        for (nodes, 0..) |*one, i| {
+            if (self.count >= MAX_NODES) return;
+            if (i > 0) try self.out.append(self.allocator, ',');
+            try self.node(one, depth);
+        }
+    }
+
+    /// Ask everything of those that were not asked yet, unless their program still owes answers.
+    fn ask(self: *Walker, nodes: []Node) error{OutOfMemory}!void {
+        const from = self.asked.items.len;
+        var msgs: std.ArrayList(dbus.Message) = .empty;
+        for (nodes) |*one| {
+            if (one.asked or (self.owed.get(one.ref.dest) orelse 0) > 0) continue;
+            one.asked = true;
+            for (std.enums.values(Ask)) |kind| {
+                var msg: dbus.Message = switch (kind) {
+                    .role => .{ .interface = ATSPI_ACCESSIBLE, .member = "GetRole" },
+                    .states => .{ .interface = ATSPI_ACCESSIBLE, .member = "GetState" },
+                    .children => .{ .interface = ATSPI_ACCESSIBLE, .member = "GetChildren" },
+                    .extents => .{ .interface = "org.a11y.atspi.Component", .member = "GetExtents", .signature = "u", .body = &.{ 0, 0, 0, 0 } }, // coordinate type: screen
+                    .name => try self.property(ATSPI_ACCESSIBLE, "Name"),
+                    .accessible_id => try self.property(ATSPI_ACCESSIBLE, "AccessibleId"),
+                    .description => try self.property(ATSPI_ACCESSIBLE, "Description"),
+                    .value => try self.property("org.a11y.atspi.Value", "CurrentValue"),
+                };
+                msg.path = one.ref.path;
+                msg.destination = one.ref.dest;
+                try msgs.append(self.arena, msg);
+                try self.asked.append(self.arena, .{ .node = one, .kind = kind });
+            }
+        }
+        for (self.asked.items[from..]) |question| {
+            const owed = try self.owed.getOrPutValue(self.arena, question.node.?.ref.dest, 0);
+            owed.value_ptr.* += 1;
+            self.open += 1;
+        }
+        // A bus that is gone answers nothing either.
+        self.conn.client.sendMany(msgs.items, self.conn.deadline_ms) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+        var left = msgs.items.len;
+        var until = nowMs() + self.quiet_ms;
+        while (left > 0) {
+            const at = try self.take(until) orelse return;
+            if (at < from) continue;
+            left -= 1;
+            until = nowMs() + self.quiet_ms;
+        }
     }
 
     fn property(self: *Walker, interface: []const u8, name: []const u8) error{OutOfMemory}!dbus.Message {
@@ -919,10 +998,12 @@ const Walker = struct {
         return .{ .interface = "org.freedesktop.DBus.Properties", .member = "Get", .signature = "ss", .body = bw.buf.items };
     }
 
-    fn node(self: *Walker, ref: Ref, answers: *const Answers, depth: usize) error{OutOfMemory}!void {
+    fn node(self: *Walker, one: *const Node, depth: usize) error{OutOfMemory}!void {
         self.count += 1;
         const a = self.allocator;
         const w = self.out;
+        const answers = &one.answers;
+        const ref = one.ref;
         const st = states(answers.get(.states));
         const desc = text(answers.get(.description));
 
@@ -959,7 +1040,7 @@ const Walker = struct {
             try w.appendSlice(a, ",\"value\":");
             try w.appendSlice(a, vs);
         }
-        const kids = try self.children(answers.get(.children));
+        const kids = one.kids;
         if (kids.len > 0 and depth < MAX_DEPTH and self.count < MAX_NODES) {
             try w.appendSlice(a, ",\"children\":[");
             try self.siblings(kids, depth + 1);
@@ -969,15 +1050,15 @@ const Walker = struct {
     }
 
     /// GetChildren's a(so); none from an answer that does not read as one.
-    fn children(self: *Walker, body: ?[]const u8) error{OutOfMemory}![]const Ref {
+    fn children(self: *Walker, body: ?[]const u8) error{OutOfMemory}![]Node {
         var rd = dbus.Reader.init(body orelse return &.{});
         var sub = rd.array(8) catch return &.{};
-        var list: std.ArrayList(Ref) = .empty;
-        while (!sub.atEnd()) {
+        var list: std.ArrayList(Node) = .empty;
+        while (!sub.atEnd() and list.items.len < MAX_NODES) {
             sub.structStart() catch return &.{};
             const dest = sub.string() catch return &.{};
             const path = sub.string() catch return &.{};
-            try list.append(self.arena, .{ .dest = dest, .path = path });
+            try list.append(self.arena, .{ .ref = .{ .dest = dest, .path = path } });
         }
         return list.items;
     }
@@ -1022,6 +1103,130 @@ const Walker = struct {
         return rd.string() catch "";
     }
 };
+
+test "of programs on one bus, one that hangs is missing, one that is late or slow is not" {
+    const t = std.testing;
+    const Bus = struct {
+        fd: c_int,
+        how: How,
+
+        /// What the program "stuck" does: answer nothing ever, all of it late, or only its children, and those late each time.
+        const How = enum { hangs, late, slow };
+        const Program = struct { path: []const u8, kids: []const Ref = &.{} };
+        const programs = [_]Program{
+            .{ .path = "/reg", .kids = &.{ .{ .dest = "a", .path = "/a" }, .{ .dest = "stuck", .path = "/stuck" }, .{ .dest = "b", .path = "/b" } } },
+            .{ .path = "/a", .kids = &.{.{ .dest = "a", .path = "/a/1" }} },
+            .{ .path = "/a/1" },
+            .{ .path = "/stuck", .kids = &.{.{ .dest = "stuck", .path = "/stuck/1" }} },
+            .{ .path = "/stuck/1" },
+            .{ .path = "/b" },
+        };
+        /// "Late" is once nobody asked anything for so long, which is more than the walk waits.
+        const LATE_MS = 150;
+        const QUIET_MS = 100;
+
+        fn run(self: @This()) void {
+            self.serve() catch {};
+            _ = c.shutdown(self.fd, c.SHUT_RDWR);
+        }
+
+        fn serve(self: @This()) !void {
+            const gpa = std.heap.c_allocator;
+            var in: std.ArrayList(u8) = .empty;
+            defer in.deinit(gpa);
+            var held: std.ArrayList(u8) = .empty;
+            defer held.deinit(gpa);
+            var told: usize = 0;
+            while (true) {
+                while (try dbus.unmarshal(in.items)) |got| {
+                    const hold = std.mem.eql(u8, got.msg.destination.?, "stuck") and
+                        (self.how != .slow or std.mem.eql(u8, got.msg.member.?, "GetChildren"));
+                    if (hold) try held.appendSlice(gpa, in.items[0..got.consumed]) else try self.answer(gpa, got.msg);
+                    if (!hold and std.mem.eql(u8, got.msg.member.?, "GetChildren")) told += 1;
+                    try in.replaceRange(gpa, 0, got.consumed, &.{});
+                }
+                dbusconn.waitFd(self.fd, c.POLLIN, nowMs() + LATE_MS) catch |err| {
+                    if (err != error.Timeout) return err;
+                    if (self.how == .hangs) {
+                        // The bus ends once the others told all, so that the walk need not reach its deadline.
+                        if (told == 4) return;
+                        continue;
+                    }
+                    while (try dbus.unmarshal(held.items)) |got| {
+                        try self.answer(gpa, got.msg);
+                        try held.replaceRange(gpa, 0, got.consumed, &.{});
+                    }
+                    continue;
+                };
+                var buf: [4096]u8 = undefined;
+                const n = c.read(self.fd, &buf, buf.len);
+                if (n <= 0) return;
+                try in.appendSlice(gpa, buf[0..@intCast(n)]);
+            }
+        }
+
+        /// Its role is 7, its name its path; the rest is refused.
+        fn answer(self: @This(), gpa: std.mem.Allocator, m: dbus.Message) !void {
+            var bw = dbus.Writer.init(gpa);
+            defer bw.deinit();
+            var signature: ?[]const u8 = null;
+            if (std.mem.eql(u8, m.member.?, "GetRole")) {
+                try bw.putU32(7);
+                signature = "u";
+            } else if (std.mem.eql(u8, m.member.?, "GetChildren")) {
+                const array = try bw.beginArray(8);
+                for (programs) |program| if (std.mem.eql(u8, program.path, m.path.?)) for (program.kids) |kid| {
+                    try bw.pad(8);
+                    try bw.putString(kid.dest);
+                    try bw.putString(kid.path);
+                };
+                bw.endArray(array);
+                signature = "a(so)";
+            } else if (std.mem.eql(u8, m.member.?, "Get")) {
+                var rd = dbus.Reader.init(m.body);
+                _ = try rd.string();
+                if (std.mem.eql(u8, try rd.string(), "Name")) {
+                    try bw.putVariantString(m.path.?);
+                    signature = "v";
+                }
+            }
+            const bytes = try dbus.marshal(gpa, .{
+                .mtype = if (signature == null) .error_reply else .method_return,
+                .serial = 1,
+                .reply_serial = m.serial,
+                .signature = signature,
+                .body = bw.buf.items,
+            });
+            defer gpa.free(bytes);
+            try dbusconn.writeAll(self.fd, bytes, nowMs() + 10_000);
+        }
+    };
+    const all = "{\"id\":\"stuck#/stuck\",\"role\":7,\"name\":\"/stuck\",\"states\":[0,0],\"children\":[{\"id\":\"stuck#/stuck/1\",\"role\":7,\"name\":\"/stuck/1\",\"states\":[0,0]}]}";
+    for ([_]struct { how: Bus.How, stuck: []const u8 }{
+        .{ .how = .hangs, .stuck = "{\"id\":\"stuck#/stuck\",\"role\":0,\"name\":\"\",\"states\":[0,0]}" },
+        .{ .how = .late, .stuck = all },
+        .{ .how = .slow, .stuck = all },
+    }) |case| {
+        var pair: [2]c_int = undefined;
+        try t.expectEqual(@as(c_int, 0), c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+        defer _ = c.close(pair[1]);
+        const thread = try std.Thread.spawn(.{}, Bus.run, .{Bus{ .fd = pair[1], .how = case.how }});
+        defer thread.join();
+        var conn = Conn{ .client = .{ .allocator = t.allocator, .fd = pair[0] }, .deadline_ms = nowMs() + 15_000 };
+        defer conn.deinit();
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(t.allocator);
+        var w = Walker{ .arena = arena.allocator(), .allocator = t.allocator, .conn = &conn, .out = &out, .count = 0, .quiet_ms = Bus.QUIET_MS };
+        try w.tree(.{ .dest = "reg", .path = "/reg" });
+        const want = try std.fmt.allocPrint(arena.allocator(), "{{\"id\":\"reg#/reg\",\"role\":7,\"name\":\"/reg\",\"states\":[0,0],\"children\":[" ++
+            "{{\"id\":\"a#/a\",\"role\":7,\"name\":\"/a\",\"states\":[0,0],\"children\":[{{\"id\":\"a#/a/1\",\"role\":7,\"name\":\"/a/1\",\"states\":[0,0]}}]}}," ++
+            "{s}," ++
+            "{{\"id\":\"b#/b\",\"role\":7,\"name\":\"/b\",\"states\":[0,0]}}]}}", .{case.stuck});
+        try t.expectEqualStrings(want, out.items);
+    }
+}
 
 fn printInt(w: *std.ArrayList(u8), a: std.mem.Allocator, v: u32) !void {
     var buf: [16]u8 = undefined;

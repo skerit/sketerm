@@ -1488,6 +1488,11 @@ libdbus, musl-clean — SASL EXTERNAL wants the uid as DECIMAL hex-encoded byte-
 `app_a11y`/`app_a11y_tree` frames. `SKETERM_NO_A11Y=1` disables. Distinct from `src/a11y/` which
 is TUI-grid a11y for sketerm's own panes.
 
+The walk asks sixteen siblings at once and has 30 s in all. A program that owes an answer for a
+second is asked nothing more until it gave that, and the others are. Nothing is asked twice: an
+answer counts however late it comes, or a program that always needs over a second would never be
+done. So one that hangs is a single empty node (role 0), a slow one is listed in full.
+
 ## smoke-mcp: short timers, and waits that prove something
 
 612 s of parts became about 300 (December 2026) without a check less: nearly all of it had been
