@@ -15,8 +15,9 @@
 //! Ctrl+I, and F8 moving the caret onto the problem. Screenshots of
 //! each land in zig-out/ for inspection.
 //!
-//! The battery runs TWICE: once on a local document, then again on a
-//! REMOTE one (`rbox:/...`) — a fake-ssh script ($SKETERM_SSH) that
+//! The battery is there three times: on a local document (LOCAL), on a
+//! local one with the scripted server whatever is installed (STUB), and on
+//! a REMOTE one (`rbox:/...`, REMOTE) — a fake-ssh script ($SKETERM_SSH) that
 //! execs `sketerm-mux --proxy` into a second private daemon built from
 //! THIS tree, which spawns the language server near the files and
 //! relays its stdio as a byte channel (the smoke_e2e pattern: hermetic,
@@ -33,24 +34,34 @@ const env = @import("util/env.zig");
 const pathz = @import("util/pathz.zig");
 const pixels = @import("smoke/pixels.zig");
 
+const PARTS = rig.Parts("lsp-gui", &.{ .{ "REMOTE", far }, .{ "LOCAL", run }, .{ "STUB", scripted } });
+pub const SUITE = PARTS.suite;
+
 pub fn main(init: std.process.Init.Minimal) !u8 {
-    // A LOCAL document served by a locally spawned server, then the SAME
-    // battery on a REMOTE one.
-    for ([_]bool{ false, true }) |far| {
-        remote = far;
-        const failed = try rig.main(init, "lsp-gui", run);
-        if (failed != 0) return failed;
-    }
-    return 0;
+    return rig.mainOf(init, PARTS);
+}
+
+/// The same battery on a REMOTE document.
+fn far() !void {
+    remote = true;
+    try run();
+}
+
+/// What only the scripted server can show, also where a real one is installed.
+fn scripted() !void {
+    server = "stub";
+    try run();
 }
 
 var remote = false;
+/// The server to drive; "" for the first real one that is installed.
+var server: []const u8 = "";
 var plan: Plan = undefined;
 /// The document, on the disk.
 var document: [:0]const u8 = "";
 
 fn shotOf(window: u32, comptime stem: []const u8) void {
-    rig.shotOf(window, "{s}" ++ stem, .{if (remote) "remote-" else ""});
+    rig.shotOf(window, "{s}" ++ stem, .{if (remote) "remote-" else if (server.len > 0) "stub-" else ""});
 }
 
 fn shot(comptime stem: []const u8) void {
@@ -60,7 +71,7 @@ fn shot(comptime stem: []const u8) void {
 /// A stage is through, and its picture is there.
 fn pass(comptime stem: []const u8, comptime fmt: []const u8, args: anytype) void {
     shot(stem);
-    rig.say("PASS " ++ fmt ++ " -> zig-out/smoke-lsp-gui{s}-" ++ stem ++ ".png", args ++ .{if (remote) "-remote" else ""});
+    rig.say("PASS " ++ fmt ++ " -> zig-out/smoke-lsp-gui{s}-" ++ stem ++ ".png", args ++ .{if (remote) "-remote" else if (server.len > 0) "-stub" else ""});
 }
 
 /// The document + config for whichever server we found.
@@ -204,7 +215,7 @@ const ZLS_BODY =
 /// (ts|clangd|zls|stub|stub-utf8); otherwise the first installed real server
 /// wins, the scripted stub last.
 fn pickPlan(stub_path: []const u8) Plan {
-    const forced = env.get("SKETERM_SMOKE_LSP") orelse "";
+    const forced = env.get("SKETERM_SMOKE_LSP") orelse server;
     const want = struct {
         forced: []const u8,
         fn is(self: @This(), name: []const u8) bool {
@@ -407,14 +418,15 @@ fn typed(text: []const u8) !void {
     rig.settle();
 }
 
-/// Save until the document on the disk has `ok`. @return it.
+/// Save the changed document, and wait until what that wrote has `ok`. @return it.
 fn saved(what: []const u8, ctx: anytype, ok: *const fn (@TypeOf(ctx), []const u8) bool) ![]const u8 {
+    const before = rig.read(document) orelse return rig.fail("no document to save", .{});
     try rig.app.pressKey(rig.win, "ctrl+s");
     var wait = rig.within(15_000);
-    var text: []const u8 = "";
+    var text = before;
     while (wait.more()) {
         text = rig.read(document) orelse continue;
-        if (ok(ctx, text)) return text;
+        if (!std.mem.eql(u8, text, before) and ok(ctx, text)) return text;
     }
     return rig.fail("{s}; the document ends in \"{s}\"", .{ what, lastLine(text) });
 }
@@ -596,13 +608,13 @@ fn completionRace() !void {
     try press("ctrl+End");
     if (plan.race_prelude.len > 0) try typed(plan.race_prelude);
     _ = try complete(plan.completion_prefix);
-    try holds(1_200, "the completion list for the race");
+    try holds(300, "the completion list for the race");
     // No wait between these two: the whole point is that Enter
     // arrives before the re-request has been answered.
     try rig.app.typeText(rig.win, plan.race_extra);
     try rig.app.pressKey(rig.win, "Return");
-    // The late answer must not open the list again.
-    rig.pump(2500);
+    // The late answer (after 0.1 + 0.8 s with the stub) must not open the list again.
+    rig.pump(1500);
     if (popupUp()) return rig.fail("the race accept left the completion popup open", .{});
     shot("completion-race");
     // The exact label is the server's business (and the row selection
