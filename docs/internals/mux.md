@@ -722,6 +722,38 @@ gone holder's alias is resumed and its mailbox and subject move (`yieldBox`). Th
 authority across hosts: members assign from their last view and take the hub's `grants`; never
 add a second registry or a second slug rule (`peeraddr.slugify` is the one).
 
+**Taking a message back** (`peer_retract`, frames 50/51/107/108, relays `retract` and `fate`,
+capability `peer_retract`). `retracted` is a promise, so only whoever could still show a message
+may give it: this broker while it never left its mailbox; once pushed, the server that has it,
+asked with `peer_recall`, which answers from its one `Mailbox`; over a link the far broker, asked
+on the connection that carried the mail. Everything else is `not_confirmed` with a reason.
+
+- **`peerledger.zig` is the one record** (`<mail dir>/+sent.ledger`, one line per change): per (id,
+  recipient) its `State` (`waiting` here, `outbound`, `read`, `gone`), who `Had` it (`nobody`,
+  `one` process or far broker, `unclear`) and whether it is wanted back. It is written BEFORE the
+  message is pushed or relayed and before the mailbox is rewritten, and wins over the mailbox at
+  load; a wish and what was taken back are synced (no power cut may undo a `retracted`). The
+  mailbox files are as before: an older daemon reads and writes them, and ignores the ledger.
+- **`had` never becomes more certain.** An older daemon, a server without `RegisterReq.recalls`, or
+  two running processes that had the same mail make it `unclear`, and an `unclear` one is never
+  answered `retracted`. At load, a message that did not end and is in no mailbox becomes `unclear`
+  too: an older daemon ran in between (`doubtMissing`).
+- **A closed connection does not say that a server ended**; its process does (`Options.procs`, pid
+  and start time). A server without a daemon notes what it shows in `<address>.shown`
+  (`SelfInfo.shown_file`, `mcp_peer.noteShown`), and `unseen` reads that AFTER it saw the process
+  gone (one that cannot be read is no proof: `noteLeft`). Without this a server that showed a
+  message during a daemon restart and then ended would leave it as unread.
+- **A wish is kept** (`wanted_ms`): the message is given to nobody any more, wakes nobody, and
+  `settleWanted` (sweep, a registration, a link that is up) asks once per connection. `settle` is
+  the one way a message is taken back and `end` the one place where one ends, which tells whoever
+  asked and the computer it came from (a `fate` goes out unasked, so the list of what waits stays
+  true).
+- **Nothing of it goes to an older side**: frames 50 and 107 only with the welcome flag,
+  `peer_recall` only to a server that registered `recalls`, the relays only to a far side whose
+  hello or welcome said so. `smoke_skew.zig` runs both directions against real old daemons.
+- `peerretract_test.zig` runs all of it as whole computers, in chosen orders and in random ones,
+  and checks after every step that nothing answered `retracted` was or is shown.
+
 ## Session identity and durable-job namespace compatibility
 
 Every lifetime gets a random 128-bit lowercase-hex `origin_id`; `origin_name` is the immutable

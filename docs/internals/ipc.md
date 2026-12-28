@@ -1205,13 +1205,14 @@ predates `content` gets the bare line and nothing is marked, so no record is han
 A peer message (`mcp_peer.zig`) rides the same two routes through `mcp_agent_waiter.pushLoose`
 with text from `agentpush.composePeer`; its ONE delivery state is `mcp_peer.Mailbox` (pending
 until a route or `peer_read` hands it, acked to the broker only then, a redelivered handed id
-acked again and never shown). Claude Code tells a server nothing about channels and drops an
-unregistered notification, while a push marks events delivered, so the channel route is armed
-only for client `claude-code` with an ancestor argv naming `server:<--channel-name>` (default
-`sketerm`) after a channel option, and goes live at the first `tools/call` (the listener
-registers after the handshake); never arm it on a guess. Not persisted (record ids restart on a
-durable reattach). **`done` means settled**: idle, no subagents, no background tasks
-(`screen.background`, the mode line whose numbers are summed: shells and monitors;
+acked again and never shown; a `peer_recall` takes a pending item out for good or says when it was
+handed, `Mailbox.recall`: `docs/internals/mux.md`, "Peers"). Claude Code tells a server nothing
+about channels and drops an unregistered notification, while a push marks events delivered, so the
+channel route is armed only for client `claude-code` with an ancestor argv naming
+`server:<--channel-name>` (default `sketerm`) after a channel option, and goes live at the first
+`tools/call` (the listener registers after the handshake); never arm it on a guess. Not persisted
+(record ids restart on a durable reattach). **`done` means settled**: idle, no subagents, no
+background tasks (`screen.background`, the mode line whose numbers are summed: shells and monitors;
 `screen.background_agent`, one row per background subagent; never the footer, which keeps saying
 what ran -> `waiting_background`, `State.takesPrompt` keeps it promptable; the segment final is
 flagged at the idle via `select.markFinal` and the done waits; at
