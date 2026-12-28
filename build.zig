@@ -131,6 +131,7 @@ pub fn build(b: *std.Build) void {
     // artifact imports it, so a stamped dev profile recompiled every test
     // and smoke unit after each commit. Dev artifacts carry `DEV_STAMP`
     // (no test asserts a real one) unless `-Dstamp=true`.
+    compat.configureEveryTime(b);
     const git_commit = runCapture(b, &.{ "git", "-C", compat.rootPath(b), "describe", "--always", "--dirty" }) orelse "unknown";
     const git_date = runCapture(b, &.{ "git", "-C", compat.rootPath(b), "log", "-1", "--format=%cd", "--date=format:%Y-%m-%d %H:%M" }) orelse "unknown";
     // What orders two builds (src/mux/upgrade.zig). The newest time of the whole history, not that of its last commit:
@@ -3074,6 +3075,12 @@ const compat = struct {
         }
         return b.build_root.handle.readFileAlloc(io, sub_path, b.allocator, .limited(1 << 20)) catch |e|
             std.debug.panic("cannot read {s}: {t}", .{ sub_path, e });
+    }
+
+    /// 0.17 keeps the result of build.zig and does not see that git would answer something else by now: a release
+    /// build after a commit carried the stamp of the commit before. Costs 0.2 s per `zig build`, as on 0.16.
+    fn configureEveryTime(b: *std.Build) void {
+        if (comptime v017) b.graph.poisonCache();
     }
 
     fn rootPath(b: *std.Build) []const u8 {
