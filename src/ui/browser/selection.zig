@@ -409,6 +409,7 @@ pub fn cancelVisual(self: *BrowserView, tab: *BTab) void {
 /// to the cursor row on the way; Ctrl+Space OPENS the focused file).
 pub fn onSelectionKey(_: *c.GtkEventControllerKey, keyval: c_uint, _: c_uint, state: c.GdkModifierType, user: ?*anyopaque) callconv(.c) c.gboolean {
     const tab = cast.userData(BTab, user);
+    colview.releasePlace(tab);
     // This runs in the CAPTURE phase, i.e. before an inline-rename
     // editor inside a row sees its own keys; while one is up, every
     // key belongs to it.

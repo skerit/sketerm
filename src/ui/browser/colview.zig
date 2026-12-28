@@ -2397,7 +2397,14 @@ pub fn placeOf(tab: *const BTab) f64 {
 pub fn holdPlace(tab: *BTab, value: f64) void {
     const held = tab.view.allocator.create(HeldPlace) catch return;
     held.* = .{ .allocator = tab.view.allocator, .value = value };
-    _ = c.gtk_widget_add_tick_callback(shownScroller(tab), @ptrCast(&onHeldTick), @ptrCast(held), cast.destroyCtx(HeldPlace));
+    tab.held_place = c.gtk_widget_add_tick_callback(shownScroller(tab), @ptrCast(&onHeldTick), @ptrCast(held), cast.destroyCtx(HeldPlace));
+}
+
+/// A key in the list scrolls it from now on: its first frames in a window can
+/// be slow ones, and Home came back from the top. An id that is gone is none to GTK.
+pub fn releasePlace(tab: *BTab) void {
+    if (tab.held_place != 0) c.gtk_widget_remove_tick_callback(shownScroller(tab), tab.held_place);
+    tab.held_place = 0;
 }
 
 /// Owned by its tick callback, which goes with the scroller.

@@ -741,6 +741,8 @@ pub const BTab = struct {
     /// SAME listing keeps its scroll position (render.zig
     /// keepScrollPosition), a navigation starts at the top.
     scroll_path_hash: u64 = 0,
+    /// The tick callback of `colview.holdPlace`, over or not.
+    held_place: c.guint = 0,
     show_hidden: bool = false,
     view_mode: browser_model.ViewMode = .details,
     sort_key: browser_model.SortKey = .name,
