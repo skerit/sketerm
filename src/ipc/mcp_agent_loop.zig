@@ -29,7 +29,6 @@ const mcp_agent_index = @import("mcp_agent_index.zig");
 const mcp_agent_act = @import("mcp_agent_act.zig");
 
 const STEP_WAIT_MS = mcp_agent.STEP_WAIT_MS;
-const DELIVERY_CONFIRM_MS = mcp_agent.DELIVERY_CONFIRM_MS;
 const Entry = mcp_agent.Entry;
 const GoneFacts = mcp_agent.GoneFacts;
 const hold = mcp_agent.hold;
@@ -402,7 +401,7 @@ pub fn goneDetail(g: GoneFacts) []const u8 {
 }
 
 /// Start a background reconnect for each of `e`'s lost links that is due,
-/// backing off as `mcp_agent.RECONNECT` says.
+/// backing off as `mcp_agent.RECONNECT` says, at most `reconnect_max_ms`.
 fn kickReconnects(e: *Entry, now_ms: i64) void {
     if (e.relaunching or now_ms < e.reconnect_ms) return;
     var started = false;
@@ -413,7 +412,7 @@ fn kickReconnects(e: *Entry, now_ms: i64) void {
         started = true;
     }
     if (!started) return;
-    e.reconnect_ms = now_ms + e.reconnect_backoff.fail(now_ms);
+    e.reconnect_ms = now_ms + @min(e.reconnect_backoff.fail(now_ms), state.reconnect_max_ms);
 }
 
 fn startReconnect(t: *termdrive.Term) void {
@@ -704,11 +703,11 @@ pub fn waitStep(e: *Entry, what: adapter.WaitFor, asked: ?u64, deadline: i64) bo
     }
 }
 
-/// Wait (at most `DELIVERY_CONFIRM_MS`, the bound every send's evidence
+/// Wait (at most `state.confirm_ms`, the bound every send's evidence
 /// gets) until the side panel names the question typed as `asked`.
 pub fn waitSideAsked(arena: std.mem.Allocator, e: *Entry, asked: []const u8) !bool {
     const eng = &e.agent.source.screen;
-    const until = clock.nowMs() + DELIVERY_CONFIRM_MS;
+    const until = clock.nowMs() + state.confirm_ms;
     service(clock.nowMs());
     while (true) {
         if (try eng.sideAnswer(arena, asked) != null) return true;

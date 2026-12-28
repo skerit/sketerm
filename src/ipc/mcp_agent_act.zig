@@ -27,7 +27,6 @@ const mcp_agent_loop = @import("mcp_agent_loop.zig");
 
 const STEP_WAIT_MS = mcp_agent.STEP_WAIT_MS;
 const INTERRUPT_SETTLE_MS = mcp_agent.INTERRUPT_SETTLE_MS;
-const DELIVERY_CONFIRM_MS = mcp_agent.DELIVERY_CONFIRM_MS;
 const Entry = mcp_agent.Entry;
 const QueuedPrompt = mcp_agent.QueuedPrompt;
 const state = &mcp_agent.state;
@@ -657,7 +656,7 @@ fn runStepsIn(arena: std.mem.Allocator, e: *Entry, action: ?agent_mod.Action, st
             .wait => |w| switch (w) {
                 .side_asked => if (!try waitSideAsked(arena, e, run.typed orelse "")) return .{ .fail = .{
                     .code = .not_delivered,
-                    .msg = try std.fmt.allocPrint(arena, "agent {s} did not take the side question: its panel did not show it within {d} ms after it was typed (state {s}); it is NOT delivered and was not typed again; the screen shows:\n{s}", .{ e.id, DELIVERY_CONFIRM_MS, @tagName(e.agent.state()), try screenTail(arena, e) }),
+                    .msg = try std.fmt.allocPrint(arena, "agent {s} did not take the side question: its panel did not show it within {d} ms after it was typed (state {s}); it is NOT delivered and was not typed again; the screen shows:\n{s}", .{ e.id, state.confirm_ms, @tagName(e.agent.state()), try screenTail(arena, e) }),
                 } },
                 .side_answer => out.answer = (try waitSideAnswer(arena, e, run.typed orelse "", if (w.stepBounded()) step_deadline else deadline)) orelse return .{ .fail = .{
                     .code = .timeout,

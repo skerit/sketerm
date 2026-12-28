@@ -30,7 +30,9 @@ const gone = mcp_agent_loop.gone;
 // ── hosts: memory, load and the optional caps ────────────────────
 
 /// A reading this young is reused, never probed again.
-const HOST_STATS_TTL_MS: i64 = 15_000;
+pub const HOST_STATS_TTL_MS: i64 = 15_000;
+/// Another `HOST_STATS_TTL_MS`, for a rig that waits for the next reading.
+pub const HOST_STATS_TTL_ENV = "SKETERM_MCP_HOST_STATS_TTL_MS";
 /// A probe that has not printed its line by then is ended: unknown.
 const HOST_PROBE_MAX_MS: i64 = 15_000;
 /// How long agent_list waits for readings of its hosts.
@@ -81,7 +83,7 @@ pub fn hostProbe(host: ?[]const u8) !*HostProbe {
 /// Start a reading of `p` unless a fresh one is there or one runs.
 fn kickProbe(p: *HostProbe, now_ms: i64) void {
     if (p.term != null) return;
-    if (p.stats != null and now_ms - p.read_ms < HOST_STATS_TTL_MS) return;
+    if (p.stats != null and now_ms - p.read_ms < state.host_stats_ttl_ms) return;
     var arena_state = std.heap.ArenaAllocator.init(state.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -147,7 +149,7 @@ fn agentsOn(host: ?[]const u8) u32 {
 }
 
 /// Every host this server has live agents on, each with its probe kicked
-/// (a reading at most `HOST_STATS_TTL_MS` old is kept) and waited for
+/// (a reading at most `state.host_stats_ttl_ms` old is kept) and waited for
 /// until `until`: agent_list reads hosts once, for `hosts` and for the
 /// facts files of remote agents alike.
 pub fn readHosts(arena: std.mem.Allocator, until: i64) !struct { hosts: []const ?[]const u8, probes: []const *HostProbe } {

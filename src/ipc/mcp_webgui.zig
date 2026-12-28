@@ -19,6 +19,7 @@
 const std = @import("std");
 const c = @import("../c.zig").c;
 const unsetEnv = @import("../util/env.zig").unset;
+const envMillis = @import("../util/env.zig").millis;
 const clock = @import("../util/clock.zig");
 const platform = @import("../util/platform.zig");
 const muxclient = @import("../mux/client.zig");
@@ -73,6 +74,8 @@ pub const EXE_ENV = "SKETERM_GUI_BIN";
 
 /// Bounded wait for a spawned GUI's control socket.
 pub const SPAWN_WAIT_MS: i64 = 15_000;
+/// Another `SPAWN_WAIT_MS`, for a rig whose GUI never comes.
+const SPAWN_WAIT_ENV = "SKETERM_MCP_GUI_SPAWN_WAIT_MS";
 
 /// Resolve the grant from its sources, lowest precedence first: the
 /// bare `[mcp]` config key, the `[mcp.<name>]` key of `--profile`, the
@@ -154,7 +157,7 @@ pub const State = struct {
             return error.Unavailable;
         }
         self.spawns += 1;
-        const deadline = self.ops.nowMs(self.ops.ctx) + SPAWN_WAIT_MS;
+        const deadline = self.ops.nowMs(self.ops.ctx) + envMillis(SPAWN_WAIT_ENV, SPAWN_WAIT_MS);
         while (self.ops.nowMs(self.ops.ctx) < deadline) {
             self.ops.sleepMs(self.ops.ctx, 200);
             if (self.ops.discover(self.ops.ctx, self.allocator)) |found| {

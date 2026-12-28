@@ -665,7 +665,7 @@ pub fn capabilitiesTool(arena: std.mem.Allocator, backend: Backend) ![]const u8 
         try res.fact("agent_waiter_content", agents_ok);
         try res.fact("agent_delivery", .{
             .available = agents_ok,
-            .confirm_ms = mcp_agent.DELIVERY_CONFIRM_MS,
+            .confirm_ms = mcp_agent.state.confirm_ms,
             .error_code = @tagName(@import("mcp.zig").ErrCode.not_delivered),
             .screen = "app_evidence",
             .api = "http_accepted",

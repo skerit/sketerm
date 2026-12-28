@@ -4,6 +4,7 @@
 const std = @import("std");
 const c = @import("../c.zig").c;
 const unsetEnv = @import("../util/env.zig").unset;
+const envMillis = @import("../util/env.zig").millis;
 const clock = @import("../util/clock.zig");
 const numtext = @import("../util/numtext.zig");
 const platform = @import("../util/platform.zig");
@@ -90,7 +91,14 @@ const UI_SAVE_NEEDS_TRANSPORT =
     "SKETERM_SESSION + SKETERM_MUX_SOCKET, or use an explicit --socket for a sessionless/legacy GUI. " ++
     "`capabilities` reports `panels`, `panel_transport`, and `gui_socket` separately.";
 
+/// A panel call's budget (the GUI may fetch remote images first).
 const UI_RELAY_CALL_MS: i64 = 40_000;
+/// Another `UI_RELAY_CALL_MS`, for a rig whose GUI never answers.
+const RELAY_CALL_ENV = "SKETERM_UI_RELAY_CALL_MS";
+
+fn relayCallMs() i64 {
+    return envMillis(RELAY_CALL_ENV, UI_RELAY_CALL_MS);
+}
 
 /// `capabilities` is a preflight: its liveness probe must cost a moment, not
 /// a whole tool call's budget.
@@ -247,7 +255,7 @@ pub const UiTransport = struct {
     }
 
     pub fn talk(self: *UiTransport, req: protocol.Request) IpcReply {
-        return self.talkFor(req, UI_RELAY_CALL_MS);
+        return self.talkFor(req, relayCallMs());
     }
 
     pub fn talkFor(self: *UiTransport, req: protocol.Request, timeout_ms: i64) IpcReply {
@@ -713,7 +721,7 @@ fn uiResolve(
     args: std.json.Value,
     session: ?[]const u8,
 ) UiResolved {
-    return uiResolveFor(arena, transport, args, session, UI_RELAY_CALL_MS);
+    return uiResolveFor(arena, transport, args, session, relayCallMs());
 }
 
 fn uiResolveFor(
@@ -896,7 +904,7 @@ fn uiShow(arena: std.mem.Allocator, args: std.json.Value, transport: *UiTranspor
     const document = inline_doc orelse blk: {
         const saved = load_name orelse
             return errRes(arena, .invalid_args, "ui_show requires 'document' (the panel to render) or 'load' (the name of a document saved with ui_save)");
-        const store = uiStoreScope(transport, UI_RELAY_CALL_MS);
+        const store = uiStoreScope(transport, relayCallMs());
         if (store.err.len > 0) return errRes(arena, .unavailable, store.err);
         break :blk panelstore.loadJsonScoped(arena, store.scope, saved, &diag) catch |err|
             return uiStoreErr(arena, err, &diag, "ui_show could not load the saved panel");
@@ -1334,7 +1342,7 @@ fn uiPanels(arena: std.mem.Allocator, _: std.json.Value, transport: *UiTransport
         }
     }
 
-    const store = uiStoreScope(transport, UI_RELAY_CALL_MS);
+    const store = uiStoreScope(transport, relayCallMs());
     if (store.err.len > 0) {
         try res.raw("saved", "null");
         try res.fact("saved_error", store.err);
@@ -1386,7 +1394,7 @@ fn uiSave(arena: std.mem.Allocator, args: std.json.Value, transport: *UiTranspor
         if (live.err.len > 0) return errRes(arena, .unavailable, live.err);
         break :blk live.json;
     };
-    const store = uiStoreScope(transport, UI_RELAY_CALL_MS);
+    const store = uiStoreScope(transport, relayCallMs());
     if (store.err.len > 0) return errRes(arena, .unavailable, store.err);
     const canonical_bytes = panelstore.saveJsonScoped(arena, store.scope, panel_name, document, &diag) catch |err|
         return uiStoreMutationErr(arena, err, &diag, "ui_save refused to store the panel", "save");
@@ -1421,7 +1429,7 @@ fn uiDelete(arena: std.mem.Allocator, args: std.json.Value, transport: *UiTransp
     const panel_name = argStr(args, "name") orelse
         return errRes(arena, .invalid_args, "ui_delete requires 'name' (the SAVED panel to delete)");
     var diag = paneldoc.Diag{};
-    const store = uiStoreScope(transport, UI_RELAY_CALL_MS);
+    const store = uiStoreScope(transport, relayCallMs());
     if (store.err.len > 0) return errRes(arena, .unavailable, store.err);
     panelstore.deleteScoped(arena, store.scope, panel_name, &diag) catch |err|
         return uiStoreMutationErr(arena, err, &diag, "ui_delete could not delete the saved panel", "delete");
@@ -2154,6 +2162,7 @@ test "panel transport precedence is exact origin, explicit GUI, then default com
     defer explicit.deinit();
     try t.expect(explicit.mode == .gui_socket);
     try t.expectEqualStrings("gui_socket_explicit", explicit.source());
+    try t.expectEqual(@as(i64, 40_000), relayCallMs());
     switch (uiStoreScope(&explicit, UI_RELAY_CALL_MS).scope) {
         .session => |session| try t.expectEqualStrings("same", session),
         else => return error.TestUnexpectedResult,

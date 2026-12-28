@@ -57,6 +57,7 @@ const statusline = @import("../agent/statusline.zig");
 const clock = @import("../util/clock.zig");
 const platform = @import("../util/platform.zig");
 const Backoff = @import("../util/backoff.zig").Backoff;
+const envMillis = @import("../util/env.zig").millis;
 const transport_mod = @import("transport.zig");
 const mcp_registry = @import("mcp_registry.zig");
 const agentindex = @import("agentindex.zig");
@@ -137,6 +138,8 @@ pub const INTERRUPT_SETTLE_MS: i64 = 300;
 /// How long a screen app gets to show it took a typed prompt (a turn, a
 /// user record, a queue preview) before the send is `not_delivered`.
 pub const DELIVERY_CONFIRM_MS: i64 = 10_000;
+/// Another `DELIVERY_CONFIRM_MS`, for a rig whose app takes nothing.
+const CONFIRM_ENV = "SKETERM_MCP_AGENT_CONFIRM_MS";
 pub const DEFAULT_COLS: u16 = 120;
 pub const DEFAULT_ROWS: u16 = 40;
 /// The waiter socket's name in the instance dir.
@@ -144,6 +147,8 @@ pub const WAITER_SOCKET = "agents.sock";
 /// Background reconnection of a lost remote link: the first retry, doubled
 /// after each failure up to the cap, forever while the agent is here.
 pub const RECONNECT = Backoff{ .min_ms = 2_000, .max_ms = 60_000 };
+/// A lower `RECONNECT.max_ms`, for a rig that waits a retry out.
+const RECONNECT_ENV = "SKETERM_MCP_AGENT_RECONNECT_MS";
 
 /// Server `instructions` (the MCP initialize result) while the agent tools
 /// are offered: MCP clients put them in the assistant's system prompt.
@@ -463,6 +468,10 @@ const State = struct {
     hosts: std.ArrayList(*HostProbe) = .empty,
     /// How long a screen app gets to show that it took a prompt.
     confirm_ms: i64 = DELIVERY_CONFIRM_MS,
+    /// No wait between two reconnects of a lost link is longer.
+    reconnect_max_ms: i64 = RECONNECT.max_ms,
+    /// How long a host's reading is good for.
+    host_stats_ttl_ms: i64 = mcp_agent_hosts.HOST_STATS_TTL_MS,
 };
 
 /// Agents one agent_wait or waiter watches at most.
@@ -492,6 +501,9 @@ pub fn configure(allocator: std.mem.Allocator, dir: []const u8, mux_sock: []cons
     state.user_sock = sockpath.defaultSocketPath(allocator) catch null;
     var cfg = Config.load(allocator);
     defer cfg.deinit();
+    state.confirm_ms = envMillis(CONFIRM_ENV, DELIVERY_CONFIRM_MS);
+    state.reconnect_max_ms = envMillis(RECONNECT_ENV, RECONNECT.max_ms);
+    state.host_stats_ttl_ms = envMillis(mcp_agent_hosts.HOST_STATS_TTL_ENV, mcp_agent_hosts.HOST_STATS_TTL_MS);
     state.ttl_secs = cfg.mcp_agent_idle_ttl_hours * 3600;
     state.max_per_host = cfg.mcp_agent_max_per_host;
     state.min_free_mb = cfg.mcp_agent_min_free_mb;
@@ -1393,6 +1405,9 @@ test "every agent tool answers in its declared shape: a scripted Claude Code on 
     // An app that takes nothing any more: the failed send is that agent's
     // own result, the call itself succeeds.
     app.deaf.store(true, .release);
+    try testing.expectEqual(@as(i64, 10_000), state.confirm_ms);
+    try testing.expectEqual(@as(i64, 60_000), state.reconnect_max_ms);
+    try testing.expectEqual(@as(i64, 15_000), state.host_stats_ttl_ms);
     state.confirm_ms = 100;
     const lost = try shaped(a, "agent_send", try rig.call(.agent_send, try std.fmt.allocPrint(a, "{{\"agents\":[\"{s}\"],\"text\":\"still there\"}}", .{id})));
     try mcp.expectFacts(lost.get("results").?.array.items[0].object, .{ .outcome = "failed", .@"error" = .{ .code = "not_delivered" } });
