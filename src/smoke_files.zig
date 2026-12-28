@@ -705,6 +705,26 @@ fn address(text: []const u8) !void {
     try rig.app.typeText(rig.win, text);
 }
 
+/// Tab completes what is typed of a folder's name: from a list that has to be read, and from the one on the screen.
+fn completes() !void {
+    try completed("given/o", "given/one");
+    try address(rig.path("given", .{}));
+    try press("Return");
+    try shows(folder, "an address", rig.path("given", .{}), 0, 1);
+    try completed("given/th", "given/three");
+}
+
+fn completed(comptime typed: []const u8, comptime name: []const u8) !void {
+    try address(rig.path(typed, .{}));
+    var wait = rig.within(10_000);
+    offered: while (wait.more()) {
+        for (rig.app.windows.items) |w| if (w.popup and w.frames > 0) break :offered;
+    } else return rig.fail("no folder is offered for \"" ++ typed ++ "\"", .{});
+    try press("Tab");
+    try press("Return");
+    try shows(folder, "\"" ++ typed ++ "\" and Tab", rig.path(name, .{}), 0, 1);
+}
+
 /// A server locks out who fails too often: only what the user asks for is tried there, and the window says why it failed.
 fn refusedLogin() !void {
     const files: FilesPane = .init(rig.allocator, rig.app, rig.win, folder, rig.gui_sock);
@@ -776,6 +796,8 @@ fn paths() !void {
 fn login() !void {
     defer std.debug.print("{s}", .{complaints()});
     try begin();
+    rig.stage = "a name completed";
+    try completes();
     rig.stage = "a computer that refuses the login";
     try refusedLogin();
     rig.say("PASS: a computer that refuses the login is dialled when the user asks for it", .{});
