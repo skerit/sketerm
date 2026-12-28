@@ -259,6 +259,7 @@ pub fn build(b: *std.Build) void {
     // depth as `bin/`, so their exe-relative lookups
     // (`shellintegration.baseDir`'s `../share` and `../../data`) resolve
     // exactly as they do for an installed build; see `DevBins`.
+    const dev_gui_exe = guiExe(b, bin_deps, dev);
     const dev_mux_exe = muxExe(b, bin_deps, dev);
     const dev_mcp_exe = mcpExe(b, bin_deps, dev);
     const dev_bin_dir: std.Build.InstallDir = .{ .custom = "dev-bin" };
@@ -271,12 +272,13 @@ pub fn build(b: *std.Build) void {
     configureCoreDeps(b, lsp_stub_mod, core_cbindings_mod);
     lsp_stub_mod.addImport("build_options", dev.noglib_opts);
     addVideo(b, lsp_stub_mod); // runtime-loaded video codec shims (no-op without -Dvideo)
+    const lsp_stub_exe = dev.executable(b, "sketerm-lsp-stub", lsp_stub_mod);
     const dev_bins: DevBins = .{
         .dir = dev_bin_dir,
-        .gui = &b.addInstallArtifact(guiExe(b, bin_deps, dev), .{ .dest_dir = .{ .override = dev_bin_dir } }).step,
+        .gui = &b.addInstallArtifact(dev_gui_exe, .{ .dest_dir = .{ .override = dev_bin_dir } }).step,
         .mux = &b.addInstallArtifact(dev_mux_exe, .{ .dest_dir = .{ .override = dev_bin_dir } }).step,
         .mcp = &b.addInstallArtifact(dev_mcp_exe, .{ .dest_dir = .{ .override = dev_bin_dir } }).step,
-        .lsp_stub = &b.addInstallArtifact(dev.executable(b, "sketerm-lsp-stub", lsp_stub_mod), .{ .dest_dir = .{ .override = dev_bin_dir } }).step,
+        .lsp_stub = &b.addInstallArtifact(lsp_stub_exe, .{ .dest_dir = .{ .override = dev_bin_dir } }).step,
     };
     const dev_gui_step = b.step("dev-gui", "Build the dev-profile GUI and daemon (into zig-out/dev-bin), to look at a change");
     dev_gui_step.dependOn(dev_bins.gui);
@@ -339,38 +341,6 @@ pub fn build(b: *std.Build) void {
         "portable-target",
         "target triple for mux-portable (default x86_64-linux-musl)",
     ) orelse "x86_64-linux-musl";
-    const portable_query = std.Target.Query.parse(.{
-        .arch_os_abi = portable_triple,
-    }) catch @panic("bad -Dportable-target triple");
-    const portable_target = b.resolveTargetQuery(portable_query);
-    const portable_cbindings = buildCoreCBindings(b, portable_target, optimize);
-    // The portable test roots below take the dev backend wherever the
-    // self-hosted one supports the portable triple.
-    const portable_dev_backend = !test_llvm and selfHostedBackend(portable_target.result);
-    const portable_test_lld = !portable_dev_backend and portable_target.result.os.tag == .linux;
-    // Compile the focused test root for every portable target. This analyzes
-    // both the production and fault-injected syscall adapters without trying
-    // to run a cross-compiled test binary on the build host.
-    const atomicwrite_portable_test_mod = b.createModule(.{
-        .root_source_file = b.path("src/util/atomicwrite.zig"),
-        .target = portable_target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    atomicwrite_portable_test_mod.addImport("cbindings", portable_cbindings);
-    const atomicwrite_portable_tests = b.addTest(.{
-        .root_module = atomicwrite_portable_test_mod,
-        .use_llvm = !portable_dev_backend,
-        .use_lld = portable_test_lld,
-    });
-    const mux_portable_mod = b.createModule(.{
-        .root_source_file = b.path("src/mux_main.zig"),
-        .target = portable_target,
-        .optimize = optimize,
-        .link_libc = true,
-        .strip = strip,
-    });
-    configureShippableCoreDeps(b, mux_portable_mod, portable_cbindings);
     // mux-portable NEVER carries the ScreenCaptureKit backend:
     // explicit -Dportable-target triples count as cross builds, so
     // zig adds no macOS SDK framework search paths — even on a Mac
@@ -388,49 +358,18 @@ pub fn build(b: *std.Build) void {
         .audio_opus = false,
         .dmabuf_import = false,
     };
-    mux_portable_mod.addImport("build_options", optionsModule(b, false, portable_facts));
-    var portable_test_facts = portable_facts;
-    portable_test_facts.commit = dev_facts.commit;
-    portable_test_facts.commit_date = dev_facts.commit_date;
-    portable_test_facts.commit_time = dev_facts.commit_time;
-    portable_test_facts.commit_count = dev_facts.commit_count;
-    // The OS-specific process primitives (`platform.parentOf` and the
-    // `sketerm mcp agents` walk over it) compiled for the portable target,
-    // like atomicwrite above; nothing the daemon links reaches them.
-    const portable_test_mod = b.createModule(.{
-        .root_source_file = b.path("src/tests_portable.zig"),
-        .target = portable_target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    configureShippableCoreDeps(b, portable_test_mod, portable_cbindings);
-    portable_test_mod.addImport("build_options", optionsModule(b, false, portable_test_facts));
-    const portable_tests = b.addTest(.{
-        .root_module = portable_test_mod,
-        .use_llvm = !portable_dev_backend,
-        .use_lld = portable_test_lld,
-    });
-    const mux_portable_exe = b.addExecutable(.{
-        // Linux keeps `sketerm-mux-portable`; other OSes get a suffixed
-        // name so a macOS cross build never clobbers the Linux artifact.
-        .name = portable_targets.artifactNameForTriple(portable_triple),
-        .root_module = mux_portable_mod,
-        // Keyed on the PORTABLE triple, not the host target — a
-        // `-Dportable-target=aarch64-macos` cross build needs the
-        // self-hosted Mach-O linker.
-        .use_lld = portable_target.result.os.tag == .linux,
-    });
+    const portable = portableDaemon(b, portable_triple, optimize, strip, test_llvm, portable_facts, dev_facts);
     const mux_portable_step = b.step(
         "mux-portable",
         "Build a baseline-CPU sketerm-mux (static musl on Linux) for remote deployment",
     );
-    mux_portable_step.dependOn(&atomicwrite_portable_tests.step);
-    mux_portable_step.dependOn(&portable_tests.step);
+    mux_portable_step.dependOn(&portable.atomicwrite_tests.step);
+    mux_portable_step.dependOn(&portable.tests.step);
     // `zig build portable-tests -Dportable-target=...` installs that test
     // binary to copy onto the target and run there.
     const portable_tests_step = b.step("portable-tests", "Install the -Dportable-target test binary (platform + agents walk) to run on that target");
-    portable_tests_step.dependOn(&b.addInstallArtifact(portable_tests, .{ .dest_sub_path = b.fmt("sketerm-portable-tests-{s}", .{portable_triple}) }).step);
-    mux_portable_step.dependOn(&b.addInstallArtifact(mux_portable_exe, .{}).step);
+    portable_tests_step.dependOn(&b.addInstallArtifact(portable.tests, .{ .dest_sub_path = b.fmt("sketerm-portable-tests-{s}", .{portable_triple}) }).step);
+    mux_portable_step.dependOn(&b.addInstallArtifact(portable.daemon, .{}).step);
 
     // Mux end-to-end smoke — `zig build smoke-mux` (headless).
     const smoke_mux_mod = dev.module(b, target, "src/smoke_mux.zig");
@@ -972,22 +911,7 @@ pub fn build(b: *std.Build) void {
         smoke_cell_mod.addImport("build_options", dev.glib_opts);
         addVideo(b, smoke_cell_mod); // runtime-loaded video codec shims (no-op without -Dvideo)
         addEgl(smoke_cell_mod, egl_mod);
-        // The shipped CRT shader, embedded so the smoke test compiles
-        // and runs the REAL file (data/ is outside the module root).
-        smoke_cell_mod.addAnonymousImport("crt_glsl", .{
-            .root_source_file = b.path("data/shaders/crt.glsl"),
-        });
-        smoke_cell_mod.addAnonymousImport("crt_lottes_glsl", .{
-            .root_source_file = b.path("data/shaders/crt-lottes.glsl"),
-        });
-        // GPL-licensed port files — embedded ONLY into this test binary,
-        // which is never distributed (see data/shaders/README).
-        smoke_cell_mod.addAnonymousImport("crt_easymode_glsl", .{
-            .root_source_file = b.path("data/shaders/crt-easymode.glsl"),
-        });
-        smoke_cell_mod.addAnonymousImport("zfast_crt_glsl", .{
-            .root_source_file = b.path("data/shaders/zfast-crt.glsl"),
-        });
+        addShaderFiles(b, smoke_cell_mod);
         const smoke_cell = dev.executable(b, "sketerm-smoke-cell", smoke_cell_mod);
         const smoke_cell_run = b.addRunArtifact(smoke_cell);
         const smoke_cell_step = b.step("smoke-cell", "Headless GL cell-pipeline render check");
@@ -1165,7 +1089,7 @@ pub fn build(b: *std.Build) void {
     if (test_filter.len == 0) test_step.dependOn(&skew.step);
     runUnitTests(b, test_step, tests, dev_bins, test_filter);
 
-    addCoverage(b, tests, smoke_e2e, dev_bins);
+    const coverage_lib = addCoverage(b, tests, smoke_e2e, dev_bins);
 
     const atomicwrite_tests_mod = b.createModule(.{
         .root_source_file = b.path("src/util/atomicwrite.zig"),
@@ -1235,7 +1159,191 @@ pub fn build(b: *std.Build) void {
     // step, the binary distribution is never downloaded unless the fetch
     // step is asked for by name, and the CEF headers are only translated
     // when that distribution is already on disk.
-    addCef(b, target, optimize, strip, use_lld, have_opus, core_cbindings_mod, dev, dev_mux_exe, dev_bins, smoke_mcp_run, &.{ smoke_e2e_run, smoke_dragout_run }, &test_roots.step, &lint_errdefer.step, &env_removal.step, &zig16_builtins.step);
+    const cef = addCef(b, target, optimize, strip, use_lld, have_opus, core_cbindings_mod, dev, dev_mux_exe, dev_bins, smoke_mcp_run, &.{ smoke_e2e_run, smoke_dragout_run }, &test_roots.step, &lint_errdefer.step, &env_removal.step, &zig16_builtins.step);
+
+    if (has_egl) {
+        const round = Round.init(b);
+        for ([_]*std.Build.Step{ &test_roots.step, &lint_errdefer.step, &env_removal.step, &zig16_builtins.step }) |s| round.step.dependOn(s);
+        round.ready("gui", &.{.{ "sketerm", dev_gui_exe }}, &.{});
+        round.ready("mux", &.{.{ "sketerm-mux", dev_mux_exe }}, &.{});
+        round.ready("mcp", &.{.{ "sketerm-mcp", dev_mcp_exe }}, &.{});
+        round.ready("lsp-stub", &.{.{ "sketerm-lsp-stub", lsp_stub_exe }}, &.{});
+        round.ready("unit", &.{.{ "unit-tests", tests }}, &.{});
+        round.ready("check-core", &.{}, &.{&coretests.step});
+        if (coverage_lib) |lib| round.ready("coverage", &.{.{ "libcoverage.so", lib }}, &.{});
+        for ([_][]const u8{ "x86_64-linux-musl", "aarch64-macos" }) |triple| {
+            const p = portableDaemon(b, triple, optimize, strip, test_llvm, portable_facts, dev_facts);
+            round.ready(b.fmt("portable-{s}", .{triple}), &.{}, &.{ &p.daemon.step, &p.tests.step, &p.atomicwrite_tests.step });
+        }
+        const gui_rigs = dev.module(b, target, "src/smoke_rigs_gui.zig");
+        configureSysDeps(b, gui_rigs, cbindings_mod);
+        gui_rigs.addImport("build_options", dev.glib_opts);
+        addVideo(b, gui_rigs);
+        addEgl(gui_rigs, egl_mod);
+        addTreeSitter(b, gui_rigs, tree_sitter);
+        addShaderFiles(b, gui_rigs);
+        round.ready("rigs-gui", &.{.{ "rigs-gui", dev.executable(b, "sketerm-rigs-gui", gui_rigs) }}, &.{});
+        const core_rigs = dev.module(b, target, "src/smoke_rigs_core.zig");
+        configureCoreDeps(b, core_rigs, core_cbindings_mod);
+        core_rigs.addImport("build_options", dev.noglib_opts);
+        addVideo(b, core_rigs);
+        round.ready("rigs-core", &.{.{ "rigs-core", dev.executable(b, "sketerm-rigs-core", core_rigs) }}, &.{});
+        if (cef) |w| {
+            round.ready("webengine", &.{}, &.{w.install});
+            round.ready("unit-web", &.{.{ "unit-web", w.tests }}, &.{});
+            round.ready("unit-web-native", &.{ .{ "unit-web-loader", w.loader_tests }, .{ "unit-web-supervisor", w.supervisor_tests } }, &.{});
+            round.ready("rigs-web", &.{.{ "rigs-web", w.rigs }}, &.{});
+        }
+
+        // Zig 0.16 has to compile the same tree. What a compile error can be is found
+        // without writing a program, so nothing here asks for one (`-fno-emit-bin`).
+        const check_all = b.step("check-all", "Look for compile errors in everything, writing no program (dist/round.py does so with the older Zig)");
+        check_all.dependOn(&zig16_builtins.step);
+        const roots = [_]?*std.Build.Step.Compile{ dev_gui_exe, dev_mux_exe, dev_mcp_exe, tests, coretests } ++
+            if (cef) |w| [_]?*std.Build.Step.Compile{ w.helper, w.tests } else [_]?*std.Build.Step.Compile{ null, null };
+        for (roots) |maybe| if (maybe) |r| check_all.dependOn(compilesOnly(b, r.name, r.root_module, r.kind, r.test_runner));
+        for ([_]?*std.Build.Module{ gui_rigs, core_rigs, if (cef) |w| w.rigs.root_module else null }) |maybe|
+            if (maybe) |mod| check_all.dependOn(compilesOnly(b, "rigs", mod, .exe, null));
+    }
+}
+
+/// `zig build round-build`: everything dist/round.py runs, in one graph. It is
+/// told of each program as soon as that one is built, so the first rigs run
+/// while the last ones still compile.
+const Round = struct {
+    b: *std.Build,
+    step: *std.Build.Step,
+    only: []const u8,
+
+    const Program = struct { []const u8, *std.Build.Step.Compile };
+
+    fn init(b: *std.Build) Round {
+        const whole = b.addSystemCommand(&.{ "python3", "-B" });
+        whole.addFileArg(b.path("dist/round.py"));
+        compat.passthruArgs(whole);
+        whole.setCwd(b.path("."));
+        whole.has_side_effects = true;
+        b.step("round", "The whole round of tests, side by side, within 10 minutes (`-- --help` for its options)").dependOn(&whole.step);
+        return .{
+            .b = b,
+            .step = b.step("round-build", "Build what dist/round.py runs (it starts this step itself)"),
+            .only = b.option([]const u8, "round-only", "Build these programs of the round alone: gui,mux,rigs-core") orelse "",
+        };
+    }
+
+    /// `programs` are linked into zig-out/dev-bin under their names.
+    fn ready(r: Round, name: []const u8, programs: []const Program, needs: []const *std.Build.Step) void {
+        if (r.only.len > 0) {
+            var it = std.mem.tokenizeScalar(u8, r.only, ',');
+            while (it.next()) |one| {
+                if (std.mem.eql(u8, one, name)) break;
+            } else return;
+        }
+        const run = r.b.addSystemCommand(&.{ "python3", "-B" });
+        run.addFileArg(r.b.path("dist/round.py"));
+        run.addArgs(&.{ "--ready", name });
+        for (programs) |p| run.addPrefixedArtifactArg(r.b.fmt("{s}=", .{p[0]}), p[1]);
+        for (needs) |s| run.step.dependOn(s);
+        run.setCwd(r.b.path("."));
+        run.has_side_effects = true;
+        r.step.dependOn(&run.step);
+    }
+};
+
+/// A compile step that writes no program: nothing asks it for one.
+fn compilesOnly(b: *std.Build, name: []const u8, root: *std.Build.Module, kind: std.Build.Step.Compile.Kind, runner: ?std.Build.Step.Compile.TestRunner) *std.Build.Step {
+    const exe = if (kind == .@"test")
+        b.addTest(.{ .name = name, .root_module = root, .test_runner = runner, .use_llvm = false, .use_lld = false })
+    else
+        b.addExecutable(.{ .name = name, .root_module = root, .use_llvm = false, .use_lld = false });
+    return &exe.step;
+}
+
+/// The shipped CRT shaders, embedded so that the GL rigs compile and run the
+/// REAL files (data/ is outside the module root). The GPL-licensed ports get
+/// into test programs only, which are never distributed (data/shaders/README).
+fn addShaderFiles(b: *std.Build, mod: *std.Build.Module) void {
+    for ([_][2][]const u8{
+        .{ "crt_glsl", "crt" },
+        .{ "crt_lottes_glsl", "crt-lottes" },
+        .{ "crt_easymode_glsl", "crt-easymode" },
+        .{ "zfast_crt_glsl", "zfast-crt" },
+    }) |f| mod.addAnonymousImport(f[0], .{ .root_source_file = b.path(b.fmt("data/shaders/{s}.glsl", .{f[1]})) });
+}
+
+/// The static daemon for one `-Dportable-target` triple, and the two test
+/// programs compiled (not run: the triple is mostly another machine's) for it.
+const PortableDaemon = struct {
+    daemon: *std.Build.Step.Compile,
+    atomicwrite_tests: *std.Build.Step.Compile,
+    tests: *std.Build.Step.Compile,
+};
+
+fn portableDaemon(
+    b: *std.Build,
+    triple: []const u8,
+    optimize: std.builtin.OptimizeMode,
+    strip: bool,
+    test_llvm: bool,
+    facts: OptionFacts,
+    dev_facts: OptionFacts,
+) PortableDaemon {
+    const target = b.resolveTargetQuery(std.Target.Query.parse(.{ .arch_os_abi = triple }) catch
+        @panic("bad -Dportable-target triple"));
+    const cbindings = buildCoreCBindings(b, target, optimize);
+    // The test roots take the dev backend wherever the self-hosted one
+    // supports the triple.
+    const dev_backend = !test_llvm and selfHostedBackend(target.result);
+    const test_lld = !dev_backend and target.result.os.tag == .linux;
+    // Compile the focused test root for every portable target. This analyzes
+    // both the production and fault-injected syscall adapters without trying
+    // to run a cross-compiled test binary on the build host.
+    const atomicwrite_mod = b.createModule(.{
+        .root_source_file = b.path("src/util/atomicwrite.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    atomicwrite_mod.addImport("cbindings", cbindings);
+    const daemon_mod = b.createModule(.{
+        .root_source_file = b.path("src/mux_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .strip = strip,
+    });
+    configureShippableCoreDeps(b, daemon_mod, cbindings);
+    daemon_mod.addImport("build_options", optionsModule(b, false, facts));
+    var test_facts = facts;
+    test_facts.commit = dev_facts.commit;
+    test_facts.commit_date = dev_facts.commit_date;
+    test_facts.commit_time = dev_facts.commit_time;
+    test_facts.commit_count = dev_facts.commit_count;
+    // The OS-specific process primitives (`platform.parentOf` and the
+    // `sketerm mcp agents` walk over it) compiled for the portable target,
+    // like atomicwrite above; nothing the daemon links reaches them.
+    const tests_mod = b.createModule(.{
+        .root_source_file = b.path("src/tests_portable.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    configureShippableCoreDeps(b, tests_mod, cbindings);
+    tests_mod.addImport("build_options", optionsModule(b, false, test_facts));
+    return .{
+        .daemon = b.addExecutable(.{
+            // Linux keeps `sketerm-mux-portable`; other OSes get a suffixed
+            // name so a macOS cross build never clobbers the Linux artifact.
+            .name = portable_targets.artifactNameForTriple(triple),
+            .root_module = daemon_mod,
+            // Keyed on the PORTABLE triple, not the host target — a
+            // `-Dportable-target=aarch64-macos` cross build needs the
+            // self-hosted Mach-O linker.
+            .use_lld = target.result.os.tag == .linux,
+        }),
+        .atomicwrite_tests = b.addTest(.{ .root_module = atomicwrite_mod, .use_llvm = !dev_backend, .use_lld = test_lld }),
+        .tests = b.addTest(.{ .root_module = tests_mod, .use_llvm = !dev_backend, .use_lld = test_lld }),
+    };
 }
 
 /// How one family of artifacts compiles and links; `build` declares the
@@ -1322,13 +1430,14 @@ fn runUnitTests(b: *std.Build, step: *std.Build.Step, tests: *std.Build.Step.Com
 
 /// `zig build coverage`: dist/coverage.py runs the unit tests and the window
 /// rig as they are, with a library in them that marks the lines they reach.
-fn addCoverage(b: *std.Build, unit: *std.Build.Step.Compile, rig: *std.Build.Step.Compile, d: DevBins) void {
+/// Returns that library, which `dist/round.py --map` puts into every part.
+fn addCoverage(b: *std.Build, unit: *std.Build.Step.Compile, rig: *std.Build.Step.Compile, d: DevBins) ?*std.Build.Step.Compile {
     const step = b.step("coverage", "Which lines the unit tests and the window rig run (Linux x86-64; see -Dcoverage)");
     const choice = b.option([]const u8, "coverage", "What `coverage` runs: unit, tests (unit, with each test's own lines), or parts of smoke-e2e like FILES,QUAKE (default: unit and every part)") orelse "";
     const host = b.graph.host.result;
     if (host.os.tag != .linux or host.cpu.arch != .x86_64) {
         step.dependOn(&b.addFail("coverage works on Linux x86-64 only").step);
-        return;
+        return null;
     }
     const lib_mod = b.createModule(.{ .target = b.graph.host, .optimize = Optimize.ReleaseFast, .link_libc = true });
     lib_mod.addCSourceFile(.{ .file = b.path("dist/coverage.c") });
@@ -1357,6 +1466,7 @@ fn addCoverage(b: *std.Build, unit: *std.Build.Step.Compile, rig: *std.Build.Ste
         run.addArgs(&.{ "--parts", choice });
     }
     step.dependOn(&run.step);
+    return lib;
 }
 
 /// The commit and commit date dev-profile artifacts carry instead of git's.
@@ -1552,7 +1662,7 @@ fn addCef(
     lint_errdefer: *std.Build.Step,
     env_removal: *std.Build.Step,
     zig16_builtins: *std.Build.Step,
-) void {
+) ?CefPrograms {
     // Default cache location, XDG-correct: $XDG_CACHE_HOME/sketerm/cef/
     // <version>/ (~/.cache/... when unset). Version-scoped so several
     // pinned distributions can coexist and a bump never half-overwrites
@@ -1828,7 +1938,7 @@ fn addCef(
         if (native_untrusted_step) |step| step.dependOn(&missing.step);
         if (smoke_untrusted_step) |step| step.dependOn(&missing.step);
         if (smoke_public_step) |step| step.dependOn(&missing.step);
-        return;
+        return null;
     }
 
     // The spike proved this header set translates clean, so unlike the
@@ -1993,6 +2103,7 @@ fn addCef(
     web_step.dependOn(&web_install.step);
     for (helper_runs) |run| run.step.dependOn(&web_install.step);
 
+    var native_tests: ?[2]*std.Build.Step.Compile = null;
     if (native_untrusted_step) |step| {
         // Keep C assertions active even when the surrounding build is ReleaseFast.
         const flags = &.{ "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-UNDEBUG" };
@@ -2016,6 +2127,7 @@ fn addCef(
         supervisor_run.has_side_effects = true;
         step.dependOn(&supervisor_run.step);
         test_web_step.dependOn(step);
+        native_tests = .{ loader, supervisor };
     }
     if (smoke_untrusted_step) |step| {
         // No setEnvironmentVariable here: Zig 0.17 keeps the whole environment of the run that
@@ -2133,7 +2245,32 @@ fn addCef(
     const bench_wreq_run = b.addRunArtifact(bench_wreq);
     helper.addArgTo(bench_wreq_run);
     bench_wreq_step.dependOn(&bench_wreq_run.step);
+
+    const native = native_tests orelse return null;
+    const rigs = dev.module(b, target, "src/smoke_rigs_web.zig");
+    rigs.addImport("cbindings", core_cbindings_mod);
+    rigs.addImport("build_options", web_opts_mod);
+    addZstd(b, rigs);
+    addVideo(b, rigs);
+    return .{
+        .helper = web_exe,
+        .install = &web_install.step,
+        .tests = web_tests,
+        .loader_tests = native[0],
+        .supervisor_tests = native[1],
+        .rigs = dev.executable(b, "sketerm-rigs-web", rigs),
+    };
 }
+
+/// What the whole round (`Round`) runs of the browser helper's programs.
+const CefPrograms = struct {
+    helper: *std.Build.Step.Compile,
+    install: *std.Build.Step,
+    tests: *std.Build.Step.Compile,
+    loader_tests: *std.Build.Step.Compile,
+    supervisor_tests: *std.Build.Step.Compile,
+    rigs: *std.Build.Step.Compile,
+};
 
 /// The one GUI system-package roster lives in
 /// `vendor/pkgconfig/sketerm-gui.pc` as a virtual package whose

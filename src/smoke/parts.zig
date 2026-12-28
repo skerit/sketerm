@@ -9,6 +9,9 @@
 //!   SKETERM_SMOKE_JOBS=2                 how many at once
 //!
 //! A part's output is in zig-out/<rig>/<PART>.log.
+//!
+//! The whole round (dist/round.py) starts the parts itself and reads their
+//! names off `--list-parts` (many.zig), for which SUITE must be `pub`.
 
 const std = @import("std");
 const c = @import("../c.zig").c;
@@ -23,6 +26,8 @@ pub const Suite = struct {
     parts: []const [:0]const u8,
     /// What a failing part prints before the reason.
     mark: []const u8,
+    /// The parts that measure time: dist/round.py runs nothing beside one.
+    alone: []const []const u8 = &.{},
 };
 
 /// Past any part on a machine at three times its processors' work.

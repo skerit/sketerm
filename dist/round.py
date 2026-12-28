@@ -1,0 +1,706 @@
+#!/usr/bin/env python3
+"""The whole round of tests: `zig build round`, or `python3 dist/round.py`.
+
+    dist/round.py              everything
+    dist/round.py rest         what did not pass last time
+    dist/round.py --changed    only what the change can touch (dist/round_map.py)
+    dist/round.py e2e/FILES mcp   the parts whose names begin so
+    dist/round.py --map        everything, writing the map for --changed and a coverage report
+    dist/round.py --list       the names, with the seconds and cores of last time
+
+One `zig build round-build` makes every program; a part starts as soon as its
+programs are there, the one that took longest last time first, while there is
+room for it: processor threads, memory, windows and browser helpers. Each part
+runs in a cgroup of its own, which says what it used and ends what it leaves.
+The round fails when a part does, and when it takes longer than 10 minutes.
+Logs: zig-out/round/logs.
+"""
+import argparse, contextlib, dataclasses, fcntl, glob, json, os, re, shutil, signal, subprocess, sys, tempfile, time
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+ROOT = Path(__file__).resolve().parent.parent
+OUT = ROOT / "zig-out/round"
+BIN = ROOT / "zig-out/dev-bin"
+HELPER = ROOT / "zig-out/bin/sketerm-webengine"
+CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "sketerm"
+COVERAGE = OUT / "coverage"
+MEMORY = CACHE / "round"  # what each part took last time, on this machine
+
+LIMIT = 600     # seconds for everything; longer is a failure
+THREADS = 12    # processor threads, never more: the rest is the user's
+GIGABYTES = 16
+# How many parts may have one at a time.
+KINDS = {"window": 14, "helper": 10}
+# A thread is half a core: with three quarters of them busy the checks still get their turn in time.
+BUSY = 0.75
+UNIT_SHARES = 8
+
+
+@dataclasses.dataclass
+class Rig:
+    """One smoke rig: the program that holds it, what must be built, its arguments, what each part has."""
+    program: str
+    needs: str
+    args: list = dataclasses.field(default_factory=list)
+    kinds: str = ""
+
+
+UBO = re.search(r'UBO_VERSION = "(.*)"', (ROOT / "build.zig").read_text())[1]
+DRIVE = ["--bin-dir", str(BIN)]
+MUX, MCP = str(BIN / "sketerm-mux"), str(BIN / "sketerm-mcp")
+WINDOW = dict(program="rigs-gui", needs="gui mux", args=DRIVE, kinds="window")
+RIGS = {
+    "smoke-e2e": Rig("rigs-gui", "gui mux webengine", DRIVE, "window"),
+    "smoke-dragout": Rig("rigs-gui", "gui mux webengine", DRIVE, "window"),
+    "smoke-lsp-gui": Rig("rigs-gui", "gui mux lsp-stub", DRIVE, "window"),
+    **{name: Rig(**WINDOW) for name in (
+        "smoke-agents-gui", "smoke-atspi", "smoke-columns", "smoke-drives", "smoke-edsession", "smoke-files",
+        "smoke-machines", "smoke-split", "smoke-tree", "smoke-usage")},
+    "smoke-stream": Rig("rigs-gui", "mux"),
+    "smoke-webax": Rig("rigs-gui", ""),
+    "smoke-cell": Rig("rigs-gui", ""),
+    "smoke-gl-core": Rig("rigs-gui", ""),
+    "smoke-image": Rig("rigs-gui", ""),
+    "smoke-transparency": Rig("rigs-gui", ""),
+    "smoke-editor": Rig("rigs-gui", "lsp-stub", DRIVE),
+    "smoke-mcp": Rig("rigs-core", "gui mux webengine", [*DRIVE, "--web-bin", str(HELPER)]),
+    "smoke-mux": Rig("rigs-core", "mux mcp", [MUX, MCP]),
+    "smoke-broker": Rig("rigs-core", "mux mcp", [MUX, MCP]),
+    "smoke-udp": Rig("rigs-core", "mux", [MUX]),
+    "smoke-foreign": Rig("rigs-core", ""),
+    "smoke-video": Rig("rigs-core", ""),
+    "smoke-fs": Rig("rigs-core", ""),
+    "smoke-fuse": Rig("rigs-core", ""),
+    "smoke-web": Rig("rigs-web", "mux webengine", [str(HELPER), MUX, str(CACHE / f"webext-fixtures/ublock_origin-{UBO}.xpi")], "helper"),
+    "test-skew": Rig("rigs-core", "mux"),
+}
+# Not here: smoke-a11y needs a Mac.
+NOT_HERE = {"smoke-a11y-macos"}
+# These are not rigs in a program of many; each name is one test in a script or a share of the unit tests.
+CHECKS = ("check-core", "portable-x86_64-linux-musl", "portable-aarch64-macos")
+
+
+class Part:
+    def __init__(self, name, argv, needs="", kinds="", env=None, alone=False):
+        self.name, self.argv, self.needs, self.env = name, [str(a) for a in argv], set(needs.split()), env or {}
+        self.kinds, self.alone = kinds.split(), alone
+        self.took = None  # {seconds, cores, megabytes} of last time
+        self.process = self.group = self.started = None
+        self.cpu = self.peak = 0
+        self.programs, self.folders, self.seen = set(), set(), set()
+        self.killed = ""
+
+    @property
+    def log(self):
+        return OUT / "logs" / (self.name + ".log")
+
+    def expected(self, what, unknown):
+        return (self.took or {}).get(what, unknown)
+
+
+# ---- what there is to run ---------------------------------------------------
+
+def tests_of(script, case):
+    """The test methods of one unittest class, from its text."""
+    text = (ROOT / "dist" / script).read_text()
+    body = re.split(r"^class ", text[re.search(rf"^class {case}\b", text, re.M).end():], maxsplit=1, flags=re.M)[0]
+    return re.findall(r"^    def (test_\w+)", body, re.M)
+
+
+def fixed_parts():
+    """Everything whose parts are known before anything is built."""
+    seed = "--seed=0x%x" % int.from_bytes(os.urandom(4))
+    parts = [Part(f"unit/{i}", [BIN / "unit-tests", f"--share={i}/{UNIT_SHARES}", seed], "unit mux") for i in range(1, UNIT_SHARES + 1)]
+    parts += [Part("unit-web/zig", [BIN / "unit-web", seed], "unit-web"),
+              Part("unit-web/loader", [BIN / "unit-web-loader"], "unit-web-native"),
+              Part("unit-web/supervisor", [BIN / "unit-web-supervisor"], "unit-web-native")]
+    browser = ["--bin-dir", BIN, "--helper", HELPER, "--in-place"]
+    python = [sys.executable, "-B"]
+    needs = "mcp mux webengine"
+    netns = ["bash", ROOT / "dist/test-web-untrusted-netns.sh", *browser]
+    parts.append(Part("untrusted/rig", [*python, ROOT / "dist/test-web-untrusted.py", "--rig-only"]))
+    parts += [Part("untrusted/" + t[5:], [*netns, "--test", t], needs, "helper") for t in tests_of("test-web-untrusted.py", "WebUntrustedTests")]
+    parts += [Part("acks/" + t[5:], [*python, ROOT / "dist/test-web-untrusted-acks.py", *browser, "--test", t], needs, "helper")
+              for t in tests_of("test-web-untrusted-acks.py", "AckTests")]
+    public = tests_of("test-web-public.py", "Public")
+    for some in (public[i:i + 6] for i in range(0, len(public), 6)):  # short ones, on one browser
+        parts.append(Part(f"public/{some[0][5:7]}-{some[-1][5:7]}", [*python, ROOT / "dist/test-web-public.py", *browser,
+                                                                    *(w for t in some for w in ("--test", t))], needs, "helper"))
+    zig16 = older_zig()
+    if zig16:
+        parts.append(Part("zig16/format", [zig16, "fmt", "--check", "src", "build.zig"]))
+        parts.append(Part("zig16/compiles", [zig16, "build", "check-all", "-j4", "--summary", "failures"], env={"ZIG_PROGRESS": "0"}))
+    return parts
+
+
+def rig_parts(program):
+    """The parts of the rigs in one built program, as it names them itself."""
+    listed = subprocess.run([BIN / next(n for n, r in RIGS.items() if r.program == program), "--list-parts"],
+                            capture_output=True, text=True, timeout=20, check=True).stdout
+    parts = []
+    for line in listed.splitlines():
+        rig_name, variable, name, alone = (line.split() + ["", "", ""])[:4]
+        rig = RIGS[rig_name]
+        short = rig_name.removeprefix("smoke-")
+        needs, kinds = rig.needs + " " + rig.program, rig.kinds
+        if short in ("e2e", "mcp") and "WEB" in name:
+            kinds += " helper"
+        argv = [BIN / rig_name, *rig.args]
+        if rig_name == "test-skew":
+            argv = ["bash", ROOT / "dist/test-skew.sh", os.environ.get("ZIG", "zig"), MUX, BIN / rig_name]
+        env = {f"{variable}_{name}_ONLY": "1", "SKETERM_SMOKE_PART": name} if name else {"SKETERM_SMOKE_PART": short}
+        parts.append(Part(short + ("/" + name if name else ""), argv, needs, kinds, env, alone == "alone"))
+    return parts
+
+
+def check_rigs_are_all_here():
+    """A rig that nobody added to the round would never run: that is an error, not a gap."""
+    files = {m[1].replace("_", "-") for f in glob.glob(str(ROOT / "src/smoke_*.zig"))
+             if (m := re.search(r"/(smoke_\w+)\.zig$", f)) and re.search(r"^pub fn main\(", Path(f).read_text(), re.M)}
+    files -= {"smoke-rigs-gui", "smoke-rigs-core", "smoke-rigs-web", "smoke-skew"} | NOT_HERE
+    missing = files - set(RIGS)
+    if missing:
+        sys.exit("round: not in RIGS of dist/round.py: " + ", ".join(sorted(missing)))
+    for f in glob.glob(str(ROOT / "src/smoke_*.zig")):
+        if re.search(r"^const SUITE\b", Path(f).read_text(), re.M):
+            sys.exit(f"round: SUITE in {f} must be `pub`, or its parts are not seen")
+
+
+def older_zig():
+    """Zig 0.16, which must keep compiling the tree: $SKETERM_ZIG16, or pacman's package unpacked into the cache."""
+    given = os.environ.get("SKETERM_ZIG16")
+    if given:
+        return given
+    here = CACHE / "zig16/usr/bin/zig"
+    packages = glob.glob("/var/cache/pacman/pkg/zig-0.16.*-x86_64.pkg.tar.zst")
+    if not here.exists() and packages:
+        with tempfile.TemporaryDirectory(dir=CACHE) as d:
+            subprocess.run(["tar", "-xf", sorted(packages)[-1], "-C", d, "usr"], check=True)
+            shutil.rmtree(CACHE / "zig16", ignore_errors=True)
+            os.rename(d, CACHE / "zig16")
+            os.mkdir(d)
+    return str(here) if here.exists() else None
+
+
+# ---- told by the build ------------------------------------------------------
+
+def ready(name, programs):
+    """`round.py --ready NAME [PROGRAM=PATH...]`, a step of the build: put the programs in place, then say so."""
+    BIN.mkdir(parents=True, exist_ok=True)
+    for program, path in (p.split("=", 1) for p in programs):
+        to = BIN / program
+        fresh = BIN / f".{program}.{os.getpid()}"
+        with open(path, "rb") as a, open(fresh, "wb") as b:
+            try:
+                fcntl.ioctl(b, 0x40049409, a.fileno())  # FICLONE: btrfs shares the blocks, nothing is written
+            except OSError:
+                shutil.copyfileobj(a, b, 1 << 20)
+        os.chmod(fresh, 0o755)
+        for rig, r in RIGS.items():
+            if r.program == program:
+                link = BIN / f".{rig}.{os.getpid()}"
+                os.link(fresh, link)
+                os.rename(link, BIN / rig)
+        os.rename(fresh, to)
+    (OUT / "ready").mkdir(parents=True, exist_ok=True)
+    (OUT / "ready" / name).write_text("")
+
+
+# ---- cgroups ----------------------------------------------------------------
+
+class Groups:
+    """The round's own cgroup, and one below it for each part. Without systemd or cgroup v2 there are none:
+    then nothing is measured but time, and the marker in the environment finds what a part left."""
+
+    def __init__(self):
+        self.top = None
+        if not os.environ.get("SKETERM_ROUND_SCOPE"):
+            return
+        try:
+            path = Path("/sys/fs/cgroup" + next(l for l in open("/proc/self/cgroup") if l.startswith("0::"))[3:].strip())
+            (path / "round").mkdir(exist_ok=True)
+            (path / "round/cgroup.procs").write_text(str(os.getpid()))
+            (path / "cgroup.subtree_control").write_text("+cpu +memory +pids")
+            self.top = path
+        except OSError as e:
+            say(f"no cgroups ({e})")
+
+    def make(self, name, weight=100):
+        if not self.top:
+            return None
+        group = self.top / re.sub(r"[^\w.-]", ".", name)
+        group.mkdir(exist_ok=True)
+        (group / "cpu.weight").write_text(str(weight))
+        return group
+
+
+def cpu_seconds(group):
+    return int(re.search(r"usage_usec (\d+)", (group / "cpu.stat").read_text())[1]) / 1e6
+
+
+def megabytes(group):
+    stat = (group / "memory.stat").read_text()
+    return sum(int(re.search(rf"^{k} (\d+)", stat, re.M)[1]) for k in ("anon", "shmem")) >> 20
+
+
+def look_into(part):
+    """Which programs the part runs, and which folders in /tmp are theirs: a rig that is killed leaves its own."""
+    for pid in (part.group / "cgroup.procs").read_text().split():
+        with contextlib.suppress(OSError):
+            name = open(f"/proc/{pid}/comm").read().strip()
+            if (pid, name) not in part.seen:
+                part.seen.add((pid, name))
+                part.programs.add(name)
+                part.folders.update(re.findall(r"=(/tmp/[^/\0:]+)/", open(f"/proc/{pid}/environ").read()))
+
+
+def left_behind(part):
+    """The processes a finished part left: {pid: what it is}."""
+    if part.group:
+        pids = (part.group / "cgroup.procs").read_text().split()
+    else:
+        mark = f"SKETERM_ROUND_PART={part.name}:{os.getpid()}".encode()
+        pids = []
+        for p in glob.glob("/proc/[0-9]*/environ"):
+            with contextlib.suppress(OSError):
+                if mark in open(p, "rb").read().split(b"\0"):
+                    pids.append(p.split("/")[2])
+    names = {}
+    for pid in pids:
+        with contextlib.suppress(OSError):
+            if open(f"/proc/{pid}/stat").read().rpartition(")")[2].split()[0] != "Z":
+                names[int(pid)] = open(f"/proc/{pid}/cmdline").read().replace("\0", " ").strip()[:120] or open(f"/proc/{pid}/comm").read().strip()
+    return names
+
+
+def end(part):
+    """End every process of the part, and only those."""
+    if part.process.poll() is None:
+        with contextlib.suppress(OSError):
+            os.killpg(part.process.pid, signal.SIGKILL)
+    if part.group:
+        with contextlib.suppress(OSError):
+            (part.group / "cgroup.kill").write_text("1")
+    else:
+        for pid in left_behind(part):
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
+
+
+# ---- the round --------------------------------------------------------------
+
+def say(text):
+    print(text, flush=True)
+
+
+stopped = 0
+
+
+def on_stop(number, _):
+    global stopped
+    stopped = number
+
+
+def environment():
+    """The caller's, without what a sketerm pane or an earlier rig put there."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SKETERM_") or k in ("SKETERM_SKEW_ZIG", "SKETERM_WEB_GPU")}
+    env.setdefault("SKETERM_WEB_GPU", "0")
+    return env
+
+
+class Round:
+    def __init__(self, options):
+        self.options = options
+        self.env = environment()
+        self.groups = Groups()
+        self.waiting, self.running, self.done = [], [], []
+        self.failed, self.notes = {}, []
+        self.change, self.untouched = None, 0
+        self.skips = {}
+        self.times = json.loads((MEMORY / "times.json").read_text()) if (MEMORY / "times.json").exists() else {}
+        self.began = time.monotonic()
+        self.build = None
+        self.build_cores = self.most_memory = self.busy = 0
+        self.busy_was = None
+        self.free = min(GIGABYTES << 10, available() - 3000)
+
+    def clock(self):
+        return time.monotonic() - self.began
+
+    def wanted(self, part):
+        o = self.options
+        if self.change and not self.change.touches(part.name):
+            self.untouched += 1
+            return False
+        if o.rest and part.name in self.passed_before:
+            return False
+        return not o.parts or any(part.name.startswith(p.removeprefix("smoke-")) for p in o.parts)
+
+    def add(self, parts):
+        for p in parts:
+            if self.options.map:
+                p.needs.add("coverage")
+            p.took = self.times.get(p.name)
+            if "sketerm-webengin" in p.expected("programs", ()) and "helper" not in p.kinds:
+                p.kinds.append("helper")
+            if self.wanted(p):
+                self.waiting.append(p)
+        self.waiting.sort(key=lambda p: (p.alone, -p.expected("seconds", 45)))
+
+    # -- the build
+
+    def programs_asked_for(self):
+        """What the parts named on the command line need; nothing: build everything."""
+        needs = set()
+        for asked in self.options.parts:
+            rig = asked.removeprefix("smoke-").split("/")[0]
+            for name, r in RIGS.items():
+                if name.removeprefix("smoke-").startswith(rig):
+                    needs |= {*r.needs.split(), r.program}
+            for part in fixed_parts():
+                if part.name.startswith(asked.removeprefix("smoke-")):
+                    needs |= part.needs
+        return needs
+
+    def start_build(self):
+        shutil.rmtree(OUT / "ready", ignore_errors=True)
+        (OUT / "ready").mkdir(parents=True)
+        (OUT / "logs").mkdir(exist_ok=True)
+        for rig in RIGS:
+            (ROOT / "zig-out" / rig).mkdir(exist_ok=True)  # where a rig puts its pictures
+        only = self.programs_asked_for()
+        self.build = Part("build", [os.environ.get("ZIG", "zig"), "build", "round-build", f"-j{THREADS}", "--summary", "all",
+                                    *([f"-Dround-only={','.join(sorted(only))}"] if only else [])])
+        self.launch(self.build, weight=50)
+        self.ready = set()
+
+    def look_at_build(self):
+        fresh = set(os.listdir(OUT / "ready")) - self.ready
+        for name in sorted(fresh):
+            if name in CHECKS:
+                say(f"ok   {self.clock():5.0f} s  compiles: {name}")
+                self.done.append(name)
+        self.ready |= fresh
+        for program in ("rigs-gui", "rigs-core", "rigs-web"):
+            if program in fresh:
+                self.add(rig_parts(program))
+        if self.build and self.build.process.poll() is not None:
+            code = self.build.process.returncode
+            self.finish_numbers(self.build)
+            say(f"{'ok  ' if code == 0 else 'FAIL'} {self.clock():5.0f} s  the build ({self.build.cpu:.0f} s of processor time)")
+            if code:
+                self.failed["build"] = failure_of(self.build.log) + f" (see {rel(self.build.log)})"
+            end(self.build)
+            self.running.remove(self.build)
+            self.build = None
+            if set(os.listdir(OUT / "ready")) - self.ready:
+                self.look_at_build()
+            for p in [p for p in self.waiting if p.needs - self.ready]:
+                self.waiting.remove(p)
+                self.failed[p.name] = "not run: " + ", ".join(sorted(p.needs - self.ready)) + " did not build"
+
+    # -- the parts
+
+    def launch(self, part, weight=100):
+        part.log.parent.mkdir(parents=True, exist_ok=True)
+        part.group = self.groups.make(part.name, weight)
+        procs = str(part.group / "cgroup.procs") if part.group else None
+        parent = os.getpid()
+
+        def child():
+            die_with(parent)
+            if procs:
+                with open(procs, "w") as f:
+                    f.write("0")
+        env = {**self.env, **part.env, "SKETERM_ROUND_PART": f"{part.name}:{parent}"}
+        if self.options.map and part is not self.build and not part.name.startswith("zig16"):
+            env |= {"LD_PRELOAD": str(BIN / "libcoverage.so"), "COVERAGE_SRC": str(ROOT / "src") + "/", "COVERAGE_OUT": str(COVERAGE),
+                    "COVERAGE_OF": ":".join(["sketerm", "sketerm-mux", "sketerm-mcp", "sketerm-lsp-stub", "unit-tests", *RIGS]),
+                    "SKETERM_SMOKE_PART": part.name.replace("/", "~")}
+        with open(part.log, "wb") as log:
+            part.process = subprocess.Popen(part.argv, cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                            preexec_fn=child, start_new_session=True)
+        part.started, part.wall = time.monotonic(), time.time() - 1
+        self.running.append(part)
+
+    def fits(self, part):
+        others = [p for p in self.running if p is not self.build]
+        if part.alone:
+            return not self.running
+        if any(p.alone for p in others):
+            return False
+        for kind in part.kinds:
+            if sum(kind in p.kinds for p in others) >= KINDS[kind]:
+                return False
+        if others and self.busy + 0.5 > THREADS * self.options.load:
+            return False
+        cores = self.build_cores + sum(p.expected("cores", 1) for p in others)
+        memory = (megabytes(self.build.group) + 1500 if self.build and self.build.group else 0) \
+            + sum(max(p.peak, p.expected("megabytes", 700)) for p in others)
+        return not others or (cores + part.expected("cores", 1) <= THREADS * self.options.load
+                              and memory + part.expected("megabytes", 700) <= self.free)
+
+    def start_parts(self):
+        for part in list(self.waiting):
+            if not part.needs - self.ready and self.fits(part):
+                self.waiting.remove(part)
+                self.launch(part)
+                self.busy += 1  # until it is measured: a start costs more than what follows
+
+    def measure(self):
+        total = 0
+        for p in self.running:
+            if p.group:
+                with contextlib.suppress(OSError):
+                    now = megabytes(p.group)
+                    p.peak = max(p.peak, now)
+                    total += now
+                    look_into(p)
+        self.most_memory = max(self.most_memory, total)
+        if self.build and self.build.group:
+            cpu, at = cpu_seconds(self.build.group), time.monotonic()
+            was, then = getattr(self, "build_was", (0, self.build.started))
+            if at - then >= 2:
+                self.build_cores = min(THREADS * 0.7, (cpu - was) / (at - then))
+                self.build_was = cpu, at
+        elif not self.build:
+            self.build_cores = 0
+        if self.groups.top:
+            cpu, at = cpu_seconds(self.groups.top), time.monotonic()
+            was, then = self.busy_was or (cpu, at - 1)
+            self.busy = (self.busy + (cpu - was) / (at - then)) / 2
+            self.busy_was = cpu, at
+
+    def finish_numbers(self, part):
+        part.seconds = time.monotonic() - part.started
+        if part.group:
+            part.cpu = cpu_seconds(part.group)
+
+    def reap(self):
+        for part in [p for p in self.running if p is not self.build]:
+            seconds = time.monotonic() - part.started
+            most = max(180, 5 * part.expected("seconds", 80))
+            if part.process.poll() is None:
+                if seconds > most and not part.killed:
+                    part.killed = f"ended after {seconds:.0f} s, {most:.0f} was the limit"
+                    end(part)
+                continue
+            self.running.remove(part)
+            time.sleep(0)
+            left = left_behind(part)
+            if left:  # what is on its way out gets two seconds
+                until = time.monotonic() + 2
+                while left and time.monotonic() < until:
+                    time.sleep(0.05)
+                    left = left_behind(part)
+            self.finish_numbers(part)
+            end(part)
+            if left:
+                self.notes.append(f"{part.name} left running: " + "; ".join(sorted(set(left.values()))))
+            sweep(part, self.notes)
+            code = part.process.returncode
+            why = part.killed or (code and failure_of(part.log)) or ""
+            say(f"{'FAIL' if why else 'ok  '} {part.seconds:5.0f} s  {part.name}" + (f": {why}" if why else ""))
+            self.skips[part.name] = skipped(part.log)
+            if why:
+                self.failed[part.name] = why + f" ({rel(part.log)})"
+            else:
+                self.done.append(part.name)
+                with open(OUT / "passed", "a") as f:
+                    f.write(part.name + "\n")
+                self.times[part.name] = dict(seconds=round(part.seconds, 1), cores=round(part.cpu / max(part.seconds, 0.1), 2),
+                                             megabytes=part.peak, programs=sorted(part.programs))
+            part.finished = True
+            self.finished.append(part)
+
+    def run(self):
+        self.finished = []
+        if self.options.changed:
+            self.change = change()
+        self.passed_before = set((OUT / "passed").read_text().split("\n")) if self.options.rest and (OUT / "passed").exists() else set()
+        if not self.options.rest and not self.options.parts and not self.options.changed:
+            (OUT / "passed").unlink(missing_ok=True)
+        if self.options.map:
+            shutil.rmtree(COVERAGE, ignore_errors=True)
+            COVERAGE.mkdir(parents=True)
+        self.start_build()
+        self.add(fixed_parts())
+        late = False
+        measured = 0
+        try:
+            while (self.waiting or self.running) and not stopped:
+                self.look_at_build() if self.build else None
+                self.reap()
+                self.start_parts()
+                if time.monotonic() - measured > 0.5:
+                    self.measure()
+                    measured = time.monotonic()
+                if self.clock() > LIMIT and not self.options.no_limit:
+                    late = True
+                    break
+                time.sleep(0.05)
+        finally:
+            cut = list(self.running)
+            for p in cut:  # a rig that is asked to end removes its folders itself
+                with contextlib.suppress(OSError):
+                    os.killpg(p.process.pid, signal.SIGTERM)
+            until = time.monotonic() + 3
+            while time.monotonic() < until and any(p.process.poll() is None for p in cut):
+                time.sleep(0.05)
+            for p in cut:
+                end(p)
+                p.process.wait()
+                sweep(p, [])
+        if stopped:
+            say(f"round: stopped after {self.clock():.0f} s")
+            return 128 + stopped
+        if late:
+            for p in cut + self.waiting:
+                self.failed[p.name] = "not finished in time" if p in cut else "not started in time"
+        MEMORY.mkdir(parents=True, exist_ok=True)
+        (MEMORY / "times.json").write_text(json.dumps(self.times, indent=0, sort_keys=True))
+        code = self.report(late)
+        if self.options.map and not self.options.parts:
+            if self.failed:
+                say("round: no map: a part that failed has not run everything it runs")
+            else:
+                import round_map
+                round_map.write(str(COVERAGE), {p.name: sorted(p.programs) for p in self.finished},
+                                {p.name: round(p.seconds) for p in self.finished}, MEMORY / "map.json")
+        return code
+
+    def report(self, late):
+        total = self.clock()
+        slowest = sorted(self.finished, key=lambda p: -p.seconds)
+        say("\nthe slowest parts:  seconds  processor  memory")
+        for p in slowest[:10]:
+            say(f"  {p.name:28}{p.seconds:5.0f} s {p.cpu:7.0f} s {p.peak:6} MB")
+        with open(OUT / "times.tsv", "w") as f:
+            f.write("part\tseconds\tcpu\tMB\n" + "".join(f"{p.name}\t{p.seconds:.1f}\t{p.cpu:.1f}\t{p.peak}\n" for p in slowest))
+        tests = sum(len(l) for name, l in self.skips.items() if name.startswith("unit"))
+        if tests:
+            say(f"note: {tests} unit tests say SKIP (need a Mac or a screen): grep SKIP zig-out/round/logs/unit*/*.log")
+        for name, lines in self.skips.items():
+            self.notes += [f"{name}: {l}" for l in lines if not name.startswith("unit")]
+        for note in self.notes:
+            say("note: " + note)
+        if self.failed:
+            say(f"\n{len(self.failed)} FAILED (`dist/round.py rest` runs those again):")
+            for name, why in sorted(self.failed.items()):
+                say(f"  {name}: {why}")
+        cpu = sum(p.cpu for p in self.finished)
+        say(f"\nround: {len(self.done)} passed, {len(self.failed)} failed, {total:.0f} s; processor {cpu:.0f} s in the parts, "
+            f"memory at most {self.most_memory / 1024:.1f} GB")
+        if late:
+            say(f"round: FAILED, it takes at most {LIMIT} s")
+        return 1 if self.failed or late else 0
+
+
+def change():
+    """What differs from the tree of the last --map, or None when everything has to run."""
+    if not (MEMORY / "map.json").exists():
+        say("round: no map yet (dist/round.py --map makes one), so everything runs")
+        return None
+    import round_map
+    found = round_map.Change(MEMORY / "map.json")
+    say(f"round: {found.what()}")
+    return found
+
+
+def available():
+    return int(re.search(r"MemAvailable:\s+(\d+)", open("/proc/meminfo").read())[1]) >> 10
+
+
+def rel(path):
+    return os.path.relpath(path, ROOT)
+
+
+def failure_of(log):
+    """The last line of a log that says what failed."""
+    lines = [l.strip() for l in open(log, errors="replace") if l.strip()]
+    for l in reversed(lines):
+        if re.search(r"\bFAIL(ED)?\b|\berror:|^Traceback|Error: ", l):
+            return l[:300]
+    return (lines[-1][:300] if lines else "it said nothing") + " (no line says FAIL)"
+
+
+def skipped(log):
+    """What a part says it did not do: never silently."""
+    return dict.fromkeys(l.strip()[:200] for l in open(log, errors="replace") if re.search(r"\bSKIP(PED|S)?\b", l))
+
+
+def sweep(part, notes):
+    """Remove what an ended part left in /tmp: the folders its own processes used, and those named after its process."""
+    pid = part.process.pid
+    mine = {f for f in part.folders if os.path.isdir(f) and os.stat(f).st_uid == os.getuid() and os.stat(f).st_ctime >= part.wall}
+    for path in {*mine, *glob.glob(f"/tmp/sk*-{pid}"), *glob.glob(f"/tmp/sk*-{pid}[-.]*")}:
+        for mount in reversed([line.split()[1] for line in open("/proc/mounts")]):
+            if mount == path or mount.startswith(path + "/"):
+                subprocess.run(["fusermount3", "-u", "-z", mount], stderr=subprocess.DEVNULL)
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+        notes.append(f"{part.name} left {path}")
+
+
+def die_with(parent):
+    import ctypes
+    ctypes.CDLL(None).prctl(1, signal.SIGTERM)
+    if os.getppid() != parent:
+        os._exit(1)
+
+
+def in_scope():
+    """Start again in a scope of systemd's: behind the user's programs, on a part of the threads, with a memory limit."""
+    if os.environ.get("SKETERM_ROUND_SCOPE") or not shutil.which("systemd-run"):
+        return
+    scope = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "-p", "Delegate=yes",
+             "-p", "CPUWeight=20", "-p", f"MemoryHigh={GIGABYTES}G", "-p", f"MemoryMax={GIGABYTES + 2}G", "-p", f"RuntimeMaxSec={LIMIT * 6}"]
+    if subprocess.run([*scope, "true"], stderr=subprocess.DEVNULL).returncode == 0:
+        os.environ["SKETERM_ROUND_SCOPE"] = "1"
+        os.execvp(scope[0], [*scope, sys.executable, "-B", __file__, *sys.argv[1:]])
+
+
+def main():
+    if sys.argv[1:2] == ["--ready"]:
+        return ready(sys.argv[2], sys.argv[3:])
+    args = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    args.add_argument("parts", nargs="*", help="only the parts whose names begin so; `rest`: what did not pass last time")
+    args.add_argument("--list", action="store_true", help="the names, with the numbers of last time")
+    args.add_argument("--changed", action="store_true", help="only the parts the change can touch, since the last --map")
+    args.add_argument("--map", action="store_true", help="run everything with coverage and write the map for --changed")
+    args.add_argument("--no-limit", action="store_true", help="do not end after 10 minutes")
+    args.add_argument("--load", type=float, default=BUSY, help=f"how much of the threads the parts together may need ({BUSY})")
+    options = args.parse_args()
+    options.rest = "rest" in options.parts
+    options.parts = [p for p in options.parts if p != "rest"]
+    os.chdir(ROOT)
+    check_rigs_are_all_here()
+    if options.list:
+        times = json.loads((MEMORY / "times.json").read_text())
+        for name, t in sorted(times.items(), key=lambda x: -x[1]["seconds"]):
+            print(f"{name:52}{t['seconds']:6.0f} s{t['cores']:6.1f} cores{t['megabytes']:7} MB")
+        return 0
+    in_scope()
+    os.nice(max(0, 8 - os.nice(0)))
+    os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[-THREADS:])
+    for number in signal.SIGINT, signal.SIGTERM, signal.SIGHUP:
+        signal.signal(number, on_stop)
+    MEMORY.mkdir(parents=True, exist_ok=True)
+    with open(MEMORY / "lock", "w") as lock:
+        told = False
+        while not stopped:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return Round(options).run()
+            except BlockingIOError:
+                told = told or say("round: another one is running on this machine; waiting for it") or True
+                time.sleep(1)
+        return 128 + stopped
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -67,9 +67,13 @@ SKETERM_SMOKE_E2E=rest zig build smoke-e2e               # only what did not pas
 SKETERM_SMOKE_MCP=WEB zig build smoke-mcp                # the same for smoke-mcp and smoke-web
 ```
 
-The names are in each rig's `SUITE`; a part's output is `zig-out/<rig>/<PART>.log`. The whole of
-a rig runs once, before a branch lands. **Before landing, `zig build test check-core` is enough**
-for the unit tests.
+The names are in each rig's `SUITE`; a part's output is `zig-out/<rig>/<PART>.log`.
+
+**Before a branch lands: `python3 dist/round.py`** (or `zig build round`), the unit tests, every rig
+and both Zigs side by side on 12 threads. It FAILS above 10 minutes. `rest` repeats what did not
+pass, `--changed` runs only what the change can touch, `e2e/FILES mux` the parts named so. Never
+start the rigs one after the other instead. A new rig goes into `src/smoke_rigs_*.zig` and `RIGS`
+of `dist/round.py`.
 
 - **A new test file belongs in BOTH roots**, `src/tests.zig` and `src/tests_core.zig`. Only what
   needs the GUI (`ui/`, `render/` and a few listed files) is in `tests.zig` alone, and CEF-typed

@@ -80,6 +80,47 @@ production-codegen parity or a suspected compiler-specific failure.
 with dots for slashes: `zig build test -Dtest-filter=grid.screen` runs one file's, in seconds
 instead of minutes (the old-daemon check of `test-skew` is left out then).
 
+## The whole round
+
+```bash
+python3 dist/round.py             # everything; `zig build round` is the same
+python3 dist/round.py rest        # what did not pass last time
+python3 dist/round.py --changed   # only what the change can touch
+python3 dist/round.py e2e/FILES mux   # parts whose names begin so
+python3 dist/round.py --list      # the names, with seconds, cores and memory of last time
+```
+
+One `zig build round-build` makes every program in one graph. The rigs are three programs there
+(`src/smoke_rigs_{gui,core,web}.zig`, chosen by file name in `src/smoke/many.zig`), so what they
+share is compiled once. A part starts as soon as its programs are built, the slowest of last time
+first, while there is room: 12 processor threads of which three quarters may be busy, 16 GB, a
+number of windows and browser helpers. Everything runs in one systemd scope behind the user's
+programs and each part in a cgroup of its own, which measures it and ends whatever it leaves
+running. Logs are in `zig-out/round/logs/`, the numbers of each part in `zig-out/round/times.tsv`,
+and what the scheduler remembers in `~/.cache/sketerm/round/`.
+
+**The round fails when it takes more than 10 minutes**, and prints the ten slowest parts each
+time. There is no second try: a part that fails has failed. A rig that fails on a busy machine has
+a limit that is too short or looks once. A part that MEASURES time goes into `.alone` of its
+`SUITE` and then runs with nothing beside it.
+
+What runs once instead of twice, and why nothing is lost: `test-core` is only built, as every test
+of it runs in `test`; Zig 0.16 looks at everything (`check-all`: the GUI, the daemon, the MCP
+server, the browser helper, both test roots and all rigs) and writes no program, as a compile error
+is all that Zig can find there that 0.17 does not; the portable daemon is built for musl and for
+macOS in the same graph.
+
+A new rig goes into one of the three `smoke_rigs_*.zig` and into `RIGS` of `dist/round.py`; the
+round refuses to start without. `SUITE` is `pub`, or the round does not see the parts.
+
+**`--changed` never guesses.** `dist/round.py --map` runs everything with `coverage.c` in every
+program and writes down which part runs which function, with a hash of each (`dist/round_map.py`,
+which also prints the coverage of all rigs together). Later the hashes of the tree are compared
+with those, whatever git says, so an old map runs more and never less. A changed function brings
+the parts that run it; a change outside of functions, everything that uses the file; the browser
+helper, whose lines are not measured, every part that starts one; `build.zig`, `vendor/`, `data/`
+and the like, everything. Unit tests always run. Make a new map when `--changed` runs too much.
+
 ## Coverage: which lines the tests run
 
 `zig build coverage` (Linux x86-64 only) runs the unit tests and the window rig as they are, with
