@@ -5916,6 +5916,7 @@ fn webTabsStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const 
     w.send(webproto.ObserveSubscribe{ .view = 1, .target = w.target, .control = 0 });
     w.pump(20_000, "wt-a", .subscribed);
     if (!w.subscribed) fail("wt: the watcher's subscription was refused");
+    const watched_since = nowMs();
     const watched = capSc(arena, m.callTool("web_tabs", "{}"), "wt: tabs watched", false);
     for (watched.get("views").?.array.items) |tab| {
         const id = tab.object.get("view").?.integer;
@@ -5930,6 +5931,11 @@ fn webTabsStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const 
     const late = capSc(arena, m.callTool("web_read", std.fmt.bufPrint(&b, "{{\"pane\":{d}}}", .{vd}) catch unreachable), "wt: late call on idle tab", true);
     if (std.mem.indexOf(u8, scStr(late.get("error").?.object, "message", "wt late msg"), "closed automatically") == null)
         fail("wt: a call on an idle-closed tab is not told why it is gone");
+    // A sweep that forgets the watch closes tab a only once the idle time
+    // since the watch BEGAN is over, a moment after tab d: look after that.
+    while (nowMs() < watched_since + 7_000) w.pump(100, "wt-a", .nothing);
+    if (capInt(capSc(arena, m.callTool("web_tabs", "{}"), "wt: tabs later on", false), "count") != 1)
+        fail("wt: idle close closed the watched tab");
     // The watch ends: the countdown starts then, and the tab goes.
     w.send(webproto.ViewDestroy{ .view = 1 });
     const gone = tabsLeft(&m, arena, &w, 0, "wt: tabs after unwatch");
@@ -7438,12 +7444,7 @@ fn webEngineLifecycleStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt:
     b.closeStdinWait();
 
     // Nobody comes back: TTL reap (graceful by construction).
-    var tries: u32 = 0;
-    while (tries < 400) : (tries += 1) {
-        if (countPrimaryWebengines(rt) == 0) break;
-        _ = c.usleep(50_000);
-    }
-    if (tries >= 400) fail("the engine never reaped itself after its TTL");
+    if (!enginesEnd(rt)) fail("the engine never reaped itself after its TTL");
 
     // Generation C: fresh engine, the cookie CAME BACK FROM DISK — the
     // reap was the graceful flushing path.
@@ -7455,6 +7456,18 @@ fn webEngineLifecycleStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt:
     if (std.mem.indexOf(u8, cgen.callTool("web_eval", "{\"code\":\"document.cookie\"}"), "gen=alpha") == null)
         fail("the TTL reap lost the jar: generation C read no cookie from disk");
     cgen.closeStdinWait();
+    // One started on the profile of an ended engine ends like that one.
+    if (!enginesEnd(rt)) fail("generation C's engine never reaped itself");
+}
+
+/// Whether every primary webengine under `rt` ends by itself.
+fn enginesEnd(rt: []const u8) bool {
+    const deadline = nowMs() + 20_000;
+    while (countPrimaryWebengines(rt) != 0) {
+        if (nowMs() > deadline) return false;
+        _ = c.usleep(50_000);
+    }
+    return true;
 }
 
 /// Pid of the single primary webengine under `rt`, or 0.
