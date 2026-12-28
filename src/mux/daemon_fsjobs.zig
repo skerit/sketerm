@@ -2253,8 +2253,14 @@ test "a restored job is adopted from its helper, never from a process that took 
         var cl = Client{ .allocator = t.allocator, .fd = -1, .id = 1 };
         defer cl.wbuf.deinit(t.allocator);
         fsJobOp(&d, &cl, .{ .op = "job_cancel", .job = id, .req = 1 });
-        _ = c.usleep(50_000);
-        try t.expectEqual(if (helper) pid else 0, c.waitpid(pid, null, c.WNOHANG));
+        // Our helper is waited for until it is gone, a foreign process must live through 50 ms.
+        var ended: c.pid_t = 0;
+        var looks: usize = 0;
+        while (ended == 0 and looks < @as(usize, if (helper) 500 else 5)) : (looks += 1) {
+            _ = c.usleep(10_000);
+            ended = c.waitpid(pid, null, c.WNOHANG);
+        }
+        try t.expectEqual(if (helper) pid else 0, ended);
     }
 }
 
