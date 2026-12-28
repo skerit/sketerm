@@ -2405,6 +2405,13 @@ pub fn finishInlineRenameDeferred(ctx: *InlineRename, commit: bool) void {
 fn inlineRenameIdle(user: ?*anyopaque) callconv(.c) c.gboolean {
     const ctx = cast.userData(InlineRename, user);
     ctx.idle_source = 0;
+    carryOut(ctx);
+    disposeInlineRename(ctx, true);
+    return 0;
+}
+
+/// What was asked when the edit ended: the new name after an Enter.
+fn carryOut(ctx: *InlineRename) void {
     const self = ctx.view;
     const tab = ctx.tab;
     const txt = c.gtk_editable_get_text(@ptrCast(ctx.text));
@@ -2418,14 +2425,12 @@ fn inlineRenameIdle(user: ?*anyopaque) callconv(.c) c.gboolean {
             commitRename(self, tab, ctx.path, name);
         }
     }
-    disposeInlineRename(ctx, true);
-    return 0;
 }
 
 /// The file in `tab` that a new name was typed for, but no Enter after it.
 pub fn unfinishedRename(self: *BrowserView, tab: *BTab) ?[]const u8 {
     const ctx = self.inline_rename orelse return null;
-    if (ctx.tab != tab) return null;
+    if (ctx.tab != tab or ctx.commit) return null;
     const typed = std.mem.span(@as([*:0]const u8, @ptrCast(c.gtk_editable_get_text(@ptrCast(ctx.text)))));
     const base = std.fs.path.basename(ctx.path);
     return if (std.mem.eql(u8, typed, base)) null else base;
@@ -2442,11 +2447,13 @@ pub fn renameHoldsRender(self: *BrowserView, tab: *BTab) bool {
 }
 
 /// Cancel and synchronously dispose the active edit, optionally only for `tab`.
+/// After an Enter that still waits for its idle the file gets its name first.
 pub fn cancelInlineRename(self: *BrowserView, tab: ?*BTab) void {
     const ctx = self.inline_rename orelse return;
     if (tab) |target| {
         if (ctx.tab != target) return;
     }
+    if (ctx.commit and !self.widgets_dead) carryOut(ctx);
     ctx.done = true;
     ctx.commit = false;
     disposeInlineRename(ctx, false);

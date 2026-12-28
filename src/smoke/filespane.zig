@@ -17,7 +17,7 @@ const ctlsock = @import("ctlsock.zig");
 pub const Point = struct { x: f64, y: f64 };
 
 /// The controls around the rows, by their names in the report.
-pub const Control = enum { info, transfers, filter, folder_tab };
+pub const Control = enum { back, info, transfers, filter, folder_tab };
 
 /// In the window surface's coordinates, spelled the way GTK spells one.
 const Box = struct {
@@ -62,6 +62,7 @@ const Listing = struct {
     binds: u64 = 0,
     strayed: u64 = 0,
     controls: struct {
+        back: ?Point = null,
         info: ?Point = null,
         transfers: ?Point = null,
         filter: ?Point = null,

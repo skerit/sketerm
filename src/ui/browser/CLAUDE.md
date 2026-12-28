@@ -315,7 +315,8 @@ Gotchas that bite:
   them (`Window.refreshTabRow`). There is no ☰ there: the menu bar has everything. The last folder
   closes the window. `zig build smoke-files` drives it.
 - **No row is drawn anew while a name is typed in one**: `renderTab` asks `ops.renameHoldsRender`,
-  and the render comes when the rename ends. A new way to draw rows has to ask it too.
+  and the render comes when the rename ends. A new way to draw rows has to ask it too. Whatever
+  shows another folder in the tab ends the rename first (`commitNavigation`).
 - **A row names its file by path and keeps no entry.** GTK binds rows whenever it likes, also between
   news of a folder, or another order of it, and the render that follows. So a cell factory asks
   `colview.listedRow`: a kept entry was that of another file by then, and the cell read it for good,

@@ -995,6 +995,7 @@ pub const RowGeometry = struct {
 /// Centres of the controls around the rows, for a rig that points at
 /// one; null when it is not on screen.
 pub const Controls = struct {
+    back: ?c.graphene_point_t,
     info: ?c.graphene_point_t,
     transfers: ?c.graphene_point_t,
     filter: ?c.graphene_point_t,
@@ -1003,6 +1004,7 @@ pub const Controls = struct {
     fn around(tab: *BTab) Controls {
         const view = tab.view;
         return .{
+            .back = center(view.back_button),
             .info = center(@ptrCast(@alignCast(view.info_toggle))),
             .transfers = center(view.jobs_panel.button),
             .filter = center(@ptrCast(@alignCast(view.views.filter_entry))),

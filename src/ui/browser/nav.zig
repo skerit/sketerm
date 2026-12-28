@@ -437,6 +437,10 @@ fn freeNavigationState(req: u32, previous_host_ready: bool) FreeNavigationState 
 }
 
 pub fn commitNavigation(self: *BrowserView, tab: *BTab, hc: *HostConn, candidate: *Dir, intent: NavigationIntent, canonical: []const u8) void {
+    // The name that is typed in a row goes with the rows of its folder. The
+    // toolbar's Back and the mouse's take no focus, which ends it elsewhere,
+    // and it would hold back the render of the new folder.
+    self.cancelInlineRename(tab);
     @import("diskusage.zig").forget(tab);
     if (tab.pending_reveal) |path| {
         const parent = std.fs.path.dirname(path) orelse "/";

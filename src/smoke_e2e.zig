@@ -803,7 +803,7 @@ const PARTS = [_]Part{
     } },
     .{ .name = "FILES_SELECTION", .own_windows = true, .stages = &.{
         stage(filesSelectionBugsStage, .{ .app, .rt, .wl }, "files selection: Select All, the narrowed mirror, a link's permissions and a folder dropped into itself all held"),
-        stage(filesHeldRowsStage, .{ .app, .rt, .wl }, "files held rows: while a name was typed, rows that scrolled in read the names of their own files"),
+        stage(filesHeldRowsStage, .{ .app, .rt, .wl }, "files held rows: while a name was typed, rows that scrolled in read the names of their own files, and Back left with the rows and the new name"),
         stage(filesHiddenSortStage, .{ .app, .rt, .wl }, "files hidden sort: rows whose sorted column went read the names of their own files"),
     } },
     .{ .name = "FILES_BYPASS", .own_windows = true, .stages = &.{
@@ -11776,7 +11776,8 @@ fn filesSelectionBugsStage(allocator: std.mem.Allocator, app: *appdrive.App, rt:
 
 /// A folder changes while a name is typed in one of its rows, so that its
 /// render waits: a row that scrolls in then still reads the name of the file it
-/// stands for, or Delete takes another one than the user reads.
+/// stands for, or Delete takes another one than the user reads. And Back, which
+/// takes no focus from the name, leaves with the rows of the folder.
 fn filesHeldRowsStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const u8, wl: [*:0]const u8) ?[]const u8 {
     var buf: [4][600:0]u8 = undefined;
     const dir = std.fmt.bufPrintSentinel(&buf[0], "{s}/fheld", .{rt}, 0) catch return "files held rows: path";
@@ -11841,6 +11842,33 @@ fn filesHeldRowsStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []co
     std.debug.print("smoke-e2e: files held rows: {d} rows drawn, their files looked for {d} entries off\n", .{ after.binds - before.binds, after.strayed - before.strayed });
     if (after.strayed - before.strayed > after.binds - before.binds) return "files held rows: the file of a row is looked for far from where it is";
 
+    app.pressKey(child.win, "F2") catch return "files held rows: the second F2 failed";
+    if (!files.renames("n0066.txt", 10_000)) return "files held rows: the second F2 opened no name";
+    const back = files.control(.back, 10_000) orelse return "files held rows: no Back";
+    app.clickEx(child.win, back.x, back.y, 1, 60, 1) catch return "files held rows: Back failed";
+    if (!files.folderIs("fheld", 15_000)) return "files held rows: Back did not go back";
+    if (!files.listed("BESIDE.txt", 10_000) or !files.renames("", 0)) {
+        viewerShot(allocator, app, child.win, "files-held-back");
+        return "files held rows: Back left the rows of the old folder under the path of the other one";
+    }
+
+    // Enter and Back while the window is busy: both wait when it goes on.
+    if (!openFilesRow(app, &child, "MANY") or !files.listed("n0020.txt", 20_000)) return "files held rows: MANY did not open again";
+    app.typeText(child.win, "n0007") catch return "files held rows: type-ahead failed";
+    if (!files.selectedIs("n0007.txt", 10_000)) return "files held rows: n0007 was not selected";
+    app.pressKey(child.win, "Escape") catch return "files held rows: Escape failed";
+    files.acted();
+    app.pressKey(child.win, "F2") catch return "files held rows: the third F2 failed";
+    if (!files.renames("n0007.txt", 10_000)) return "files held rows: the third F2 opened no name";
+    app.typeText(child.win, "typed") catch return "files held rows: typing failed";
+    if (!files.renames("typed.txt", 10_000)) return "files held rows: the third name was not typed";
+    if (c.kill(child.pid, c.SIGSTOP) != 0) return "files held rows: SIGSTOP";
+    app.pressKey(child.win, "Enter") catch {};
+    app.clickEx(child.win, back.x, back.y, 1, 60, 1) catch {};
+    _ = c.kill(child.pid, c.SIGCONT);
+    if (!files.folderIs("fheld", 15_000)) return "files held rows: Back after Enter did not go back";
+    const typed = std.fmt.bufPrintSentinel(&buf[3], "{s}/typed.txt", .{many}, 0) catch return "files held rows: path";
+    if (!waitPathState(typed, true, 10_000, app)) return "files held rows: Back right after Enter lost the new name";
     if (!closeRenameFiles(app, child)) return "files held rows: the Files window did not close cleanly";
     return null;
 }
