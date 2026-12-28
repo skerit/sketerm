@@ -4718,14 +4718,14 @@ const StreamOutcome = struct {
 
     /// The two porcelain columns reported for `path`, or null.
     fn xyOf(self: *const StreamOutcome, path: []const u8) ?[]const u8 {
-        for (self.records[0..self.record_count]) |r| {
+        for (self.records[0..self.record_count]) |*r| {
             if (std.mem.eql(u8, r.pathText(), path)) return r.xyText();
         }
         return null;
     }
 
     fn origOf(self: *const StreamOutcome, path: []const u8) ?[]const u8 {
-        for (self.records[0..self.record_count]) |r| {
+        for (self.records[0..self.record_count]) |*r| {
             if (std.mem.eql(u8, r.pathText(), path)) return r.origText();
         }
         return null;
