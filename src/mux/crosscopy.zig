@@ -2529,6 +2529,7 @@ const CrossCopy = struct {
     fn lists(self: *CrossCopy, a: std.mem.Allocator, folder: []const u8, names: []const []const u8) bool {
         // Twice, as a listing may miss a name that goes to another file just then.
         for (0..2) |_| {
+            // It looks at every entry, and has to: see "The old text comes back" in `docs/internals/files.md`.
             var found = while (true) break self.dst.listRaw(folder) catch |err| {
                 // Gone like a name: what was in it is asked for one by one.
                 if (err == fsdrive.Error.FsOpFailed and (isNoEnt(self.dst) or std.mem.eql(u8, self.dst.lastErr(), "NOTDIR"))) return true;

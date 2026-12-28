@@ -744,6 +744,24 @@ test "a cut finds a lost folder of which one file is left out, and one that nobo
     );
 }
 
+test "a cut whose last renames never got to the disk keeps the files that are not there" {
+    try expect(as_exfat ++ other_box ++ late_disk ++
+        \\for how in '"dst_host":"ssh:box"' '"dst_host":""'; do
+        \\  mkdir late/$k; for i in $(seq 24); do echo his > late/$k/$i; done; sleep .01; late_cut; echo back > bad; to=late/$k; ended
+        \\  stat $to/*.skpart > /dev/null; echo $(cat $to/* | grep -c his) not replaced; rm bad
+        \\done
+        \\
+    ,
+        \\done, but 9 was not moved: it or its copy was changed meanwhile, and 23 more like it
+        \\24
+        \\24 not replaced
+        \\done, but 9 was not moved: it or its copy was changed meanwhile, and 23 more like it
+        \\24
+        \\24 not replaced
+        \\
+    );
+}
+
 test "a cancelled cut does not wait for the disk of its copies" {
     try expect(traced ++ as_server ++ late_disk ++
         \\export poke=53ef000000000000; mkdir late/s to; many late/s/p; head -c 9000000 /dev/zero > late/s/p/z; sync -f late; forget late/s/p/z

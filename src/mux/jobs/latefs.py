@@ -8,6 +8,8 @@
 #   unlist  whoever opens or asks for a name made since then finds it, but no listing of its folder shows it
 #   once    the next listing of each folder does not show the name 3
 #   unread  no folder in it can be opened to list it, and with `denied` nobody may
+#   back    the last rename over each file never got to the disk: a listing has both names, and once somebody asks for
+#           the older one, the file that was there before is back under its own
 #   case    names are looked for without a look at the case
 #   wait    whoever reads a file of more than one page waits until this is over, and argv[2].waits is there
 #   names   only the sync of a folder is refused, with `sync` only that of a file
@@ -31,7 +33,7 @@ class Node:
     def __init__(self, mode, target=b""):
         self.mode, self.data, self.below, self.links = mode, bytearray(target), {}, 1
         self.times = [0, 0, 0, 0]  # atime, its ns, mtime, its ns
-        self.lost, self.unlisted, self.skipped = False, set(), False
+        self.lost, self.unlisted, self.skipped, self.over = False, set(), False, {}
         nodes.append(self)
         self.ino = len(nodes) - 1
 
@@ -57,9 +59,10 @@ def attr(n):
     return struct.pack("<QQQQQQIIIIIIIIII", n.ino, len(n.data), len(n.data) // 512, a, m, m, an, mn, mn, n.mode, n.links, 0, 0, 0, 4096, 0)
 
 
-def entry(n):
+def entry(n, folder, name):
     # The kernel has to ask each time for a name that may lead to another file later.
-    keep = 0 if how() == "case" else 3600
+    replaces = name.endswith(b".skpart") and name[:-7] in folder.below
+    keep = 0 if replaces or name in folder.over or how() == "case" else 3600
     return struct.pack("<QQQQII", n.ino, 0, keep, 3600, 0, 0) + attr(n)
 
 
@@ -73,6 +76,14 @@ def child(n, name):
     if name not in n.below:
         raise OSError(errno.ENOENT, "")
     return n.below[name]
+
+
+def look_up(n, name):
+    for final, (older, was) in list(n.over.items()) if how() == "back" else []:
+        if older == name:
+            n.below[older], n.below[final] = n.below[final], was
+            del n.over[final]
+    return child(n, name)
 
 
 unwanted = {b":": errno.EINVAL, b"?": errno.EILSEQ, b"*": errno.EBADMSG, b"!": errno.EPERM}
@@ -106,6 +117,8 @@ def move(source, folder, body, flags):
         raise OSError(errno.ENOTEMPTY, "")
     new = spelled(folder, new)
     named(folder, new)
+    if new in folder.below and source is folder:
+        folder.over[new] = old, folder.below[new]
     folder.below[new] = n
     del source.below[old]
     return b""
@@ -117,6 +130,7 @@ def remove(n, name, folder):
         raise OSError(errno.ENOTEMPTY, "")
     gone.links -= 1
     del n.below[name]
+    n.over.pop(name, None)
     return b""
 
 
@@ -175,7 +189,8 @@ def listing(n, b):
     out = b""
     once = at == 0 and how() == "once" and not n.skipped
     n.skipped = n.skipped or once
-    for i, (name, c) in enumerate(list(n.below.items())[at:], at + 1):
+    older = [(old, n.below[new]) for new, (old, _) in n.over.items() if how() == "back"]
+    for i, (name, c) in enumerate((list(n.below.items()) + older)[at:], at + 1):
         if name in n.unlisted or once and name == b"3":
             continue
         one = struct.pack("<QQII", c.ino, i, len(name), stat.S_IFMT(c.mode) >> 12) + name
@@ -188,19 +203,19 @@ def listing(n, b):
 
 def create(n, b):
     mode = struct.unpack_from("<II", b)[1]
-    return entry(make(n, b[16:-1], stat.S_IFREG | (mode & 0o7777))) + opened
+    return entry(make(n, b[16:-1], stat.S_IFREG | (mode & 0o7777)), n, b[16:-1]) + opened
 
 
 # Nobody else asks about it, so what the kernel remembers is always right; also what it could not write.
 opened = struct.pack("<QII", 0, 2, 0)
 answers = {
-    1: lambda n, b: entry(child(n, b[:-1])),
+    1: lambda n, b: entry(look_up(n, b[:-1]), n, b[:-1]),
     3: lambda n, b: struct.pack("<QII", 3600, 0, 0) + attr(n),
     4: setattr,
     5: lambda n, b: bytes(n.data),
-    6: lambda n, b: entry(make(n, b.split(b"\0")[0], stat.S_IFLNK | 0o777, b.split(b"\0")[1])),
-    8: lambda n, b: entry(make(n, b[16:-1], struct.unpack_from("<I", b)[0])),
-    9: lambda n, b: entry(make(n, b[8:-1], stat.S_IFDIR | (struct.unpack_from("<I", b)[0] & 0o7777))),
+    6: lambda n, b: entry(make(n, b.split(b"\0")[0], stat.S_IFLNK | 0o777, b.split(b"\0")[1]), n, b.split(b"\0")[0]),
+    8: lambda n, b: entry(make(n, b[16:-1], struct.unpack_from("<I", b)[0]), n, b[16:-1]),
+    9: lambda n, b: entry(make(n, b[8:-1], stat.S_IFDIR | (struct.unpack_from("<I", b)[0] & 0o7777)), n, b[8:-1]),
     10: lambda n, b: remove(n, b[:-1], False),
     11: lambda n, b: remove(n, b[:-1], True),
     12: lambda n, b: move(n, nodes[struct.unpack_from("<Q", b)[0]], b[8:], 0),

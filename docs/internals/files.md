@@ -28,6 +28,12 @@ restart of the daemon. It does not go by a rename or by moving names either.
   rest moves. A name that is there in other letters only is the same if it is the same file. A
   folder that cannot be listed stops the cut. Not on a network mount: there the listing of the
   folder that a single file goes to can take longer than the cut.
+- **The old text comes back**: a file that is replaced is written as `<name>.skpart` and renamed.
+  When the disk refused that rename, exFAT has both names again, the old text under `<name>`, and
+  the kernel goes on opening the new one. A look at `<name>.skpart` makes it look for `<name>` anew,
+  so that listing looks at every entry of the folder, whosever it is. Never read the names alone
+  there: that takes 21 ms instead of 74 for a folder of 10,000, and deletes an original whose copy
+  has the old text after a new mount.
 - **Retry** finishes the copying by the same rules as for any other cut, also for names that are
   taken: a merge replaces files of the names it has. Then the job fails, each time it is tried,
   with words that say so, how many files had been moved before that, and that the disk has to be
