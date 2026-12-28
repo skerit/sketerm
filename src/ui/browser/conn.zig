@@ -159,6 +159,8 @@ fn onSharedFailed(ctx: *anyopaque) void {
     // Without this the tabs that asked for them sit at "Listing..."
     // for good, which reads like a slow host rather than a dead one.
     view.failPendingListings(hc, why);
+    // A mount that was to be browsed through this host stays one, and says so.
+    @import("mountbypass.zig").hostDied(view, hc);
     // Last, for it may say that the host is given up.
     if (hc.host) |h| view.scheduleReconnect(h);
 }
