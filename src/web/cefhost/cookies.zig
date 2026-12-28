@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const SpinLock = @import("../../util/spinlock.zig").SpinLock;
+const nowMs = @import("../../util/clock.zig").nowMs;
 const c = @import("cbindings");
 const cef = @import("cef");
 const proto = @import("../protocol.zig");
@@ -421,15 +422,18 @@ pub fn noteCookie(
         if (removed) {
             entry.free(self.gpa);
             self.shadowRemove(entry);
+            self.cookie_removed_ms = nowMs();
         } else {
             if (entry.hash == vh) return;
             entry.hash = vh;
             entry.seen = true;
+            entry.written_ms = nowMs();
         }
     } else {
         if (removed) return; // never seen it, nothing to forget
         const entry = self.shadowInsert(idh, context, ck) orelse return;
         entry.hash = vh;
+        entry.written_ms = nowMs();
     }
     self.postSyncAll(proto.EvCookieChange{
         .context = context,
@@ -566,11 +570,13 @@ pub fn settleApply(self: *Host, idh: u64, context: u32, ck: proto.SyncCookie, ok
     if (entry.pending_remove) {
         entry.free(self.gpa);
         self.shadowRemove(entry);
+        self.cookie_removed_ms = nowMs();
         return;
     }
     entry.hash = entry.pending_hash;
     entry.adopt = true;
     entry.seen = true;
+    entry.written_ms = nowMs();
 }
 
 pub fn postApplyDone(self: *Host, conn: u32, req: u32, context: u32, ok: bool, reason: []const u8) void {
@@ -954,6 +960,9 @@ pub const CookieShadow = struct {
     /// to the client as a change is a whole fan-out of frames saying
     /// nothing — 140 of them, measured, before this existed.
     adopt: bool = false,
+    /// When a response header or an apply last wrote it. A walk that began
+    /// before the jar had that says nothing about it (`STORE_MS`).
+    written_ms: i64 = std.math.minInt(i64),
 
     /// A cookie's domain WITHOUT its leading dot.
     ///
@@ -1293,6 +1302,10 @@ pub fn freeCefCookie(ck: *cef.cef_cookie_t) void {
 /// the same reason — the visit takes ownership of the reference, and
 /// the LAST release is both "the walk is over" and the free, so the
 /// answer is composed there and nowhere else.
+/// A `Set-Cookie` header is reported when it arrives, and the jar has the
+/// cookie a moment later: a walk that begins within this long may not see it.
+const STORE_MS: i64 = 1_000;
+
 pub const SyncVisitJob = struct {
     /// FIRST FIELD: CEF is handed `&job.visitor`.
     visitor: cef.cef_cookie_visitor_t,
@@ -1310,6 +1323,7 @@ pub const SyncVisitJob = struct {
     total: u32 = 0,
     more: bool = false,
     accessible: bool = true,
+    started_ms: i64 = 0,
     /// Owned copies of everything the answer needs; the visitor's
     /// `cef_cookie_t` is only valid for the duration of one call.
     strings: std.ArrayList(u8) = .empty,
@@ -1353,6 +1367,7 @@ pub const SyncVisitJob = struct {
             .req = opts.req,
             .cursor = opts.cursor,
             .next_cursor = opts.cursor,
+            .started_ms = nowMs(),
         };
         // Two references for `CookieJob.start`'s reason: the call
         // CONSUMES one and may drop it before returning.
@@ -1451,11 +1466,16 @@ pub const SyncVisitJob = struct {
     /// subscribing at once, a burst of mutual applies at worst. The
     /// seed path for a new instance is `cookie_dump_req`, which is
     /// explicit, paged and asked for.
+    ///
+    /// What was written or removed since the walk began is left to the next
+    /// one: this one tells how it was before, and a login that came meanwhile
+    /// would go to the other instances as a removal.
     fn finishReconcile(self: *SyncVisitJob, host: *Host) void {
         if (host.cookie_reconcile_busy > 0) host.cookie_reconcile_busy -= 1;
         if (!self.accessible) return;
         if (!host.cookieSyncOn()) return;
         const seeding = !host.shadowSeeded(self.context);
+        const since = self.started_ms - STORE_MS;
 
         for (host.cookie_shadow.items) |*sh| {
             if (sh.context == self.context) sh.seen = false;
@@ -1466,7 +1486,7 @@ pub const SyncVisitJob = struct {
             const idh = CookieShadow.identity(self.context, ck.domain, ck.path, ck.name);
             if (host.shadowFind(idh, self.context, ck.domain, ck.path, ck.name)) |sh| {
                 sh.seen = true;
-                if (sh.pending) continue;
+                if (sh.pending or sh.written_ms >= since) continue;
                 const vh = CookieShadow.valueHash(ck);
                 if (sh.hash == vh) {
                     sh.adopt = false;
@@ -1489,6 +1509,7 @@ pub const SyncVisitJob = struct {
                 });
                 continue;
             }
+            if (!seeding and host.cookie_removed_ms >= since) continue;
             const sh = host.shadowInsert(idh, self.context, ck) orelse continue;
             sh.hash = CookieShadow.valueHash(ck);
             sh.seen = true;
@@ -1508,7 +1529,7 @@ pub const SyncVisitJob = struct {
         var i: usize = 0;
         while (i < host.cookie_shadow.items.len) {
             const sh = &host.cookie_shadow.items[i];
-            if (sh.context != self.context or sh.seen or sh.pending) {
+            if (sh.context != self.context or sh.seen or sh.pending or sh.written_ms >= since) {
                 i += 1;
                 continue;
             }
@@ -1788,4 +1809,86 @@ pub fn sameSiteOf(v: cef.cef_cookie_same_site_t) u8 {
     if (v == @as(T, @intCast(cef.CEF_COOKIE_SAME_SITE_LAX_MODE))) return @intFromEnum(proto.SameSite.lax);
     if (v == @as(T, @intCast(cef.CEF_COOKIE_SAME_SITE_STRICT_MODE))) return @intFromEnum(proto.SameSite.strict);
     return @intFromEnum(proto.SameSite.unspecified);
+}
+
+test "a walk of the jar says nothing about a cookie written or removed since it began" {
+    const t = std.testing;
+    var out = proto.Outbox.init(t.allocator);
+    defer out.deinit();
+    var host = Host.init(t.allocator, &out);
+    defer host.deinit();
+    try host.cookie_sync_conns.append(t.allocator, 0);
+    host.markShadowSeeded(0);
+
+    const Rig = struct {
+        host: *Host,
+        out: *proto.Outbox,
+
+        fn cookie(name: []const u8, value: []const u8) proto.SyncCookie {
+            return .{ .name = name, .value = value, .domain = "a.example", .path = "/", .flags = 0, .same_site = 0, .priority = 0, .creation_ms = 0, .last_access_ms = 0, .expires_ms = 0 };
+        }
+        /// A walk that began `age_ms` ago and found `found`.
+        fn walk(self: @This(), age_ms: i64, found: []const proto.SyncCookie) !void {
+            var job: SyncVisitJob = .{ .visitor = undefined, .refs = .init(1), .gpa = t.allocator, .mode = .reconcile, .context = 0, .conn = 0, .req = 0, .cursor = 0, .started_ms = nowMs() - age_ms };
+            defer job.strings.deinit(t.allocator);
+            defer job.recs.deinit(t.allocator);
+            for (found) |ck| {
+                var spans: [4]SyncVisitJob.Span = undefined;
+                for (&spans, [_][]const u8{ ck.name, ck.value, ck.domain, ck.path }) |*sp, text| {
+                    sp.* = .{ .off = @intCast(job.strings.items.len), .len = @intCast(text.len) };
+                    try job.strings.appendSlice(t.allocator, text);
+                }
+                try job.recs.append(t.allocator, .{ .name = spans[0], .value = spans[1], .domain = spans[2], .path = spans[3], .flags = 0, .same_site = 0, .priority = 0, .creation_ms = 0, .last_access_ms = 0, .expires_ms = 0 });
+            }
+            job.finishReconcile(self.host);
+        }
+        /// What was told since the last look: "+name=value" and "-name".
+        fn told(self: @This(), buf: []u8) ![]const u8 {
+            var w = std.Io.Writer.fixed(buf);
+            while (self.out.front()) |msg| {
+                var reader = proto.Reader.init(msg.bytes);
+                while (try reader.next()) |frame| {
+                    const ev = try proto.decode(proto.EvCookieChange, frame.payload);
+                    if (ev.removed != 0) try w.print("-{s} ", .{ev.cookie.name}) else try w.print("+{s}={s} ", .{ ev.cookie.name, ev.cookie.value });
+                }
+                self.out.advance(msg.bytes.len);
+            }
+            return w.buffered();
+        }
+    };
+    const rig = Rig{ .host = &host, .out = &out };
+    const age = struct {
+        /// As if everything so far had happened a while ago.
+        fn age(h: *Host) void {
+            for (h.cookie_shadow.items) |*sh| sh.written_ms = nowMs() - 60_000;
+            h.cookie_removed_ms = nowMs() - 60_000;
+        }
+    }.age;
+    var buf: [256]u8 = undefined;
+
+    // A login's header arrives while the jar is looked through.
+    host.noteCookie(0, Rig.cookie("login", "one"), false, .response_header, "https://a.example/");
+    try rig.walk(50, &.{});
+    try t.expectEqualStrings("+login=one ", try rig.told(&buf));
+    // Its new value as well, where the walk still found the old one.
+    age(&host);
+    host.noteCookie(0, Rig.cookie("login", "two"), false, .response_header, "https://a.example/");
+    try rig.walk(50, &.{Rig.cookie("login", "one")});
+    try t.expectEqualStrings("+login=two ", try rig.told(&buf));
+    // A logout from another instance, where the walk still found the cookie.
+    age(&host);
+    const idh = CookieShadow.identity(0, "a.example", "/", "login");
+    const entry = host.shadowFind(idh, 0, "a.example", "/", "login").?;
+    entry.pending = true;
+    entry.pending_remove = true;
+    host.settleApply(idh, 0, Rig.cookie("login", ""), true);
+    try rig.walk(50, &.{Rig.cookie("login", "two")});
+    try t.expectEqualStrings("", try rig.told(&buf));
+
+    // The next walks tell all that is so.
+    age(&host);
+    try rig.walk(0, &.{Rig.cookie("script", "a")});
+    try rig.walk(0, &.{Rig.cookie("script", "b")});
+    try rig.walk(0, &.{});
+    try t.expectEqualStrings("+script=a +script=b -script ", try rig.told(&buf));
 }

@@ -29,6 +29,7 @@ test {
     _ = @import("web/server.zig");
     _ = @import("web/cefhost/semlayer.zig");
     _ = @import("web/cefhost/intercept.zig");
+    _ = @import("web/cefhost/cookies.zig");
     _ = @import("web/cefhost/downloads.zig");
     _ = @import("web/cefhost/untrusted.zig");
     _ = @import("web/cefhost/emulation.zig");

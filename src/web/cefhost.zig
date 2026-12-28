@@ -1254,6 +1254,8 @@ pub const Host = struct {
     /// rather than replaying every cookie already in it as a change,
     /// the same reason `a11y/webproj.zig`'s first publish is silent.
     cookie_shadow_seeded: std.ArrayList(u32) = .empty,
+    /// When a response header or an apply last removed a cookie.
+    cookie_removed_ms: i64 = std.math.minInt(i64),
 
     /// WebExtensions host: the loaded-extension registry, storage and
     /// browser.* dispatch. Content-script injection and background-page
