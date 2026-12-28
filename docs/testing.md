@@ -190,6 +190,9 @@ SKETERM_SMOKE_WEB=LOGIN,PAST zig build smoke-web         # and SKETERM_SMOKE_JOB
 The output of a part is `zig-out/<rig>/<PART>.log`, its pictures are in
 `zig-out/`. A part that waits does so through `src/smoke/patience.zig`,
 never with one look after a fixed pause: that fails on a busy machine.
+Before a click or a picture, `smoke/ctlsock.zig`'s `acted` waits until
+the GUI has read all input, answered, and drawn a frame that began after
+that (its `painted` command, there under `SKETERM_VERIFY_TREE` only).
 A part should stay under half a minute. When one grows, look first at
 what it waits out (a delay of the program that has a knob for tests, a
 settle time, a program that starts), and then split it.
