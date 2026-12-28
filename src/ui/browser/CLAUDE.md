@@ -24,12 +24,13 @@ the full-model rebuild, and remote thumbnails fetch `REMOTE_THUMB_CONCURRENCY`-w
 whole store**: unchanged rows (identity = path/depth/zebra-parity, minus `BTab.changed_paths`) keep
 their exact GObjects so GTK never rebinds them — that is what makes a delta storm hover-stable;
 content mutations outside the delta path MUST call `tab.noteChangedFull` (mediacols.applyToDir
-change-detects for meta) or their rows show stale cells. **Navigation commits INSTANTLY** (`navigateMode` calls `commitNavigation` with the empty
-streaming candidate at click time; `p.navigation` nulled so pending ownership is already the tab's;
-a refused listing lands as `setLoadError` on the visible dir). Icons view keeps tiles by host/path
-and a presentation stamp (name/kind, thumbnail identity, zoom, and git badge); count-only deltas
-never replace them. Reordering moves existing widgets, and each tile owns its RowCtx path so listing
-storage cannot dangle. Remote thumbnails also persist their transport sidecar bytes locally
+change-detects for meta) or their rows show stale cells. **Navigation commits INSTANTLY**
+(`navigateMode` calls `commitNavigation` with the empty streaming candidate at click time;
+`p.navigation` nulled so pending ownership is already the tab's; a refused listing lands as
+`setLoadError` on the visible dir). Icons view keeps tiles by host/path and a presentation stamp
+(name/kind, thumbnail identity, zoom, and git badge); count-only deltas never replace them.
+Reordering moves existing widgets, and each tile owns its RowCtx path so listing storage cannot
+dangle. Remote thumbnails also persist their transport sidecar bytes locally
 (`$XDG_CACHE_HOME/sketerm/remote-thumbs/`, md5(host:path) + mtime header, lazy oldest-first sweep —
 preview.zig "local persistent cache" section): a revisit decodes from disk with zero remote traffic.
 Local hosts must never land there (their daemon cache is this disk). **Thumbnail cache format is
@@ -318,10 +319,10 @@ Gotchas that bite:
 - **No row is drawn anew while a name is typed in one**: `renderTab` asks `ops.renameHoldsRender`,
   and the render comes when the rename ends. A new way to draw rows has to ask it too. Whatever
   shows another folder in the tab ends the rename first (`commitNavigation`).
-- **A row names its file by path and keeps no entry.** GTK binds rows whenever it likes, also between
-  news of a folder, or another order of it, and the render that follows. So a cell factory asks
-  `colview.listedRow`: a kept entry was that of another file by then, and the cell read it for good,
-  as the render reuses a row that did not change.
+- **A row names its file by path and keeps no entry.** GTK binds rows whenever it likes, also
+  between news of a folder, or another order of it, and the render that follows. So a cell factory
+  asks `colview.listedRow`: a kept entry was that of another file by then, and the cell read it for
+  good, as the render reuses a row that did not change.
 - **A folder tab moves to another window alive** (`tabmove.zig`: the `BTab` itself goes, on another
   pane's lease of the same process-wide link, so nothing is dialled or read again). Two rules keep
   that possible. A callback, dialog or timer that belongs to a tab has the TAB as its user data and
