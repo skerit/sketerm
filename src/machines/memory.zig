@@ -31,6 +31,9 @@ const SMALL_SAVE_MS: i64 = 10 * 60 * 1000;
 /// Two start times closer together than this are the same start: a clock
 /// that is set right in between moves the reported one.
 const SAME_START_MS: i64 = 90 * 1000;
+/// A shell this young may still be running its profile, or not be a shell yet: until it
+/// is one, the daemon's own program is what runs there.
+const PROFILE_MS: i64 = 10 * 1000;
 
 pub const Session = struct {
     name: []const u8 = "",
@@ -392,6 +395,11 @@ fn sameSession(s: *const Session, name: []const u8, origin_id: []const u8) bool 
     return std.mem.eql(u8, s.name, name);
 }
 
+/// Whether what runs in `s` may come from its shell's own start, before anybody could type there.
+fn inProfile(s: *const mux_cli.SessionInfo, now_ms: i64) bool {
+    return s.command.len == 0 and s.argv.len == 0 and s.started_ms != 0 and @abs(now_ms - s.started_ms) < PROFILE_MS;
+}
+
 /// Whether the empty shell `s` stands where `b` ran before a restart: a
 /// remote session keeps its name when a layout makes it anew, a tab of this
 /// computer gets a new one and keeps its title and its folder.
@@ -465,7 +473,7 @@ fn merge(a: std.mem.Allocator, m: *Machine, host: []const u8, old: ?*const Machi
     for (w.sessions, own) |*s, same| {
         if (s.exited or s.app) continue;
         // Without facts, an empty shell looks like a busy one.
-        const idle = w.machine != null and s.program.len == 0 and s.assistant == null;
+        const idle = w.machine != null and s.assistant == null and (s.program.len == 0 or inProfile(s, now_ms));
         const ran: ?usize = if (same != null and before[same.?].lost_ms != 0) same else for (before, 0..) |*b, i| {
             if (settled[i] or (b.lost_ms == 0 and ended_ms == 0) or !stands(b, s, here)) continue;
             // By title and folder alone, a busy one is another one.
@@ -713,6 +721,16 @@ test "an empty shell where something ran keeps what ran there" {
     again[0].program = "claude";
     _ = try mem.learn("", &listing(&again, 2 * DAY, 2 * DAY), 3 * DAY);
     try t.expectEqual(@as(i64, 0), named(mem.machine("").?, "s2-1").?.lost_ms);
+
+    // What its shell starts with is no use of it, for as long as that may take.
+    var young = [_]mux_cli.SessionInfo{.{ .name = "s1-1", .origin_id = "g", .program = "dircolors", .started_ms = 2 * DAY }};
+    for ([_]struct { []const u8, i64, []const u8 }{ .{ "soon", 500, "cc shop" }, .{ "late", 60_000, "" } }) |look| {
+        _ = try mem.learn(look[0], &listing(ran[0..1], DAY, DAY), DAY);
+        _ = try mem.learn(look[0], &listing(&young, 2 * DAY, 2 * DAY), 2 * DAY + look[1]);
+        const s = named(mem.machine(look[0]).?, "s1-1").?;
+        try t.expectEqual(look[2].len > 0, s.back);
+        try t.expectEqualStrings(look[2], s.command);
+    }
 
     // On another computer a session keeps its name.
     _ = try mem.learn("box", &listing(&ran, DAY, DAY), DAY);
