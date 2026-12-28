@@ -368,14 +368,15 @@ const late_disk =
     \\serve run; serve away
     \\cross='"delete_src":true,"resume":true'; k=0; files=24; at=PRE_SYNC
     \\late_cut() { many s/p; for i in $(seq $((files+1)) 24); do rm s/p/$i; done; held SKETERM_FSJOB_${at}_DELAY_MS cross_copy s/p late/$k "$cross,$how"; }
-    \\words() { sed "s,$PWD/,,;s/\(error: \)\?The disk refused a write, so the originals were kept\. Check .*/kept/"; }
+    \\words() { sed "s,$PWD/,,;s/\(error: \)\?The disk refused a write, so the originals were kept\..*/kept/"; }
     \\whole() { [ "$(cat $(seq -f s/p/%g $files))" = "$(seq -f s/p%g $files)" ] || echo not whole; ls -A s; }
     \\# told: what the job said, and whether the source is whole and under its own name.
     \\told() { rm hold; wait; words < said; whole; }
+    \\forget() { python3 -c 'import os, sys; [os.posix_fadvise(os.open(p, os.O_RDONLY), 0, 0, os.POSIX_FADV_DONTNEED) for p in sys.argv[1:]]' "$@"; }
     \\# retry: go on, and how many files the disk has then, whatever is in memory.
     \\retry() {
     \\  job cross_copy s/p late/$k "$cross,$how" | words; whole; [ -z "${pin-}" ] || { kill $pin; wait $pin 2>/dev/null || :; }
-    \\  python3 -c 'import os, sys; [os.posix_fadvise(os.open(p, os.O_RDONLY), 0, 0, os.POSIX_FADV_DONTNEED) for p in sys.argv[1:]]' late/$k/*
+    \\  forget late/$k/*
     \\  echo $(($(cat late/$k/* | grep -ac '^s/p') - $(stat -f -c %d late))) on the disk; rm -r late/$k; k=$((k+1))
     \\}
     \\# pinned FILE...: another program has them mapped, which one that memory forgot cannot be.
@@ -581,8 +582,36 @@ test "a cut whose copies the disk refused keeps its source when the daemon start
         \\p
         \\kept
         \\p
-        \\failed: The disk refused a write, so the originals were kept. Check the disk and the copies, then delete the originals yourself.
+        \\failed: The disk refused a write, so the originals were kept. Unmount that disk and mount it again, on the computer it is in (a stick: take it out and put it back), before you check the copies: until then they can look right without being there. Then delete the originals yourself.
         \\p
+        \\
+    );
+}
+
+test "a cut stopped by a name that the target cannot have ends once the file has another one" {
+    try expect(other_box ++ late_disk ++
+        \\files=5; for how in '"dst_host":"ssh:box"' '"dst_host":""'; do for name in '4:10' 'b?' 'b*' 'b!'; do
+        \\  mkdir -p s/p; echo s/p > "s/p/$name"; late_cut; told > /dev/null; mv "s/p/$name" s/p/6
+        \\  job cross_copy s/p late/$k "$cross,$how" | words; ls -A s; ls late/$k | wc -l; k=$((k+1))
+        \\done; done | sort | uniq -c | sed 's/^ *//'
+        \\
+    ,
+        \\8 6
+        \\8 done
+        \\
+    );
+}
+
+test "a cancelled cut does not wait for the disk of its copies" {
+    try expect(traced ++ as_server ++ late_disk ++
+        \\export poke=53ef000000000000; mkdir late/s to; many late/s/p; head -c 9000000 /dev/zero > late/s/p/z; sync -f late; forget late/s/p/z
+        \\echo wait > bad; : > log; job cross_copy late/s/p to/p "$cross" > said &
+        \\until [ -e bad.waits ]; do sleep .01; done; : > jobs/1.cancel; rm bad; wait; cat said; ls to/p | grep -vc z; grep -c syncfs log
+        \\
+    ,
+        \\error: cancel requested; resolving the durable source state
+        \\24
+        \\0
         \\
     );
 }
@@ -596,7 +625,7 @@ test "a cut that moved files by name before the disk refused one says how many" 
         \\error: sync late/b/9 on local: IO
         \\9
         \\4
-        \\error: The disk refused a write, so the originals were kept. 3 files had been moved before that. Check the disk and the copies, then delete the originals yourself.
+        \\error: The disk refused a write, so the originals were kept. 3 files had been moved before that. Unmount that disk and mount it again, on the computer it is in (a stick: take it out and put it back), before you check the copies: until then they can look right without being there. Then delete the originals yourself.
         \\9
         \\4
         \\

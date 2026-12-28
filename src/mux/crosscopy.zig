@@ -359,16 +359,16 @@ const CrossCopy = struct {
     /// End the job with the reason. A source of which nothing is deleted has its own name again then, and of another
     /// the message says which one it has: the next attempt looks for it there.
     fn emitFailure(self: *CrossCopy) u8 {
+        const phase = fsjob.durable_state.progress.phase.slice();
+        _ = durableCancelRequested(self.journal_dir, self.job_id);
+        if (fsjob.durable_state.cancel_requested and fsjournal.phaseRank(phase) < fsjournal.phaseRank("deleting")) {
+            return cancelCleanupRetry("cancel requested; resolving the durable source state");
+        }
         if (self.move and !self.dst_gone and (self.begun > self.sure + 1 or self.progress.done > self.settled)) {
             // Whatever stopped it: what it wrote until now may have been refused too, and nobody else is told.
             const retryable = self.retryable_transport;
             _ = self.settle();
             self.retryable_transport = retryable;
-        }
-        const phase = fsjob.durable_state.progress.phase.slice();
-        _ = durableCancelRequested(self.journal_dir, self.job_id);
-        if (fsjob.durable_state.cancel_requested and fsjournal.phaseRank(phase) < fsjournal.phaseRank("deleting")) {
-            return cancelCleanupRetry("cancel requested; resolving the durable source state");
         }
         const deleting = !refused() and fsjournal.phaseRank(phase) >= fsjournal.phaseRank("quarantined");
         const hidden = self.hidden.len > 0 and !self.retryable_transport and
@@ -397,8 +397,9 @@ const CrossCopy = struct {
         return fsjob.durable_state.refused;
     }
 
-    /// A write of `len` bytes to the destination failed. A wrong name says nothing about what was written before, nor
-    /// does a disk that is full or read-only and says so at once, as those of a computer do.
+    /// A write of `len` bytes to the destination failed. A name that cannot be, or a folder that nobody may change,
+    /// says nothing about what was written before, nor does a disk that is full or read-only and says so at once, as
+    /// those of a computer do.
     fn writeRefused(self: *CrossCopy, path: []const u8, len: usize, err: fsdrive.Error) void {
         const before = self.fail_len;
         self.failOp(.dst, "write", path, err);
@@ -406,9 +407,9 @@ const CrossCopy = struct {
         const why = std.meta.stringToEnum(std.posix.E, self.dst.lastErr()) orelse return;
         const disk = self.diskOf(.dst, parentOf(path));
         switch (why) {
-            .NOENT, .ACCES, .NOTDIR, .ISDIR, .EXIST, .LOOP, .NAMETOOLONG => return,
+            .NOENT, .ACCES, .NOTDIR, .ISDIR, .EXIST, .LOOP, .NAMETOOLONG, .INVAL, .ILSEQ, .BADMSG => return,
             .NOSPC, .DQUOT, .FBIG, .ROFS => if (disk.kind != .other or disk.read_only) return,
-            .PERM => if (len == 0) return,
+            .PERM => if (disk.kind != .other or len == 0) return,
             else => {},
         }
         self.refusedText(path, len, before);
@@ -429,7 +430,7 @@ const CrossCopy = struct {
         self.unproven = true;
         self.fail_len = 0;
         var buf: [64]u8 = undefined;
-        self.fail("The disk refused a write, so the originals were kept.{s} Check the disk and the copies, then delete the originals yourself.", .{
+        self.fail("The disk refused a write, so the originals were kept.{s} Unmount that disk and mount it again, on the computer it is in (a stick: take it out and put it back), before you check the copies: until then they can look right without being there. Then delete the originals yourself.", .{
             if (moved == 0) "" else std.fmt.bufPrint(&buf, " {d} file{s} had been moved before that.", .{ moved, if (moved == 1) "" else "s" }) catch "",
         });
         return self.emitFailure();

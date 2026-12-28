@@ -5,10 +5,12 @@
 #           one page: this waits until none of it is being written, and it is who writes)
 #   hide    whoever reads the file sees what was refused, as with a server that has it in its own memory. `stat -f`
 #           shows as free inodes how many files the disk does not have like that.
+#   wait    whoever reads a file of more than one page waits until this is over, and argv[2].waits is there
 #   names   only the sync of a folder is refused, with `sync` only that of a file
+# It refuses some names, as FAT or a folder that may not be changed does: see `unwanted`.
 # With a third argument it takes them at once, and has one time for the text of a file and the last change, like FAT.
 # Speaks the protocol of <linux/fuse.h> itself, since no library for it can be counted on.
-import ctypes, errno, os, stat, struct, sys
+import ctypes, errno, os, stat, struct, sys, time
 
 point, bad = sys.argv[1:3]
 late = 1 << 16 if len(sys.argv) == 3 else 0
@@ -61,7 +63,13 @@ def child(n, name):
     return n.below[name]
 
 
+unwanted = {b":": errno.EINVAL, b"?": errno.EILSEQ, b"*": errno.EBADMSG, b"!": errno.EPERM}
+
+
 def make(parent, name, mode, target=b""):
+    for letter, why in unwanted.items():
+        if letter in name:
+            raise OSError(why, "")
     if name in parent.below:
         raise OSError(errno.EEXIST, "")
     parent.below[name] = Node(mode, target)
@@ -107,7 +115,7 @@ def setattr(n, b):
 
 def write(n, b):
     _, at, size = struct.unpack_from("<QQI", b)
-    refused = how() not in ("", "names")
+    refused = how() in ("refuse", "forget", "hide", "sync")
     if refused:
         with open(bad + ".refused", "a") as f:
             f.write("%d\n" % n.ino)
@@ -130,6 +138,9 @@ def sync(n, b):
 
 def read(n, b):
     _, at, size = struct.unpack_from("<QQI", b)
+    while how() == "wait" and len(n.data) > 4096:
+        open(bad + ".waits", "w").close()
+        time.sleep(0.01)
     return bytes(n.data[at : at + size])
 
 
