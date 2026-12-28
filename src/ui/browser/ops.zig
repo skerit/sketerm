@@ -132,7 +132,7 @@ pub const PasteRun = struct {
     }
 };
 
-fn newBatchId() u64 {
+pub fn newBatchId() u64 {
     var raw: [8]u8 = undefined;
     if (c.getentropy(&raw, raw.len) == 0) {
         const id = std.mem.readInt(u64, &raw, .little);

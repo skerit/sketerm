@@ -265,6 +265,11 @@ pub const Flag = enum {
     /// the disk what may be in memory only. Absent = every change is synced
     /// by itself, and a file by `fsync`.
     fs_settle,
+    /// `extract` with the pattern `fsjob.ONE_FOLDER` ends as one new folder in
+    /// `to`, which `path` of its `done` names, and replaces nothing. Absent =
+    /// the archive goes into `to` as it is, over what is there: a client that
+    /// wants a folder names a new one.
+    extract_one_folder,
 };
 
 /// One bool per flag, keyed by wire name; the parsed form on the

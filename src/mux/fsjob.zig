@@ -114,6 +114,11 @@ const PROGRESS_FILE_MS: i64 = 150;
 /// the identifying part; the head is the job's own root anyway.
 const CURRENT_FILE_MAX: usize = 512;
 
+/// The `pattern` of an extract that ends as one new folder in `dst`, whatever
+/// is in the archive, and replaces nothing. It is in the job's record, so a
+/// job that starts again does the same.
+pub const ONE_FOLDER = "one_folder";
+
 pub const Spec = struct {
     op: []const u8 = "",
     src: []const u8 = "",

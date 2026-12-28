@@ -336,6 +336,7 @@ comptime {
     _ = @import("ui/browser/views.zig");
     _ = @import("ui/browser/selection.zig");
     _ = @import("ui/browser/conflict.zig");
+    _ = @import("ui/browser/extract.zig");
     _ = @import("ui/browser/opbatch.zig");
     _ = @import("ui/browser/transfer_test.zig");
     _ = @import("ui/browser/templates.zig");

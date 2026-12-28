@@ -13,6 +13,7 @@ const HostConn = types.HostConn;
 
 pub const Verb = enum {
     deleted,
+    extracted,
     moved,
     renamed,
     trashed,
@@ -189,7 +190,8 @@ fn settle(self: *BrowserView, i: usize, outcome: Outcome) void {
     defer entry.free(self.allocator);
     const tally = entry.tally;
     switch (outcome) {
-        .done => nav.follow(entry.hc.host, entry.path, entry.to),
+        // An archive that was extracted is still there.
+        .done => if (tally.verb != .extracted) nav.follow(entry.hc.host, entry.path, entry.to),
         .open => {},
         .failed => |reason| tally.fail(std.fs.path.basename(entry.path), reason),
     }

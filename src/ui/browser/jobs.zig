@@ -1889,14 +1889,15 @@ pub fn anyRunning(self: *BrowserView) bool {
 /// the tabs showing that folder. A cross-host copy's row belongs to
 /// the COORDINATOR, so the destination host comes from its retry
 /// record, never from `row.hc`. The batch id groups the members of
-/// one paste so they accumulate instead of replacing each other.
-fn selectJobDestination(self: *BrowserView, row: *JobRow) void {
+/// one paste so they accumulate instead of replacing each other. `made` is
+/// what a job that names its result itself (an extract) says it is.
+fn selectJobDestination(self: *BrowserView, row: *JobRow, made: []const u8) void {
     const batch = if (row.batch_id != 0) row.batch_id else row.job;
     if (row.retry) |retry| {
         self.queueSelectOnHost(retry.dst_hc, retry.dst_path, batch);
         return;
     }
-    const dst = row.paths.dstFull() orelse return;
+    const dst = if (row.op == .other and made.len > 0) made else row.paths.dstFull() orelse return;
     self.queueSelectOnHost(row.hc, dst, batch);
 }
 
@@ -2006,7 +2007,7 @@ pub fn onJobEvent(self: *BrowserView, hc: *HostConn, payload: []const u8) void {
             row.setMessage(e.text);
             self.setStatusFmt("done: {s}, but {s}", .{ row.label, e.text });
         } else self.setStatusFmt("done: {s}", .{row.label});
-        if (row.select_dst) selectJobDestination(self, row);
+        if (row.select_dst) selectJobDestination(self, row, e.path);
         if (row.undo_op) |u| {
             row.undo_op = null;
             self.pushUndo(u);
@@ -2156,6 +2157,7 @@ pub fn onJobEvent(self: *BrowserView, hc: *HostConn, payload: []const u8) void {
 pub const CopyMode = struct {
     conflict: []const u8 = "",
     dir_mode: []const u8 = "",
+    pattern: []const u8 = "",
     no_replace: bool = false,
     batch_id: u64 = 0,
     batch_total: usize = 0,
@@ -2207,6 +2209,7 @@ pub fn startDaemonJobUndo(self: *BrowserView, hc: *HostConn, comptime op: []cons
         .@"resume" = false,
         .conflict = mode.conflict,
         .dir_mode = mode.dir_mode,
+        .pattern = mode.pattern,
         .no_replace = mode.no_replace,
         .verify = self.verifyCopies(),
     })) {

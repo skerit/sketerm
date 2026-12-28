@@ -1420,8 +1420,7 @@ pub fn onMenuExtractMember(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void
 pub fn onMenuExtractHere(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(MenuCtx, user);
     const path = ctx.path orelse return menuDone(ctx);
-    const parent = std.fs.path.dirname(path) orelse "/";
-    ctx.view.startDaemonJob(ctx.tab.hc, "extract", path, parent, "extract archive");
+    @import("extract.zig").extractHere(ctx.view, ctx.tab, &.{path});
     menuDone(ctx);
 }
 

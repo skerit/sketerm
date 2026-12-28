@@ -476,6 +476,11 @@ Gotchas that bite:
 - **A folder that was renamed, moved or thrown away takes its tabs along** (`nav.follow`, called by
   `opbatch` when a request of any verb succeeded, and by undo and redo of a rename), in every
   window. Give `opbatch.track` the new path of a new verb that has one.
+- **Extract Here makes one new folder for each archive and replaces nothing** (`extract.zig`). The
+  computer that has the archive decides what that folder is, after extracting
+  (`mux/jobs/archive.zig` `runExtractFolder`, pattern `fsjob.ONE_FOLDER`): the archive's own single
+  folder, else one named after it. `path` of the `done` event names it. The tools' `file_extract`
+  sends no pattern and extracts into the folder it is given, over what is there.
 - **A tile gets the keyboard through `render.focusTile`.** GtkFlowBox (4.24) has a cursor of its own
   that a plain grab leaves behind and that goes on pointing at a tile that was taken out: the next
   arrow key read freed memory and crashed. `settleGridCursor` puts it right before GTK answers such

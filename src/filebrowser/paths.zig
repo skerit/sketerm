@@ -187,6 +187,23 @@ pub fn isArchivePath(path: []const u8) bool {
     return false;
 }
 
+/// The folder an archive called `name` is extracted into: `name` without what says that it is one.
+pub fn archiveStem(name: []const u8) []const u8 {
+    const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return name;
+    const stem = name[0..dot];
+    if (stem.len > 4 and std.ascii.endsWithIgnoreCase(stem, ".tar")) return stem[0 .. stem.len - 4];
+    return if (stem.len > 0) stem else name;
+}
+
+test "archiveStem leaves out the whole ending" {
+    const t = std.testing;
+    for ([_][]const u8{ "photos.zip", "photos.tar.gz", "photos.TAR.XZ", "photos.tgz", "photos.tar", "photos" }) |name|
+        try t.expectEqualStrings("photos", archiveStem(name));
+    try t.expectEqualStrings("v1.2", archiveStem("v1.2.7z"));
+    try t.expectEqualStrings(".zip", archiveStem(".zip"));
+    try t.expectEqualStrings(".tar", archiveStem(".tar.gz"));
+}
+
 /// Decode %XX escapes (freedesktop .trashinfo Path values).
 pub fn urlUnescape(s: []const u8, buf: []u8) ?[]const u8 {
     var out: usize = 0;
