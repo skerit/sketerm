@@ -1879,7 +1879,7 @@ pub const Store = struct {
             known = for (b.items.items) |s| {
                 if (s.item.kind == .message and std.mem.eql(u8, s.item.id, id)) break s.item.sentId();
                 // The notice that a message expired is acked under its id.
-            } else if (b.lists(id)) return else id;
+            } else if (by != null and b.lists(id)) return else id;
         }
         for (0..self.ledger.len()) |i| {
             const e = self.ledger.at(i);

@@ -1646,3 +1646,31 @@ test "no false answer with sessions that move, are opened twice, are older or st
         return e;
     };
 }
+
+test "shown while no daemon was reached, long after its mailbox let it go: not called retracted" {
+    for ([_]bool{ false, true }) |opened_again| {
+        var w = World.init();
+        defer w.deinit();
+        const s = try w.side(false);
+        const from = try s.up("p-a");
+        const to = try s.up("p-b");
+        const id = try from.send("p-b", "one");
+        try w.settle();
+        // Its server holds it (the session polls) until its mailbox lets it go for good.
+        for (0..9) |_| try w.pass(24 * HOUR);
+        to.lose();
+        try to.turn();
+        to.end();
+        // Both the list and a session that is opened again read the server's note first.
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        if (opened_again) {
+            _ = try s.up("p-b");
+            try w.settle();
+        } else _ = try s.waiting(arena.allocator(), USER);
+        try t.expect(w.fact(id).shown);
+        const r = try s.takeBack(id);
+        try t.expect(r.outcome != .retracted);
+        try w.check();
+    }
+}
