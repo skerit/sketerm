@@ -17,6 +17,7 @@ const daemon_mod = @import("mux/daemon.zig");
 const daemon_fsjobs = @import("mux/daemon_fsjobs.zig");
 const fsjob = @import("mux/fsjob.zig");
 const remotestream = @import("ui/remotestream.zig");
+const clock = @import("util/clock.zig");
 
 fn fail(comptime msg: []const u8) noreturn {
     std.debug.print("smoke-stream: FAIL: " ++ msg ++ "\n", .{});
@@ -58,17 +59,16 @@ fn readAllStream(allocator: std.mem.Allocator, stream: *c.GInputStream) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
-/// Spool files under /tmp (other sketerm instances may own some, so
-/// the check is before-vs-after, not zero).
-fn countSpools() usize {
-    var n: usize = 0;
-    const dp = c.opendir("/tmp") orelse fail("opendir /tmp");
-    defer _ = c.closedir(dp);
-    while (c.readdir(dp)) |ent| {
-        const name = std.mem.span(@as([*:0]const u8, @ptrCast(&ent.*.d_name)));
-        if (std.mem.startsWith(u8, name, ".sketerm-preview-") and std.mem.endsWith(u8, name, ".mp4")) n += 1;
-    }
-    return n;
+/// The spools of this rig's own streams, on a daemon of its own.
+var spools: [3][]const u8 = undefined;
+var n_spools: usize = 0;
+
+fn noteSpool(allocator: std.mem.Allocator, stream: *c.GInputStream) []const u8 {
+    const path = remotestream.spoolOf(stream);
+    if (path.len == 0 or fileSize(path) == 0) fail("a transcoded stream has no spool");
+    spools[n_spools] = allocator.dupe(u8, path) catch fail("oom");
+    n_spools += 1;
+    return spools[n_spools - 1];
 }
 
 fn fileSize(path: []const u8) u64 {
@@ -81,36 +81,6 @@ fn fileSize(path: []const u8) u64 {
 fn sleepMs(ms: i64) void {
     var ts: c.struct_timespec = .{ .tv_sec = @intCast(@divTrunc(ms, 1000)), .tv_nsec = @intCast(@rem(ms, 1000) * std.time.ns_per_ms) };
     _ = c.nanosleep(&ts, null);
-}
-
-/// The newest preview spool under /tmp once more than `before` exist
-/// (other sketerm instances may own older ones).
-fn spoolPath(allocator: std.mem.Allocator, before: usize) ?[]u8 {
-    var tries: usize = 0;
-    while (tries < 100) : (tries += 1) {
-        if (countSpools() > before) break;
-        sleepMs(50);
-    }
-    const dp = c.opendir("/tmp") orelse return null;
-    defer _ = c.closedir(dp);
-    var newest: ?[]u8 = null;
-    var newest_mtime: i64 = 0;
-    while (c.readdir(dp)) |ent| {
-        const name = std.mem.span(@as([*:0]const u8, @ptrCast(&ent.*.d_name)));
-        if (!std.mem.startsWith(u8, name, ".sketerm-preview-") or !std.mem.endsWith(u8, name, ".mp4")) continue;
-        var z: [4096:0]u8 = undefined;
-        const full = std.fmt.bufPrintSentinel(&z, "/tmp/{s}", .{name}, 0) catch continue;
-        var st: c.struct_stat = undefined;
-        if (c.stat(full.ptr, &st) != 0) continue;
-        const ts = if (@hasField(c.struct_stat, "st_mtim")) st.st_mtim else st.st_mtimespec;
-        const mtime: i64 = @as(i64, @intCast(ts.tv_sec)) * 1_000_000_000 + @as(i64, @intCast(ts.tv_nsec));
-        if (newest == null or mtime > newest_mtime) {
-            if (newest) |old| allocator.free(old);
-            newest = allocator.dupe(u8, full) catch return null;
-            newest_mtime = mtime;
-        }
-    }
-    return newest;
 }
 
 fn writeFile(path: [*:0]const u8, bytes: []const u8) void {
@@ -175,7 +145,6 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     const th = std.Thread.spawn(.{}, daemonMain, .{d}) catch fail("thread spawn");
     var host_buf: [200]u8 = undefined;
     const host = std.fmt.bufPrint(&host_buf, "sock:{s}", .{sock_path}) catch unreachable;
-    const spools_before = countSpools();
 
     // ── transcode mode: growing spool, push-mode contract ────────
     {
@@ -190,6 +159,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         c.g_error_free(err);
         const bytes = readAllStream(allocator, stream) catch fail("transcode read");
         defer allocator.free(bytes);
+        _ = noteSpool(allocator, stream);
         if (bytes.len < 1024) fail("transcode spool too small");
         if (!std.mem.eql(u8, bytes[4..8], "ftyp")) fail("spool is not an MP4");
         // Two-second keyframe cadence: a 3s clip yields fragments at 0
@@ -216,6 +186,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         defer c.g_object_unref(@ptrCast(seeked));
         const tail_bytes = readAllStream(allocator, seeked) catch fail("seeked read");
         defer allocator.free(tail_bytes);
+        _ = noteSpool(allocator, seeked);
         if (tail_bytes.len < 512 or tail_bytes.len >= full_len) fail("seeked encode is not shorter than the full one");
         if (!std.mem.eql(u8, tail_bytes[4..8], "ftyp")) fail("seeked spool is not an MP4");
         writeFile(spool_copy.ptr, tail_bytes);
@@ -289,8 +260,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         var head: [4096]u8 = undefined;
         var err: [*c]c.GError = null;
         if (c.g_input_stream_read(stream, &head, head.len, null, &err) <= 0) fail("throttled head read");
-        const spool = spoolPath(allocator, spools_before) orelse fail("cannot find the throttled spool");
-        defer allocator.free(spool);
+        const spool = noteSpool(allocator, stream);
         // Idle reader: the encoder runs past the lead and is stopped;
         // the spool then stops growing while the encode is far from done.
         var frozen = false;
@@ -313,14 +283,16 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
     // Dropping the streams closed their connections; the daemon must
     // have killed the ephemeral encode and removed its spool.
-    var tries: usize = 0;
-    var spools_left: usize = countSpools();
-    while (tries < 40 and spools_left > spools_before) : (tries += 1) {
-        var ts: c.struct_timespec = .{ .tv_sec = 0, .tv_nsec = 100 * std.time.ns_per_ms };
-        _ = c.nanosleep(&ts, null);
-        spools_left = countSpools();
+    if (n_spools != spools.len) fail("a stream was not looked at");
+    var spool_z: [4096:0]u8 = undefined;
+    for (spools) |spool| {
+        const start = clock.nowMs();
+        while (c.access((std.fmt.bufPrintSentinel(&spool_z, "{s}", .{spool}, 0) catch unreachable).ptr, c.F_OK) == 0) {
+            if (clock.nowMs() - start > 20_000) fail("spool file was not cleaned up after the client went away");
+            sleepMs(20);
+        }
+        allocator.free(spool);
     }
-    if (spools_left > spools_before) fail("spool file was not cleaned up after the client went away");
     std.debug.print("smoke-stream: PASS spool cleanup\n", .{});
 
     {

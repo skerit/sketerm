@@ -756,6 +756,12 @@ pub fn durationMs(stream: *c.GInputStream) u64 {
     return backend.duration_ms.load(.acquire);
 }
 
+/// The file on its host that a transcoded stream reads, "" for a direct one; for the thread reading it.
+pub fn spoolOf(stream: *c.GInputStream) []const u8 {
+    const backend = instanceOf(stream).backend orelse return "";
+    return backend.spool orelse "";
+}
+
 /// Whether a `.auto` stream's playback proved the link cannot carry the original; safe from any thread.
 pub fn wantsTranscode(stream: *c.GInputStream) bool {
     const backend = instanceOf(stream).backend orelse return false;
