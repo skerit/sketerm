@@ -803,6 +803,8 @@ const PARTS = [_]Part{
     } },
     .{ .name = "FILES_SELECTION", .own_windows = true, .stages = &.{
         stage(filesSelectionBugsStage, .{ .app, .rt, .wl }, "files selection: Select All, the narrowed mirror, a link's permissions and a folder dropped into itself all held"),
+        stage(filesHeldRowsStage, .{ .app, .rt, .wl }, "files held rows: while a name was typed, rows that scrolled in read the names of their own files"),
+        stage(filesHiddenSortStage, .{ .app, .rt, .wl }, "files hidden sort: rows whose sorted column went read the names of their own files"),
     } },
     .{ .name = "FILES_BYPASS", .own_windows = true, .stages = &.{
         stage(filesMountBypassStage, .{ .app, .rt, .wl }, "files bypass: a proven mount was browsed via its host, a mismatched one and an unreachable one stayed on the mount"),
@@ -11769,6 +11771,115 @@ fn filesSelectionBugsStage(allocator: std.mem.Allocator, app: *appdrive.App, rt:
     say("files selection: a folder pasted into itself was refused up front");
 
     if (!closeRenameFiles(app, child)) return "files selection: the Files window did not close cleanly";
+    return null;
+}
+
+/// A folder changes while a name is typed in one of its rows, so that its
+/// render waits: a row that scrolls in then still reads the name of the file it
+/// stands for, or Delete takes another one than the user reads.
+fn filesHeldRowsStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const u8, wl: [*:0]const u8) ?[]const u8 {
+    var buf: [4][600:0]u8 = undefined;
+    const dir = std.fmt.bufPrintSentinel(&buf[0], "{s}/fheld", .{rt}, 0) catch return "files held rows: path";
+    const many = std.fmt.bufPrintSentinel(&buf[1], "{s}/MANY", .{dir}, 0) catch return "files held rows: path";
+    const beside = std.fmt.bufPrintSentinel(&buf[2], "{s}/BESIDE.txt", .{dir}, 0) catch return "files held rows: path";
+    _ = c.mkdir(dir.ptr, 0o700);
+    _ = c.mkdir(many.ptr, 0o700);
+    if (!writeFile(beside, "x\n")) return "files held rows: seed";
+    // GTK keeps 200 rows for a list, few of them above the first on screen
+    // while the list stands near its top: those are the ones it binds late.
+    for (0..3000) |n| {
+        const file = std.fmt.bufPrintSentinel(&buf[3], "{s}/n{d:0>4}.txt", .{ many, n }, 0) catch return "files held rows: path";
+        if (!writeFile(file, "x\n")) return "files held rows: seed";
+        // As many that are not shown: a row's place is not that of its file.
+        const hidden = std.fmt.bufPrintSentinel(&buf[3], "{s}/.n{d:0>4}.txt", .{ many, n }, 0) catch return "files held rows: path";
+        if (!writeFile(hidden, "x\n")) return "files held rows: seed";
+    }
+
+    const child = launchRenameFiles(app, dir, "fheld", "", wl) orelse return "files held rows: the Files window never appeared";
+    defer if (renamefiles_pid > 0) reap(renamefiles_pid, c.SIGTERM, 3000);
+    const files = child.files;
+    if (!files.listed("BESIDE.txt", 40_000)) return "files held rows: the listing never rendered";
+    app.resizeWindow(child.win, 1100, 1400) catch return "files held rows: the taller window failed";
+    if (!openFilesRow(app, &child, "MANY") or !files.listed("n0020.txt", 20_000)) return "files held rows: MANY did not open";
+
+    const wheel = struct {
+        fn until(on: *appdrive.App, pane: FilesPane, steps: f64, name: []const u8, there: bool) bool {
+            for (0..60) |_| {
+                if (pane.listed(name, 0) == there) return true;
+                on.scroll(pane.win, 700, 500, 0, steps) catch return false;
+                pane.acted();
+            }
+            return false;
+        }
+    }.until;
+    if (!wheel(app, files, 1, "n0070.txt", true) or !wheel(app, files, 1, "n0060.txt", false)) return "files held rows: the wheel did not scroll";
+    app.typeText(child.win, "n0066") catch return "files held rows: type-ahead failed";
+    if (!files.selectedIs("n0066.txt", 10_000)) return "files held rows: n0066 was not selected";
+    app.pressKey(child.win, "Escape") catch return "files held rows: Escape failed";
+    files.acted();
+    app.pressKey(child.win, "F2") catch return "files held rows: F2 failed";
+    if (!files.renames("n0066.txt", 10_000)) return "files held rows: F2 opened no name";
+    app.typeText(child.win, "typed") catch return "files held rows: typing failed";
+    if (!files.renames("typed.txt", 10_000)) return "files held rows: the name was not typed";
+
+    const gone = std.fmt.bufPrintSentinel(&buf[3], "{s}/n0050.txt", .{many}, 0) catch return "files held rows: path";
+    if (c.unlink(gone.ptr) != 0) return "files held rows: unlink";
+    if (!files.renderWaits(15_000)) return "files held rows: a deleted file was no news, or the rename did not hold it";
+    const before = files.drawn() orelse return "files held rows: no report";
+    if (!wheel(app, files, -1, "n0034.txt", true)) return "files held rows: the wheel did not scroll back";
+    const after = files.drawn() orelse return "files held rows: no report";
+    if (!files.renames("typed.txt", 0) or !files.listed("n0050.txt", 0)) return "files held rows: the rename ended by itself";
+    if (!files.readsTrue()) {
+        viewerShot(allocator, app, child.win, "files-held-rows");
+        return "files held rows: a row that scrolled in reads the name of another file";
+    }
+    app.pressKey(child.win, "Escape") catch return "files held rows: Escape failed";
+    if (!files.rowGone("n0050.txt", 10_000)) return "files held rows: the news did not come after the rename";
+    if (!files.readsTrue()) return "files held rows: after the rename a row reads the name of another file";
+    say("files held rows: the rows that scrolled in read the names of their own files");
+    // One file went, so each is one off. A big folder takes seconds otherwise.
+    std.debug.print("smoke-e2e: files held rows: {d} rows drawn, their files looked for {d} entries off\n", .{ after.binds - before.binds, after.strayed - before.strayed });
+    if (after.strayed - before.strayed > after.binds - before.binds) return "files held rows: the file of a row is looked for far from where it is";
+
+    if (!closeRenameFiles(app, child)) return "files held rows: the Files window did not close cleanly";
+    return null;
+}
+
+/// The column that sorts the rows is hidden, which sorts them by name and
+/// draws every cell anew. The hidden file, the biggest and the first by name,
+/// shifts all others: a row must not read the file that is where its own was.
+fn filesHiddenSortStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const u8, wl: [*:0]const u8) ?[]const u8 {
+    var buf: [2][600:0]u8 = undefined;
+    const dir = std.fmt.bufPrintSentinel(&buf[0], "{s}/fsorted", .{rt}, 0) catch return "files hidden sort: path";
+    _ = c.mkdir(dir.ptr, 0o700);
+    for ([_][]const u8{ ".hidden.txt", "x1.txt", "x2.txt", "x3.txt", "x4.txt" }, [_][]const u8{ "aaaaaaaaa", "a", "aa", "aaa", "aaaa" }) |name, text| {
+        const file = std.fmt.bufPrintSentinel(&buf[1], "{s}/{s}", .{ dir, name }, 0) catch return "files hidden sort: path";
+        if (!writeFile(file, text)) return "files hidden sort: seed";
+    }
+    const child = launchRenameFiles(app, dir, "fsorted", "", wl) orelse return "files hidden sort: the Files window never appeared";
+    defer if (renamefiles_pid > 0) reap(renamefiles_pid, c.SIGTERM, 3000);
+    const files = child.files;
+    if (!files.listed("x4.txt", 40_000)) return "files hidden sort: the listing never rendered";
+    _ = app.waitVisualSettle(child.win, 120, 10_000, 0.1, null);
+
+    if (!clickOcrWord(allocator, app, child.win, "Size", 1, 10_000) or !files.sortedBy("size", 10_000)) {
+        viewerShot(allocator, app, child.win, "files-hidden-sort");
+        return "files hidden sort: a click on Size did not sort";
+    }
+    if (!clickOcrWord(allocator, app, child.win, "Size", 3, 10_000)) return "files hidden sort: the header lost its Size";
+    const picker = waitPopup(app, true, 15_000) orelse return "files hidden sort: no list of columns";
+    _ = app.waitVisualSettle(picker, 120, 8_000, 0.1, null);
+    if (!clickOcrWordScaled(allocator, app, picker, "Size", 1, 10_000) or !files.sortedBy("name", 10_000)) {
+        viewerShot(allocator, app, picker, "files-hidden-sort");
+        return "files hidden sort: Size could not be hidden";
+    }
+    if (!files.readsTrue()) {
+        viewerShot(allocator, app, child.win, "files-hidden-sort");
+        return "files hidden sort: a row reads the name of another file";
+    }
+    app.pressKey(null, "Escape") catch return "files hidden sort: Escape failed";
+    if (waitPopup(app, false, 10_000) == null) return "files hidden sort: the list of columns stayed";
+    if (!closeRenameFiles(app, child)) return "files hidden sort: the Files window did not close cleanly";
     return null;
 }
 

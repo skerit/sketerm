@@ -6,10 +6,9 @@
 //!
 //! The model is a flat GListStore of FbItem GObjects rebuilt by
 //! renderList (grouping, tree expansion and filtering resolve into
-//! the item list, same as the old row walk). Items borrow their
-//! `*Entry`/`*Dir` from the tab's directories; mutation paths fence
-//! them off before changing that storage, and anything that outlives
-//! a render must copy `path`/`is_dir` out (they are owned copies).
+//! the item list, same as the old row walk). Items own all
+//! they hold: a row names its file by path, and a cell that is bound
+//! asks the tab's directories for the entry of it (`listedRow`).
 //!
 //! Cells are recycled: factories build the widget tree once (setup)
 //! and re-point it per item (bind). Every cell root carries qdata
@@ -58,9 +57,9 @@ pub const ItemData = struct {
     kind: enum { entry, group },
     /// Full path (owned). Empty for group headers.
     path: []u8 = &.{},
-    /// Borrowed from the tab's Dir set; valid until the next splice.
-    dir: ?*Dir = null,
-    entry: ?*Entry = null,
+    /// Where the listing has its entry, as a guess: news and another order
+    /// move it before the next render. `GONE` when it has none any more.
+    at: usize = 0,
     depth: u16 = 0,
     is_dir: bool = false,
     /// Zebra parity by ENTRY index (group headers reset it), so the
@@ -70,6 +69,8 @@ pub const ItemData = struct {
     group_label: [96:0]u8 = undefined,
     group_count: usize = 0,
 };
+
+const GONE = std.math.maxInt(usize);
 
 const FbItem = extern struct {
     parent: c.GObject,
@@ -143,29 +144,6 @@ pub fn itemDataAt(tab: *BTab, pos: c.guint) ?*ItemData {
     return itemPayload(obj);
 }
 
-/// Fence recycled cells off before their borrowed Dir/Entry storage
-/// changes.
-///
-/// Idempotent between renders: the sweep is O(model) in GObject ref
-/// traffic and a streamed listing calls this once per event, so
-/// `BTab.backing_fence` collapses a whole stream into one sweep. Every
-/// caller relies on that latch rather than a local flag of its own.
-/// `name_cells` is left alone: its keys are the bound ITEMS' own paths
-/// (a bound cell holds its item), and a partial splice keeps those rows
-/// bound, so clearing it here lost every kept row until it was rebound.
-pub fn invalidateBackingRefs(tab: *BTab) void {
-    // The model must not be read past the widget teardown fence.
-    if (tab.view.widgets_dead) return;
-    if (!tab.backing_fence.needsSweep()) return;
-    const n = itemCount(tab);
-    var i: c.guint = 0;
-    while (i < n) : (i += 1) {
-        const d = itemDataAt(tab, i) orelse continue;
-        d.dir = null;
-        d.entry = null;
-    }
-}
-
 /// Position of the entry item whose path equals `path`.
 pub fn positionForPath(tab: *BTab, path: []const u8) ?c.guint {
     const n = itemCount(tab);
@@ -195,23 +173,20 @@ pub const RowRefresh = union(enum) {
 /// conditions at a call site is how the fourth one gets missed.
 /// The two cheap guards answer first: the scan below is O(model) and
 /// must not run for a decision that does not depend on it.
-pub fn rowRefreshFor(self: *BrowserView, tab: *BTab, e: *Entry) RowRefresh {
+pub fn rowRefreshFor(self: *BrowserView, tab: *BTab, dir: *Dir, at: usize) RowRefresh {
     // Nothing renders again, and the model must not be read past the
     // widget teardown fence.
     if (self.widgets_dead) return .absent;
     // The icons view renders from the entries, not from this model, and
-    // a full rebuild is already on its way: both leave a held row
-    // exactly as it is. Reported as `stale` without looking for the row
+    // a full rebuild is already on its way, or waits for a rename: all
+    // leave a held row exactly as it is. Reported as `stale` without looking for the row
     // -- naming an absent path as changed costs a lookup miss at the
     // next splice, while missing a held one shows a stale cell.
     if (tab.view_mode == .icons or self.listing_render_src != 0) return .stale;
-    const n = itemCount(tab);
-    var pos: c.guint = 0;
-    while (pos < n) : (pos += 1) {
-        const d = itemDataAt(tab, pos) orelse continue;
-        if (d.kind == .entry and d.entry == e) return .{ .resplices = pos };
-    }
-    return .absent;
+    if (@import("ops.zig").renameHoldsRender(self, tab)) return .stale;
+    var buf: [4096]u8 = undefined;
+    const path = dir.fullPath(dir.entries.items[at], &buf) orelse return .absent;
+    return .{ .resplices = positionForPath(tab, path) orelse return .absent };
 }
 
 /// Rebind ONE live row after an in-place entry update (the async
@@ -220,7 +195,7 @@ pub fn rowRefreshFor(self: *BrowserView, tab: *BTab, e: *Entry) RowRefresh {
 /// hover, selection and scroll untouched, which a full renderList
 /// cannot promise. `pos` is `rowRefreshFor`'s `resplices` position:
 /// only a row it named may be spliced.
-pub fn refreshEntryRow(self: *BrowserView, tab: *BTab, pos: c.guint, dir: *Dir, e: *Entry) void {
+pub fn refreshEntryRow(self: *BrowserView, tab: *BTab, pos: c.guint, dir: *Dir, at: usize) void {
     const old = itemDataAt(tab, pos) orelse return;
     const d = self.allocator.create(ItemData) catch return;
     d.* = .{
@@ -231,10 +206,9 @@ pub fn refreshEntryRow(self: *BrowserView, tab: *BTab, pos: c.guint, dir: *Dir, 
             self.allocator.destroy(d);
             return;
         },
-        .dir = dir,
-        .entry = e,
+        .at = at,
         .depth = old.depth,
-        .is_dir = e.tdir,
+        .is_dir = dir.entries.items[at].tdir,
         .alt = old.alt,
     };
     const obj = newItem(d) orelse {
@@ -251,9 +225,6 @@ pub fn refreshEntryRow(self: *BrowserView, tab: *BTab, pos: c.guint, dir: *Dir, 
     var items = [_]?*anyopaque{@ptrCast(obj)};
     c.g_list_store_splice(tab.store, pos, 1, &items, 1);
     c.g_object_unref(@as(?*anyopaque, @ptrCast(obj)));
-    // This row now borrows live storage again, so the fence has to be
-    // re-armed even though no full render ran.
-    tab.backing_fence.rebound();
     if (was_selected) _ = c.gtk_selection_model_select_item(selModel(tab), pos, 0);
     if (focus_keep) |*k| k.restore(tab);
 }
@@ -1017,6 +988,8 @@ pub const RowGeometry = struct {
     /// The version-control mark beside the name and its tooltip; "" without one.
     git: []const u8 = "",
     git_tip: []const u8 = "",
+    /// The name on screen, which has to be the last part of `path`.
+    reads: []const u8 = "",
 };
 
 /// Centres of the controls around the rows, for a rig that points at
@@ -1063,6 +1036,8 @@ pub const RowsReport = struct {
     /// Visible rows the path -> name-cell map does not lead back to (a
     /// thumbnail or inline rename aimed at them would miss).
     unmapped: u32 = 0,
+    /// `BTab.strayed`.
+    strayed: u64 = 0,
     /// Listing renders so far and the last one's cost (`BTab.render_*`).
     renders: u64 = 0,
     render_us: u64 = 0,
@@ -1076,6 +1051,12 @@ pub const RowsReport = struct {
     window_row: bool = false,
     /// The headline that stands in the place of the rows when there are none.
     instead: []const u8 = "",
+    /// What is typed as the new name in a row, "" without a rename, and
+    /// whether a render waits for its end.
+    renaming: []const u8 = "",
+    render_waits: bool = false,
+    /// The fixed column that sorts the rows.
+    sort: []const u8 = "",
     controls: Controls,
     selected: []const []u8,
     rows: []RowGeometry,
@@ -1095,6 +1076,7 @@ pub fn rowsReport(tab: *BTab, out: []RowGeometry) RowsReport {
         .focus = -1,
         .focus_path = "",
         .binds = tab.name_binds,
+        .strayed = tab.strayed,
         .renders = tab.render_count,
         .render_us = tab.render_ns / 1000,
         .sort_us = tab.render_sort_ns / 1000,
@@ -1112,6 +1094,11 @@ pub fn rowsReport(tab: *BTab, out: []RowGeometry) RowsReport {
     rep.folder_row = c.gtk_notebook_get_show_tabs(tab.view.notebook) != 0;
     if (tab.view.ownerWindow()) |win| rep.window_row = c.gtk_widget_get_visible(win.tab_bar) != 0;
     if (c.gtk_widget_get_visible(tab.empty_box) != 0) rep.instead = std.mem.span(c.gtk_label_get_text(tab.empty_title));
+    rep.render_waits = tab.view.render_after_rename;
+    rep.sort = @tagName(tab.sort_key);
+    if (tab.view.inline_rename) |edit| if (edit.tab == tab) {
+        rep.renaming = std.mem.span(c.gtk_editable_get_text(@ptrCast(edit.text)));
+    };
     if (focusedItem(tab)) |f| {
         rep.focus = f.pos;
         rep.focus_path = f.data.path;
@@ -1151,6 +1138,7 @@ pub fn rowsReport(tab: *BTab, out: []RowGeometry) RowsReport {
             .expanded = tab.subdirByPath(d.path) != null,
             .y = sy + cy,
             .alt = c.gtk_widget_has_css_class(r, "sketerm-fb-alt") != 0,
+            .reads = std.mem.span(c.gtk_label_get_text(@ptrCast(nc.label))),
         };
         var eb: c.graphene_rect_t = undefined;
         if (c.gtk_widget_get_visible(nc.expander) != 0 and c.gtk_widget_compute_bounds(nc.expander, nat, &eb) != 0) {
@@ -1210,7 +1198,7 @@ fn iconRows(tab: *BTab, out: []RowGeometry) []RowGeometry {
         const name = winlayout.surfaceBox(label) orelse continue;
         const y = name.origin.y + name.size.height / 2;
         if (y < view.origin.y or y > view.origin.y + view.size.height) continue;
-        out[n] = .{ .path = ctx.path, .pos = @intCast(i), .y = y, .label_x = name.origin.x + name.size.width / 2, .name = name };
+        out[n] = .{ .path = ctx.path, .pos = @intCast(i), .y = y, .label_x = name.origin.x + name.size.width / 2, .name = name, .reads = std.mem.span(c.gtk_label_get_text(@ptrCast(label))) };
         n += 1;
     }
     return out[0..n];
@@ -1529,6 +1517,38 @@ fn onDragPrepare(_: *c.GtkDragSource, _: f64, _: f64, user: ?*anyopaque) callcon
     return dnd.provider(d.tab, d.path);
 }
 
+const ListedRow = struct { dir: *Dir, entry: *Entry };
+
+/// What the listing says of the file of `d`, null when it is gone.
+///
+/// Asked each time a cell is bound, and never kept: GTK binds rows whenever it
+/// likes, also between news of the folder or another order of it and the render
+/// that follows. A row that kept the entry then showed one file and acted on
+/// another, for good, as the render finds nothing changed about it.
+fn listedRow(d: *ItemData) ?ListedRow {
+    if (d.at == GONE) return null;
+    const root = [_]*Dir{d.tab.root};
+    for (if (d.depth == 0) &root else d.tab.subdirs.items) |dir| {
+        const at = dir.indexOfPath(d.path, d.at) orelse continue;
+        d.tab.strayed +%= @max(at, d.at) - @min(at, d.at);
+        d.at = at;
+        return .{ .dir = dir, .entry = &dir.entries.items[at] };
+    }
+    // Should it come back, its row has to be drawn anew: this one is empty.
+    d.at = GONE;
+    d.tab.noteChangedFull(d.path);
+    return null;
+}
+
+/// The row of a file that is gone, until the next render takes it away: its
+/// own name, and nothing of the file the cell showed before.
+fn showGone(nc: *const NameCell, d: *const ItemData) void {
+    for ([_]*c.GtkWidget{ nc.expander, nc.icon, nc.emblem, nc.git, nc.tag }) |w| c.gtk_widget_set_visible(w, 0);
+    c.gtk_widget_set_visible(nc.spacer, 1);
+    var name: [512:0]u8 = undefined;
+    c.gtk_label_set_text(@ptrCast(nc.label), copyZN(&name, std.fs.path.basename(d.path)));
+}
+
 fn onNameBind(_: *c.GtkSignalListItemFactory, obj: *c.GObject, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(ColCtx, user);
     const cell: *c.GtkColumnViewCell = @ptrCast(@alignCast(obj));
@@ -1568,12 +1588,13 @@ fn onNameBind(_: *c.GtkSignalListItemFactory, obj: *c.GObject, user: ?*anyopaque
     }
     c.gtk_widget_remove_css_class(nc.label, "heading");
 
-    const e = d.entry orelse return;
-    const dir = d.dir orelse return;
     const step = tab.vs.step();
     c.gtk_widget_set_margin_start(root, @intCast(@as(u32, d.depth) * 18));
     c.gtk_widget_set_margin_top(root, step.row_pad);
     c.gtk_widget_set_margin_bottom(root, step.row_pad);
+    const row = listedRow(d) orelse return showGone(nc, d);
+    const e = row.entry;
+    const dir = row.dir;
 
     // Expander vs stand-in spacer.
     const can_expand = e.tdir and !dir.flat;
@@ -1803,8 +1824,9 @@ fn onCellBind(_: *c.GtkSignalListItemFactory, obj: *c.GObject, user: ?*anyopaque
         c.gtk_label_set_text(@ptrCast(label), "");
         return;
     }
-    const e = d.entry orelse return;
-    const dir = d.dir orelse return;
+    const row = listedRow(d) orelse return c.gtk_label_set_text(@ptrCast(label), "");
+    const e = row.entry;
+    const dir = row.dir;
     var buf: [256:0]u8 = undefined;
     switch (ctx.ref) {
         .fixed => |col| {
@@ -1993,11 +2015,7 @@ pub fn renderList(self: *BrowserView, tab: *BTab) void {
             if (!reusableItem(tab, od, &new_rows[new_n - 1 - suffix])) break;
         }
     }
-    // Reused rows keep their item, but the item's borrowed pointers
-    // must be re-aimed at the fresh (possibly reallocated) entry
-    // storage — delta application nulled them via
-    // invalidateBackingRefs, and leaving them null breaks every later
-    // interaction with those rows.
+    // Reused rows keep their item, but their entries may stand elsewhere now.
     const parity_moved = rebindReused(tab, new_rows, prefix, suffix, old_n, new_n);
     // The cursor's row is about to be replaced or removed.
     const focus_keep: ?FocusKeep = if (navigated) null else FocusKeep.capture(tab, prefix, old_n - suffix);
@@ -2027,10 +2045,6 @@ pub fn renderList(self: *BrowserView, tab: *BTab) void {
         if (it) |o| c.g_object_unref(@as(?*anyopaque, o));
     }
     tab.clearChanged();
-    // Every row is freshly bound now -- the spliced window carries new
-    // items, and `rebindReused` re-aimed the ones that were kept -- so
-    // the next mutation of the entry storage owes another sweep.
-    tab.backing_fence.rebound();
 
     // Restore the path selection onto the new items.
     syncSelectionFromPaths(tab);
@@ -2057,7 +2071,6 @@ pub fn syncSelectionFromPaths(tab: *BTab) void {
     setSelection(tab, want);
 }
 
-/// Only owned row fields: the old borrowed entry/dir may already be fenced off.
 fn sameStructuralItem(od: *const ItemData, nd: *const ItemData) bool {
     if (od.kind != nd.kind) return false;
     if (od.kind == .group) return od.group_id == nd.group_id;
@@ -2149,7 +2162,6 @@ test "visual render boundary commits structural changes but keeps content refres
     try view.tabs.append(a, &tab);
     const Change = enum { content, count, insert, reorder, delete_before, delete_anchor, empty, group, gone };
     for (std.enums.values(Change)) |change| {
-        invalidateBackingRefs(&tab);
         for (root.entries.items) |*e| e.deinit(a);
         root.entries.clearRetainingCapacity();
         for ([_][]const u8{ "A", "B", "C" }) |name|
@@ -2163,7 +2175,6 @@ test "visual render boundary commits structural changes but keeps content refres
         tab.sel.anchor = 1;
         syncSelectionFromPaths(&tab);
 
-        if (change != .count) invalidateBackingRefs(&tab);
         switch (change) {
             .content => {
                 root.entries.items[1].size += 1;
@@ -2171,7 +2182,7 @@ test "visual render boundary commits structural changes but keeps content refres
             },
             .count => {
                 root.entries.items[1].children = 5;
-                refreshEntryRow(&view, &tab, 1, &root, &root.entries.items[1]);
+                refreshEntryRow(&view, &tab, 1, &root, 1);
                 try t.expectEqual(@as(?c_int, 1), tab.sel.anchor);
             },
             .insert => try root.entries.insert(a, 1, try types.testEntry(a, "AA", null)),
@@ -2204,8 +2215,8 @@ test "visual render boundary commits structural changes but keeps content refres
     }
 }
 
-/// Re-aim reused rows' borrowed Dir/Entry pointers and zebra parity at
-/// what the matching new items carry.
+/// Give reused rows the zebra parity, and the place of the entry, that the
+/// matching new items carry.
 /// @return whether any reused row's parity changed.
 fn rebindReused(tab: *BTab, new_rows: []const ItemData, prefix: c.guint, suffix: c.guint, old_n: c.guint, new_n: c.guint) bool {
     var moved = false;
@@ -2215,8 +2226,7 @@ fn rebindReused(tab: *BTab, new_rows: []const ItemData, prefix: c.guint, suffix:
         const new_pos = if (i < prefix) i else new_n - 1 - (i - prefix);
         const od = itemDataAt(tab, old_pos) orelse continue;
         const nd = &new_rows[new_pos];
-        od.dir = nd.dir;
-        od.entry = nd.entry;
+        od.at = nd.at;
         if (od.alt != nd.alt) moved = true;
         od.alt = nd.alt;
     }
@@ -2251,20 +2261,20 @@ fn appendEntryItem(
     self: *BrowserView,
     tab: *BTab,
     dir: *Dir,
-    e: *Entry,
+    at: usize,
     depth: u32,
     alt: *bool,
     rows: *RowList,
 ) void {
     var full_buf: [4096]u8 = undefined;
-    const full = dir.fullPath(e.*, &full_buf) orelse return;
+    const e = dir.entries.items[at];
+    const full = dir.fullPath(e, &full_buf) orelse return;
     rows.list.append(rows.arena, .{
         .allocator = self.allocator,
         .tab = tab,
         .kind = .entry,
         .path = rows.arena.dupe(u8, full) catch return,
-        .dir = dir,
-        .entry = e,
+        .at = at,
         .depth = @intCast(@min(depth, 64)),
         .is_dir = e.tdir,
         .alt = alt.*,
@@ -2280,9 +2290,9 @@ fn buildDirItems(
     rows: *RowList,
     alt: *bool,
 ) void {
-    for (dir.entries.items) |*e| {
+    for (dir.entries.items, 0..) |*e, at| {
         if (!views.entryVisible(tab, e.*)) continue;
-        appendEntryItem(self, tab, dir, e, depth, alt, rows);
+        appendEntryItem(self, tab, dir, at, depth, alt, rows);
         if (!e.tdir) continue;
         var buf: [4096]u8 = undefined;
         const child = dir.fullPath(e.*, &buf) orelse continue;
@@ -2328,7 +2338,7 @@ fn buildGroupedItems(self: *BrowserView, tab: *BTab, rows: *RowList) void {
     var run: usize = 0;
     var last_id: ?u64 = null;
     var alt = false;
-    for (tab.root.entries.items) |*e| {
+    for (tab.root.entries.items, 0..) |*e, at| {
         if (!views.entryVisible(tab, e.*)) continue;
         const g = views.groupFor(tab, e.*, now_ms);
         if (last_id == null or last_id.? != g.id) {
@@ -2339,7 +2349,7 @@ fn buildGroupedItems(self: *BrowserView, tab: *BTab, rows: *RowList) void {
             alt = false;
         }
         if (views.groupCollapsed(tab, g.id)) continue;
-        appendEntryItem(self, tab, tab.root, e, 0, &alt, rows);
+        appendEntryItem(self, tab, tab.root, at, 0, &alt, rows);
         if (e.tdir) {
             var buf: [4096]u8 = undefined;
             if (dirChildLoaded(tab, tab.root, e.*, &buf)) |sub|

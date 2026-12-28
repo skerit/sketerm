@@ -660,12 +660,6 @@ pub fn upsertFlatMatch(self: *BrowserView, tab: *BTab, e: WireJobEv) void {
         a.free(kind);
         return;
     };
-    // Bound rows borrow pointers INTO `dir.entries` and the append can
-    // move that array, so fence the recycled cells off first -- the
-    // same ordering the structural delta path uses before an upsert.
-    // A live query streams one match per event: the fence latches, so
-    // the whole stream between two renders costs ONE model sweep.
-    colview.invalidateBackingRefs(tab);
     dir.entries.append(a, .{
         .name = name,
         .kind = kind,
@@ -694,11 +688,6 @@ pub fn removeFlatMatch(self: *BrowserView, tab: *BTab, path: []const u8) void {
             i += 1;
             continue;
         }
-        // The removal frees one entry and shifts every later one, so
-        // every bound row is about to describe the wrong entry. Only
-        // the first call since the last render sweeps, so an unmatch
-        // that names no row costs nothing.
-        colview.invalidateBackingRefs(tab);
         var entry = tab.root.entries.orderedRemove(i);
         entry.deinit(self.allocator);
     }
@@ -843,10 +832,6 @@ pub fn dupMaybeFinish(self: *BrowserView) void {
     rtab.root.flat = true;
     rtab.root.loaded = true;
     rtab.root.view_id = 0;
-    // Same fence as the streamed matches, before the group appends move
-    // the entry array. A tab this new has rendered nothing but an empty
-    // listing, so the sweep is normally a no-op.
-    colview.invalidateBackingRefs(rtab);
 
     var i: usize = 0;
     while (i < d.hashes.items.len) {

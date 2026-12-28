@@ -401,17 +401,26 @@ pub const Dir = struct {
     /// SYMLINK's destination, and matching on it would hand back the
     /// link when asked about the file it points at.
     pub fn findPath(self: *Dir, path: []const u8) ?*Entry {
-        if (self.isFlat()) {
-            for (self.entries.items) |*e| {
-                const t = e.target orelse continue;
-                if (std.mem.eql(u8, t, path)) return e;
-            }
-            return null;
+        return &self.entries.items[self.indexOfPath(path, 0) orelse return null];
+    }
+
+    /// Where `findPath` finds it. The entries around `near` are tried first,
+    /// for a caller with a good guess: a listing can hold 50000 of them.
+    pub fn indexOfPath(self: *const Dir, path: []const u8, near: usize) ?usize {
+        const flat = self.isFlat();
+        if (!flat and !std.mem.eql(u8, self.path, std.fs.path.dirname(path) orelse return null)) return null;
+        const wanted = if (flat) path else std.fs.path.basename(path);
+        const items = self.entries.items;
+        const from = @min(near, items.len -| 1);
+        for (0..items.len) |off| {
+            if (from + off < items.len and goesBy(&items[from + off], wanted, flat)) return from + off;
+            if (off <= from and goesBy(&items[from - off], wanted, flat)) return from - off;
         }
-        const parent = std.fs.path.dirname(path) orelse return null;
-        if (!std.mem.eql(u8, self.path, parent)) return null;
-        const i = self.find(std.fs.path.basename(path)) orelse return null;
-        return &self.entries.items[i];
+        return null;
+    }
+
+    fn goesBy(e: *const Entry, wanted: []const u8, flat: bool) bool {
+        return std.mem.eql(u8, if (flat) e.target orelse return false else e.name, wanted);
     }
 
     pub fn own(self: *Dir, we: WireEntry) ?Entry {
@@ -650,51 +659,6 @@ pub const Dir = struct {
     }
 };
 
-/// Whether every row of a tab's listing model has already had its
-/// borrowed Dir/Entry pointers nulled since the last time a render
-/// bound live ones.
-///
-/// The sweep that nulls them is O(model) in GObject ref traffic, and a
-/// streamed listing mutates once per event, so an unlatched fence is
-/// quadratic on the main thread for the length of the stream. The
-/// latch is safe only because exactly two places put live pointers
-/// back into the model (renderList's splice plus rebindReused, and
-/// refreshEntryRow's single-row resplice) and both report `rebound`.
-pub const BackingFence = struct {
-    fenced: bool = false,
-
-    /// Claim the sweep, or decline it because the rows are already inert.
-    pub fn needsSweep(self: *BackingFence) bool {
-        if (self.fenced) return false;
-        self.fenced = true;
-        return true;
-    }
-
-    /// Rows carry live borrowed pointers again, so the next mutation
-    /// of their backing storage has to sweep once more.
-    pub fn rebound(self: *BackingFence) void {
-        self.fenced = false;
-    }
-};
-
-test "the backing fence sweeps once per render cycle" {
-    var f: BackingFence = .{};
-    try std.testing.expect(f.needsSweep());
-    // Every further mutation before a render finds the rows inert.
-    try std.testing.expect(!f.needsSweep());
-    try std.testing.expect(!f.needsSweep());
-    // A render re-aimed the borrowed pointers: fence again.
-    f.rebound();
-    try std.testing.expect(f.needsSweep());
-    try std.testing.expect(!f.needsSweep());
-}
-
-test "a render with no mutation before it leaves the fence unclaimed" {
-    var f: BackingFence = .{};
-    f.rebound();
-    try std.testing.expect(f.needsSweep());
-}
-
 /// One internal browser tab.
 pub const BTab = struct {
     view: *BrowserView,
@@ -796,6 +760,9 @@ pub const BTab = struct {
     /// Name cells bound over the tab's life; read only by the
     /// `browser-rows` verification command (how much a render rebound).
     name_binds: u64 = 0,
+    /// How far entries stood from where the bound rows looked first, in
+    /// all; read only by `browser-rows` (what a bind costs in a big folder).
+    strayed: u64 = 0,
     /// Listing renders and what the last one cost, split into the sort
     /// and the list rebuild; read only by `browser-rows`.
     render_count: u64 = 0,
@@ -880,11 +847,6 @@ pub const BTab = struct {
     /// Overflow trades precision for correctness via `changed_all`.
     changed_paths: std.ArrayList([]u8) = .empty,
     changed_all: bool = false,
-    /// One home for "are this tab's rows already fenced off their
-    /// borrowed storage": every caller of `colview.invalidateBackingRefs`
-    /// goes through it instead of its own once-per-batch bool.
-    backing_fence: BackingFence = .{},
-
     pub fn subdirByPath(self: *BTab, path: []const u8) ?*Dir {
         for (self.subdirs.items) |d| {
             if (std.mem.eql(u8, d.path, path)) return d;
@@ -1726,6 +1688,24 @@ test "findPath resolves an ordinary child, and rejects a foreign parent" {
     try t.expect(dir.findPath("/other/two.txt") == null);
     try t.expect(dir.findPath("/data/missing.txt") == null);
     try t.expect(dir.findPath("relative") == null);
+}
+
+test "indexOfPath finds every entry from any guess" {
+    const t = std.testing;
+    const a = t.allocator;
+    var dir = Dir{ .allocator = a, .path = @constCast("/data"), .view_id = 1 };
+    defer freeTestDir(&dir);
+    try t.expect(dir.indexOfPath("/data/a", 3) == null);
+    const names = [_][]const u8{ "a", "b", "c", "d" };
+    for (names) |name| try dir.entries.append(a, try testEntry(a, name, null));
+    for (0..6) |near| {
+        for (names, 0..) |name, i| {
+            var buf: [16]u8 = undefined;
+            const path = try std.fmt.bufPrint(&buf, "/data/{s}", .{name});
+            try t.expectEqual(i, dir.indexOfPath(path, near));
+        }
+        try t.expect(dir.indexOfPath("/data/e", near) == null);
+    }
 }
 
 test "findPath resolves a FLAT row by its target, not by its parent" {

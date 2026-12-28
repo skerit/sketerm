@@ -1581,10 +1581,7 @@ pub const BrowserView = struct {
         self.watches.deinit(self.allocator);
         if (self.compare) |cmp| cmp.close();
         for (self.tabs.items) |t| @import("conn.zig").releaseTabOnLease(self, t);
-        for (self.tabs.items) |t| {
-            @import("colview.zig").invalidateBackingRefs(t);
-            t.deinit();
-        }
+        for (self.tabs.items) |t| t.deinit();
         self.tabs.deinit(self.allocator);
         for (self.pending.items) |p| {
             for (p.staged.items) |*e| e.deinit(self.allocator);

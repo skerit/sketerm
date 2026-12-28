@@ -196,7 +196,6 @@ pub fn newTab(self: *BrowserView, host: ?[]const u8, path: []const u8) ?*BTab {
                 break;
             }
         }
-        colview.invalidateBackingRefs(tab);
         tab.deinit();
         self.setStatus("cannot open a tab: out of memory");
         return null;
@@ -250,9 +249,7 @@ pub fn closeTab(self: *BrowserView, tab: *BTab) void {
     }
     // All of this must run while the page's widgets are still alive:
     // the tab's extra reference on the column view's sorter must not
-    // outlive the view (BTab.releaseSorter), and fencing the recycled
-    // cells reads the view's list model.
-    colview.invalidateBackingRefs(tab);
+    // outlive the view (BTab.releaseSorter).
     self.severTab(tab, .alone);
     @import("diskusage.zig").forget(tab);
     const page_idx = c.gtk_notebook_page_num(self.notebook, tab.page);
@@ -467,10 +464,6 @@ pub fn commitNavigation(self: *BrowserView, tab: *BTab, hc: *HostConn, candidate
     // The rows the visual range was anchored in are about to go.
     self.visualForget(tab);
     self.ta_len = 0;
-    // A column-set rebuild can bind recycled cells before renderList
-    // splices the new items. Fence those items off the old directory
-    // before any of its backing storage is released.
-    colview.invalidateBackingRefs(tab);
     tab.dropSubdirsUnder(tab.root.path);
     self.cancelPendingDir(tab.root);
     self.closeViewOf(tab.hc, tab.root);
@@ -556,7 +549,6 @@ pub fn toggleExpand(self: *BrowserView, tab: *BTab, dir_path: []const u8) void {
         // steps on from the folder and no verb acts on hidden rows.
         // Visible selected rows stay selected.
         const handed = tab.selected.collapseInto(self.allocator, dir_path);
-        colview.invalidateBackingRefs(tab);
         tab.dropSubdirsUnder(dir_path);
         self.renderTab(tab);
         colview.refreshExpander(tab, dir_path);

@@ -1471,7 +1471,6 @@ fn dispatchReply(self: *BrowserView, hc: *HostConn, rep: WireReply) error{Mutati
                 if (p.dir.own(we)) |e| p.staged.append(self.allocator, e) catch {};
             }
             if (!rep.more) {
-                colview.invalidateBackingRefs(p.tab);
                 noteSnapshotChanges(self, p.tab, p.dir, p.staged.items);
                 for (p.dir.entries.items) |*e| e.deinit(self.allocator);
                 p.dir.entries.deinit(self.allocator);
@@ -1500,10 +1499,7 @@ fn dispatchReply(self: *BrowserView, hc: *HostConn, rep: WireReply) error{Mutati
 
         // open_view (navigation, new tab, subdir expansion): STREAM.
         // Rows land on screen as each chunk arrives instead of the
-        // tab sitting at "Listing..." until the run ends. The fence
-        // comes FIRST: appending a chunk can move the entry array a
-        // bound row points into, exactly as the sort below reorders it.
-        colview.invalidateBackingRefs(p.tab);
+        // tab sitting at "Listing..." until the run ends.
         for (rep.entries) |we| {
             if (p.dir.own(we)) |e| p.dir.entries.append(self.allocator, e) catch {};
         }
@@ -1922,7 +1918,6 @@ pub fn onDelta(self: *BrowserView, hc: *HostConn, payload: []const u8) bool {
             } else {
                 // Expanded subdir vanished: its own delta already
                 // removed the entry from the parent; drop the view.
-                colview.invalidateBackingRefs(tab);
                 tab.dropSubdirsUnder(dir.path);
             }
             return true;
@@ -1949,10 +1944,9 @@ pub fn onDelta(self: *BrowserView, hc: *HostConn, payload: []const u8) bool {
                 const we = ch.entry orelse continue;
                 if (!structural) {
                     if (dir.countOnlyIndex(we)) |idx| {
-                        const e = &dir.entries.items[idx];
-                        e.children = we.children;
-                        switch (colview.rowRefreshFor(self, tab, e)) {
-                            .resplices => |pos| colview.refreshEntryRow(self, tab, pos, dir, e),
+                        dir.entries.items[idx].children = we.children;
+                        switch (colview.rowRefreshFor(self, tab, dir, idx)) {
+                            .resplices => |pos| colview.refreshEntryRow(self, tab, pos, dir, idx),
                             // The model keeps this row and its identity
                             // did not move, so the next splice would
                             // REUSE it with its stale "N items" unless
@@ -1969,14 +1963,10 @@ pub fn onDelta(self: *BrowserView, hc: *HostConn, payload: []const u8) bool {
                     }
                     structural = true;
                 }
-                // Self-latching (BTab.backing_fence), so no local
-                // once-per-batch flag of its own.
-                colview.invalidateBackingRefs(tab);
                 tab.noteChanged(dir, we.name);
                 dir.upsert(we);
             } else if (std.mem.eql(u8, ch.op, "del")) {
                 structural = true;
-                colview.invalidateBackingRefs(tab);
                 tab.noteChanged(dir, ch.name);
                 var path_buf: [4200]u8 = undefined;
                 if (std.fmt.bufPrint(&path_buf, "{s}/{s}", .{
@@ -2119,7 +2109,6 @@ pub fn mintViewId(self: *BrowserView) u32 {
 /// every file twice.
 pub fn resubscribeDir(self: *BrowserView, tab: *BTab, dir: *Dir) void {
     self.cancelPendingDir(dir);
-    colview.invalidateBackingRefs(tab);
     var full_buf: [4096]u8 = undefined;
     for (dir.entries.items) |*e| {
         if (std.fmt.bufPrint(&full_buf, "{s}/{s}", .{ dir.path, e.name })) |full| tab.noteChangedFull(full) else |_| {}

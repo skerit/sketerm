@@ -45,6 +45,7 @@ const Row = struct {
     /// The version-control mark, and what its tooltip says.
     git: []const u8 = "",
     git_tip: []const u8 = "",
+    reads: []const u8 = "",
 };
 
 const Listing = struct {
@@ -55,6 +56,11 @@ const Listing = struct {
     folders: usize = 0,
     folder: usize = 0,
     frame: i64 = 0,
+    renaming: []const u8 = "",
+    render_waits: bool = false,
+    sort: []const u8 = "",
+    binds: u64 = 0,
+    strayed: u64 = 0,
     controls: struct {
         info: ?Point = null,
         transfers: ?Point = null,
@@ -165,6 +171,55 @@ pub const FilesPane = struct {
                 return false;
             }
         }.done);
+    }
+
+    /// Wait until `text` stands in the row whose name is typed; "" for no such row.
+    pub fn renames(self: *const FilesPane, text: []const u8, timeout_ms: i64) bool {
+        return self.reaches(text, timeout_ms, struct {
+            fn done(listing: Listing, wanted: []const u8) bool {
+                return std.mem.eql(u8, listing.renaming, wanted);
+            }
+        }.done);
+    }
+
+    /// Wait until news of the folder waits for the end of a rename.
+    pub fn renderWaits(self: *const FilesPane, timeout_ms: i64) bool {
+        return self.reaches("", timeout_ms, struct {
+            fn done(listing: Listing, _: []const u8) bool {
+                return listing.render_waits;
+            }
+        }.done);
+    }
+
+    /// Wait until the rows are sorted by `key`.
+    pub fn sortedBy(self: *const FilesPane, key: []const u8, timeout_ms: i64) bool {
+        return self.reaches(key, timeout_ms, struct {
+            fn done(listing: Listing, wanted: []const u8) bool {
+                return std.mem.eql(u8, listing.sort, wanted);
+            }
+        }.done);
+    }
+
+    /// Name cells drawn so far, and how far off the files of their rows were looked for.
+    pub fn drawn(self: *const FilesPane) ?struct { binds: u64, strayed: u64 } {
+        const rep = self.report() orelse return null;
+        defer rep.deinit();
+        return .{ .binds = rep.value.listing.binds, .strayed = rep.value.listing.strayed };
+    }
+
+    /// Whether every row on screen reads the name of its own file, now. The
+    /// ones that do not are on stderr.
+    pub fn readsTrue(self: *const FilesPane) bool {
+        const rep = self.report() orelse return false;
+        defer rep.deinit();
+        var wrong: usize = 0;
+        for (rep.value.listing.rows) |r| {
+            const own = std.fs.path.basename(r.path);
+            if (std.mem.eql(u8, r.reads, own)) continue;
+            wrong += 1;
+            std.debug.print("smoke: the row of {s} reads \"{s}\"\n", .{ own, r.reads });
+        }
+        return wrong == 0 and rep.value.listing.rows.len > 0;
     }
 
     /// Wait until the pane shows a folder called `name`.

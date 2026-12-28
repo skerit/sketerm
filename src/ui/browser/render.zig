@@ -1019,7 +1019,6 @@ pub fn onColumnToggled(check: *c.GtkCheckButton, user: ?*anyopaque) callconv(.c)
     // A hidden column must not keep sorting the view.
     if (!on and ctx.tab.sort_key == col.sortKey() and col != .target) {
         ctx.tab.sort_key = .name;
-        ctx.tab.applySort();
     }
     views.rememberFolder(self, ctx.tab);
     self.updateSortHeader(ctx.tab);

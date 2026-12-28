@@ -3067,13 +3067,6 @@ pub fn onArchiveMember(self: *BrowserView, e: WireJobEv) void {
         a.free(kind);
         return;
     };
-    // Members stream in one event at a time with a render BETWEEN them,
-    // so bound rows really are pointing into `dir.entries` when the next
-    // append moves it: fence first, the same ordering the streaming
-    // listing chunk uses. The fence latches per render cycle, so the
-    // thousands of members of a big archive cost one sweep per render
-    // rather than one per event.
-    colview.invalidateBackingRefs(rtab);
     dir.entries.append(a, .{
         .name = name,
         .kind = kind,
