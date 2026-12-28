@@ -25105,3 +25105,41 @@ is `zig fmt`-clean under 0.16.
 - Drawing the glow from pictures kept on the graphics card was tried and left out: it saved 18% of
   the main thread at best, because GTK's own frame is most of the cost. Changing titles, and the
   frame of the user's theme around a window that is not maximised, cost more than the glow.
+
+## 2026-12-28: what the file manager did wrong in daily use
+
+- The menu bar and the keys of the folder tabs act on the pane used last, whose address bar is
+  outlined. Only a terminal told its tab that it had the keyboard, and opening a menu takes the
+  keyboard away from the files, so every command of the menu bar went to the first pane.
+- A press on a file drags it and one on blank space draws the rubber band, never both.
+- A folder of the address bar has the menu of a listed folder, and tabs follow a folder that is
+  renamed, moved or thrown away.
+- A menu entry acts on every selected file or is left out. Extract Here used only the clicked
+  archive. It makes one folder for each archive now (the archive's own when it holds just one),
+  replaces nothing, and names the archives that failed (`extract_one_folder`; for an older daemon
+  the window picks a new folder name).
+- Failed transfers can be cleared. A drag from another computer that could not be fetched was
+  cancelled after it had already failed; its record then said "cancel asked" for ever, the X refused
+  it, and Clear Finished stopped at the first such entry. Clear Finished leaves only failed entries
+  that are the last word on something the user must see to, and says why; the X takes those off too.
+  Clearing never deletes a file.
+
+## 2026-12-28: small files between two computers
+
+- Every step of every file waited for its answer, about ten per file, so 42 files took 12 s at
+  15 ms. Now up to 64 are on their way at once, looks are asked together, and up to four small
+  copies run side by side: 364 files take 1.7 s instead of 56, and 7.7 instead of 111 to a daemon of
+  0.2.6. `smoke-fs` counts the round trips. A cut of separate files still takes turns.
+- Files sent together are all heard before a cut ends in an error: a refusal behind a harmless
+  failure went unread, and Retry would have deleted originals (637 moves on odd disks, none lost).
+
+## 2026-12-28: a message to another session can be taken back
+
+- `peer_retract` (an assistant, its own messages) and `sketerm peer retract` (the user, any message
+  sent from this computer; without an ID it lists what waits) take a message back until its session
+  was given it, wherever it waits. `retracted` is said only when it is certain; else the answer is
+  `already_read` with how long ago, `unknown_id`, or `not_confirmed` with a reason, and whoever may
+  still have the message is asked for it as soon as that is possible. The recipient is told nothing.
+- The ledger behind it (`+sent.ledger`) only follows ordinary mail; it never decides whether a
+  message is delivered. The first version let it, and lost mail of sessions that moved to another
+  computer and back.
