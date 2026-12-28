@@ -7,10 +7,10 @@
 //! pushed to, which answers `peer_recall` from the one place that knows what
 //! it handed out, or nobody any more when that process has ended. Over a
 //! link it is the far broker, asked after the mail on the same connection.
-//! Where nobody can speak for all who had it (`peerledger.Had.unclear`) it is
-//! taken away and the sender reads `not_confirmed`. While whoever can is not
-//! reachable the wish is kept in the ledger (`peerledger.Entry.wanted_ms`),
-//! and the message is delivered to nobody any more.
+//! Where nobody can speak for all who had it (`peerledger.Had.unclear`) the
+//! sender reads `not_confirmed`. While whoever can is not reachable the wish
+//! is kept in the ledger (`peerledger.Entry.wanted`). Whatever the answer is,
+//! no mailbox here has the message any more.
 
 const std = @import("std");
 const vocab = @import("../agent/vocab.zig");
@@ -47,8 +47,8 @@ pub const Result = struct {
     reason: ?Reason = null,
     /// `already_read`: how long ago it was given to its session; -1 = not known.
     ago_ms: i64 = -1,
-    /// `not_confirmed`: the message is held back, and taken back once whoever
-    /// has it can be asked; the same request asks what became of it.
+    /// `not_confirmed`: the message is taken back once whoever has it can be
+    /// asked; the same request asks what became of it.
     kept: bool = false,
 };
 

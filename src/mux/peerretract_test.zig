@@ -15,6 +15,8 @@ const pathz = @import("../util/pathz.zig");
 const peermail = @import("peermail.zig");
 const peerledger = @import("peerledger.zig");
 const peerretract = @import("peerretract.zig");
+const readfile = @import("../util/readfile.zig");
+const atomicwrite = @import("../util/atomicwrite.zig");
 const Store = peermail.Store;
 const Outcome = vocab.RetractOutcome;
 const Reason = vocab.RetractReason;
@@ -26,7 +28,13 @@ const USER: u32 = 9_000;
 
 /// What the test knows of one message: whether its session was ever given
 /// it, and whether anybody was told that it was not.
-const Fact = struct { id: []const u8, shown: bool = false, taken_back: bool = false };
+const Fact = struct {
+    id: []const u8,
+    shown: bool = false,
+    taken_back: bool = false,
+    /// Its sender was told that it was refused.
+    refused: bool = false,
+};
 
 const Answer = struct { conn: u32, id: []const u8, results: []const peermail.RetractResult };
 
@@ -224,7 +232,15 @@ const Side = struct {
         const v = s.serverAt(conn) orelse return false;
         switch (out) {
             .deliver => |d| v.in.append(w.a(), .{ .mail = w.a().dupe(u8, d.id) catch return false }) catch return false,
-            .event => v.events += 1,
+            .event => |e| {
+                v.events += 1;
+                if (e.outcome == .refused) w.fact(e.id).refused = true;
+            },
+            .self_changed => {
+                const me = (s.store.selfInfo(w.a(), conn) catch return false) orelse return false;
+                v.in.append(w.a(), .{ .me = w.a().dupe(u8, me.address) catch return false }) catch return false;
+                v.in.append(w.a(), .{ .note = w.a().dupe(u8, me.shown_file) catch return false }) catch return false;
+            },
             .recall => |r| v.in.append(w.a(), .{ .recall = w.a().dupe(u8, r.id) catch return false }) catch return false,
             else => {},
         }
@@ -307,7 +323,7 @@ const Server = struct {
     durable: bool = true,
     /// Mail for it is pushed at once, or waits for the next turn.
     armed: bool = false,
-    in: std.ArrayList(union(enum) { mail: []const u8, recall: []const u8 }) = .empty,
+    in: std.ArrayList(union(enum) { mail: []const u8, recall: []const u8, me: []const u8, note: []const u8 }) = .empty,
     out: std.ArrayList(union(enum) { ack: []const u8, recalled: peermail.Recalled }) = .empty,
     pending: std.ArrayList([]const u8) = .empty,
     shown: std.ArrayList(struct { id: []const u8, at: i64 }) = .empty,
@@ -364,7 +380,7 @@ const Server = struct {
         if (!v.recalls or v.note_at.len == 0 or v.shown.items.len == 0) return;
         var aw: std.Io.Writer.Allocating = .init(v.a());
         for (v.shown.items) |x| aw.writer.print("{s} {d}\n", .{ x.id, x.at }) catch unreachable;
-        @import("../util/atomicwrite.zig").writeFileExact(v.note_at, aw.written(), 0o600) catch unreachable;
+        atomicwrite.writeFileExact(v.note_at, aw.written(), 0o600) catch unreachable;
     }
 
     fn holds(list: []const []const u8, id: []const u8) ?usize {
@@ -382,11 +398,13 @@ const Server = struct {
         if (v.in.items.len == 0) return false;
         const w = v.side.w;
         switch (v.in.orderedRemove(0)) {
+            .me => |x| v.address = x,
+            .note => |x| v.note_at = x,
             .mail => |id| {
                 if (v.shownAt(id) != null) {
                     try v.out.append(v.a(), .{ .ack = id });
                 } else if (holds(v.withdrawn.items, id) != null) {
-                    try v.out.append(v.a(), .{ .recalled = .{ .id = id, .outcome = .retracted } });
+                    try v.out.append(v.a(), .{ .ack = id });
                 } else if (holds(v.pending.items, id) == null) try v.pending.append(v.a(), id);
             },
             .recall => |id| {
@@ -591,7 +609,8 @@ test "a server that ended: what it noted that it showed counts, the rest was not
     third.end();
     try w.pass(1_000);
     try expectOutcome(.retracted, null, w.answer(USER).?);
-    // 4. The next server is not given what the last one noted.
+    // 4. The next server is given what the last one noted, as it always was:
+    //    the note is for the answer alone.
     const fourth = try s.up("p-b");
     const noted = try from.send("p-b", "noted");
     try w.settle();
@@ -600,7 +619,7 @@ test "a server that ended: what it noted that it showed counts, the rest was not
     fourth.end();
     const fifth = try s.up("p-b");
     try w.settle();
-    try t.expectEqual(@as(usize, 0), fifth.pending.items.len);
+    try t.expectEqual(@as(usize, 1), fifth.pending.items.len);
     try expectOutcome(.already_read, null, try s.takeBack(noted));
 }
 
@@ -1038,15 +1057,46 @@ test "a daemon that dies between noting that a message is over and rewriting its
     (try s.up("p-b")).end();
     const id = try from.send("p-b", "one");
     const file = try std.fmt.allocPrint(a, "{s}/p-b" ++ peermail.FILE_EXT, .{s.dir.path()});
-    const before = try @import("../util/readfile.zig").cappedAlloc(a, file, 4096);
+    const before = try readfile.cappedAlloc(a, file, 4096);
     try expectOutcome(.retracted, null, (try s.ask(USER, id)).?);
     s.stop();
-    try @import("../util/atomicwrite.zig").writeFileExact(file, before, 0o600);
+    try atomicwrite.writeFileExact(file, before, 0o600);
     try s.start();
     const next = try s.up("p-b");
     try w.settle();
     try t.expectEqual(@as(usize, 0), next.pending.items.len);
     try expectOutcome(.retracted, null, (try s.ask(USER, id)).?);
+    // One that ended for another reason is still there, and is delivered.
+    next.end();
+    try from.dial();
+    const other = try from.send("p-b", "two");
+    try t.expect(s.store.ledger.end(s.entry(other), .gone, w.now));
+    try s.restart();
+    const last = try s.up("p-b");
+    try w.settle();
+    try t.expectEqual(@as(usize, 1), last.pending.items.len);
+    try last.turn();
+    try w.settle();
+    try expectOutcome(.already_read, null, (try s.ask(USER, other)).?);
+}
+
+test "a message that expired over there and came in again is asked for there, not taken for gone" {
+    var w = World.init();
+    defer w.deinit();
+    const p = try Pair.init(&w);
+    p.to.end();
+    const id = try p.from.send("hub/p-b", "one");
+    try w.settle();
+    try w.pass(6 * HOUR);
+    try w.pass(peermail.LATE_KEEP_MS);
+    try t.expect(p.mem.entry(id).state == .gone);
+    try p.hub.restart();
+    try w.link(p.hub, p.mem);
+    try p.hub.store.relayIn(p.hub.link, .{ .kind = .mail, .id = id, .from = .{ .address = "p-a", .host = "box" }, .to = "hub/p-b", .text = "one" }, w.now);
+    try expectOutcome(.not_confirmed, .no_record, try p.mem.takeBack(id));
+    const next = try p.hub.up("p-b");
+    try w.settle();
+    try t.expectEqual(@as(usize, 0), next.pending.items.len);
 }
 
 test "what an older daemon did in between is not known, and not called taken back" {
@@ -1060,7 +1110,7 @@ test "what an older daemon did in between is not known, and not called taken bac
     const id = try from.send("p-b", "one");
     s.stop();
     // It gave the message out, and rewrote the mailbox as its server acked it.
-    try @import("../util/atomicwrite.zig").writeFileExact(try std.fmt.allocPrint(arena.allocator(), "{s}/p-b" ++ peermail.FILE_EXT, .{s.dir.path()}), "", 0o600);
+    try atomicwrite.writeFileExact(try std.fmt.allocPrint(arena.allocator(), "{s}/p-b" ++ peermail.FILE_EXT, .{s.dir.path()}), "", 0o600);
     try s.start();
     try expectOutcome(.not_confirmed, .no_record, (try s.ask(USER, id)).?);
     try t.expectEqual(@as(usize, 0), (try s.waiting(arena.allocator(), USER)).len);
@@ -1171,4 +1221,428 @@ test "in every order of sending, reading, asking back, losing links, servers and
     };
     // The runs do send, and an unsure end is the rare one.
     try t.expect(asked_for > 4_000 and unsure * 10 < asked_for);
+}
+
+// ------------------------------------------- what nobody asked back
+
+/// The bytes of a mailbox in the mail directory of `s`; "" = there is none.
+fn mailbox(s: *Side, name: []const u8) []const u8 {
+    const path = std.fmt.allocPrint(s.w.a(), "{s}/{s}" ++ peermail.FILE_EXT, .{ s.dir.path(), name }) catch unreachable;
+    return readfile.cappedAlloc(s.w.a(), path, 1 << 24) catch "";
+}
+
+/// The next relay reaches the daemon of `f`, which is killed when the ledger
+/// had it and no mailbox yet. `names` are the mailboxes that may change.
+fn killedTaking(f: *Side, names: []const []const u8) !void {
+    const w = f.w;
+    const before = try w.a().alloc([]const u8, names.len);
+    for (names, before) |n, *b| b.* = mailbox(f, n);
+    try t.expect(try f.far.?.carryRelay());
+    // Nothing that it said after that went out.
+    f.relays.clearRetainingCapacity();
+    for (f.servers.items) |v| v.in.clearRetainingCapacity();
+    for (names, before) |n, b| if (!std.mem.eql(u8, b, mailbox(f, n))) {
+        try atomicwrite.writeFileExact(try std.fmt.allocPrint(w.a(), "{s}/{s}" ++ peermail.FILE_EXT, .{ f.dir.path(), n }), b, 0o600);
+    };
+    try f.restart();
+}
+
+test "a daemon killed between the ledger and the mailbox takes the message again" {
+    var w = World.init();
+    defer w.deinit();
+    const p = try Pair.init(&w);
+    p.to.end();
+    const id = try p.from.send("hub/p-b", "nobody takes this back");
+    try killedTaking(p.hub, &.{"p-b"});
+    try w.link(p.hub, p.mem);
+    try w.settle();
+    const next = try p.hub.up("p-b");
+    try w.settle();
+    try t.expectEqual(@as(usize, 1), next.pending.items.len);
+    try t.expectEqual(peerledger.Had.unclear, p.hub.entry(id).had);
+}
+
+test "whatever the ledger says of a message, one that nobody asked back is delivered, also after a restart" {
+    const Case = struct { state: peerledger.State, had: peerledger.Had, to: []const u8 = "p-b" };
+    for ([_]?Case{
+        null,
+        .{ .state = .waiting, .had = .nobody },
+        .{ .state = .waiting, .had = .one },
+        .{ .state = .waiting, .had = .unclear, .to = "p-c" },
+        .{ .state = .outbound, .had = .one, .to = "box/p-z" },
+        .{ .state = .gone, .had = .nobody },
+        .{ .state = .gone, .had = .unclear },
+        .{ .state = .read, .had = .one },
+    }) |case| {
+        var w = World.init();
+        defer w.deinit();
+        const p = try Pair.init(&w);
+        const s = p.hub;
+        p.to.end();
+        const id = "m-aaaaaaaa";
+        const mail = peermail.Relay{ .kind = .mail, .id = id, .from = .{ .address = "p-a", .host = "box" }, .to = "hub/p-b", .text = "hello" };
+        if (case) |x| _ = try s.store.ledger.add(.{ .id = id, .from = "box/p-a", .asked = "hub/p-b", .to = x.to, .state = x.state, .had = x.had, .sent_ms = w.now, .pid = 5 });
+        try s.store.relayIn(s.link, mail, w.now);
+        for (0..2) |_| {
+            try s.restart();
+            const next = try s.up("p-b");
+            try w.settle();
+            try t.expectEqual(@as(usize, 1), next.pending.items.len);
+            next.end();
+        }
+        // Asked back it goes, whatever was thought of it, and it is not taken
+        // again when a link brings it once more.
+        try w.link(s, p.mem);
+        try s.store.relayIn(s.link, .{ .kind = .retract, .id = id, .to = "hub/p-b" }, w.now);
+        try s.restart();
+        try w.link(s, p.mem);
+        try s.store.relayIn(s.link, mail, w.now);
+        const next = try s.up("p-b");
+        try w.settle();
+        try t.expectEqual(@as(usize, 0), next.pending.items.len);
+    }
+}
+
+test "a session that moves to another computer and back keeps its unread mail" {
+    var w = World.init();
+    defer w.deinit();
+    const p = try Pair.init(&w);
+    const home = try p.mem.up("p-z");
+    try p.mem.store.offerTitle("p-z", "zenit", w.now);
+    try w.pass(1_000);
+    home.end();
+    for (0..4) |_| try w.pass(1_000);
+    const id = try p.from.send("p-z", "nobody takes this back");
+    // It is opened on the hub, which is given the mail, and closed there
+    // before its next turn.
+    const there = try p.hub.up("p-y");
+    try p.hub.store.offerTitle("p-y", "zenit", w.now);
+    for (0..4) |_| try w.pass(1_000);
+    try t.expectEqual(@as(usize, 1), there.pending.items.len);
+    there.end();
+    for (0..4) |_| try w.pass(1_000);
+    const again = try p.mem.up("p-z");
+    try p.mem.store.offerTitle("p-z", "zenit", w.now);
+    for (0..6) |_| try w.pass(1_000);
+    try t.expectEqual(@as(usize, 1), again.pending.items.len);
+    // Who had it over there is not known here.
+    try expectOutcome(.not_confirmed, .no_record, try p.mem.takeBack(id));
+    try t.expectEqual(@as(usize, 0), again.pending.items.len);
+}
+
+test "what was asked back is given out at no later time, however long its session stays away" {
+    var w = World.init();
+    defer w.deinit();
+    const s = try w.side(false);
+    const from = try s.up("p-a");
+    const old = try s.server("p-old");
+    old.recalls = false;
+    try old.dial();
+    const id = try from.send("p-old", "a mistake");
+    old.end();
+    try expectOutcome(.not_confirmed, .no_record, (try s.ask(from.conn, id)).?);
+    for (0..23 * 4) |_| try w.pass(6 * HOUR);
+    try t.expectEqual(@as(usize, 0), s.store.ledger.len());
+    const next = try s.up("p-old");
+    try w.settle();
+    try t.expectEqual(@as(usize, 0), next.pending.items.len);
+}
+
+test "what another computer has to give back is not forgotten, however much mail passes and however long it is away" {
+    var w = World.init();
+    defer w.deinit();
+    const p = try Pair.init(&w);
+    p.to.lose();
+    const id = try p.from.send("hub/p-b", "a mistake");
+    try w.settle();
+    w.cut(p.hub);
+    try expectOutcome(.not_confirmed, .link_down, (try p.mem.ask(p.from.conn, id)).?);
+    for (0..peerledger.MAX) |i| _ = try p.mem.store.ledger.add(.{ .id = try std.fmt.allocPrint(w.a(), "n-{d}", .{i}), .from = "p-a", .asked = "p-q", .to = "p-q", .sent_ms = w.now, .state = .read, .at_ms = w.now, .had = .one });
+    p.mem.store.ledger.prune(w.now + 40 * 24 * HOUR);
+    try t.expectEqual(@as(usize, 1), p.mem.store.ledger.len());
+    try w.link(p.hub, p.mem);
+    try w.settle();
+    try p.to.dial();
+    try w.settle();
+    try t.expectEqual(@as(usize, 0), p.to.pending.items.len);
+    try expectOutcome(.retracted, null, try p.mem.takeBack(id));
+}
+
+test "the same text sent again after a retraction that was not confirmed arrives" {
+    var w = World.init();
+    defer w.deinit();
+    const p = try Pair.init(&w);
+    const id = try p.from.send("hub/p-b", "run the tests");
+    try w.settle();
+    w.cut(p.hub);
+    try expectOutcome(.not_confirmed, .link_down, (try p.mem.ask(p.from.conn, id)).?);
+    w.now += 5_000;
+    const again = try p.from.send("hub/p-b", "run the tests");
+    try t.expect(!std.mem.eql(u8, id, again));
+    try w.link(p.hub, p.mem);
+    try w.settle();
+    try p.to.turn();
+    try t.expectEqual(@as(usize, 1), p.to.shown.items.len);
+    try t.expectEqualStrings(again, p.to.shown.items[0].id);
+}
+
+test "mail from before the ledger waits in its mailbox, and nobody can say who was given it" {
+    var w = World.init();
+    defer w.deinit();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const s = try w.side(false);
+    const from = try s.up("p-a");
+    (try s.up("p-b")).end();
+    const id = try from.send("p-b", "one");
+    s.stop();
+    var zb: [4096]u8 = undefined;
+    try t.expectEqual(@as(c_int, 0), c.unlink(try pathz.pathZ(&zb, try std.fmt.allocPrint(arena.allocator(), "{s}/" ++ peerledger.FILE_NAME, .{s.dir.path()}))));
+    try s.start();
+    const list = try s.waiting(arena.allocator(), USER);
+    try t.expectEqual(@as(usize, 1), list.len);
+    try t.expectEqual(vocab.WaitsAt.mailbox, list[0].at);
+    try expectOutcome(.not_confirmed, .no_record, (try s.ask(USER, id)).?);
+    const next = try s.up("p-b");
+    try w.settle();
+    try t.expectEqual(@as(usize, 0), next.pending.items.len);
+}
+
+/// Two links of one hub, whose relays the test carries itself.
+const Hub = struct {
+    got: std.ArrayList(peermail.Relay) = .empty,
+    arena: std.heap.ArenaAllocator,
+
+    fn emit(ctx: *anyopaque, _: u32, out: peermail.Out) bool {
+        const h: *Hub = @ptrCast(@alignCast(ctx));
+        if (out != .relay or out.relay.kind == .presence) return true;
+        const a = h.arena.allocator();
+        const json = std.json.Stringify.valueAlloc(a, out.relay, .{ .emit_null_optional_fields = false }) catch return false;
+        h.got.append(a, std.json.parseFromSliceLeaky(peermail.Relay, a, json, .{}) catch return false) catch return false;
+        return true;
+    }
+};
+
+test "mail that a third computer refused is not called queued when its sender's link brings it again" {
+    const dir = pathz.TempDir.make("sk-r6") orelse return error.SkipZigTest;
+    defer dir.remove();
+    var h = Hub{ .arena = .init(t.allocator) };
+    defer h.arena.deinit();
+    const opts = peermail.Options{ .dir = dir.path(), .host = "hub", .ttl_ms = HOUR, .hub = true, .domains = &.{ "box", "far" }, .emit = .{ .ctx = &h, .func = Hub.emit } };
+    const mail = peermail.Relay{ .kind = .mail, .id = "m-aaaaaaaa", .from = .{ .address = "p-a", .host = "box" }, .to = "far/p-x", .text = "hello" };
+    {
+        var s = try Store.init(t.allocator, opts);
+        defer s.deinit();
+        s.load(0);
+        s.linkUp("box", 1, .{ .slow = true, .retracts = true }, 0, 0);
+        s.linkUp("far", 2, .{ .slow = true, .retracts = true }, 0, 0);
+        try s.relayIn(1, mail, 10);
+        // The sender's link drops; the far computer refuses the message.
+        s.connGone(1, 20);
+        try s.relayIn(2, .{ .kind = .stored, .id = "m-aaaaaaaa", .of = .message, .to = "p-x", .outcome = .refused, .reason = .mailbox_full }, 30);
+    }
+    var s = try Store.init(t.allocator, opts);
+    defer s.deinit();
+    s.load(40);
+    s.linkUp("box", 3, .{ .slow = true, .retracts = true }, 50, 50);
+    s.linkUp("far", 4, .{ .slow = true, .retracts = true }, 50, 50);
+    h.got.clearRetainingCapacity();
+    try s.relayIn(3, mail, 60);
+    try t.expectEqual(@as(usize, 1), h.got.items.len);
+    try t.expectEqual(peermail.RelayKind.mail, h.got.items[0].kind);
+}
+
+const Tally = struct {
+    plain: usize = 0,
+    lost: usize = 0,
+    twice: usize = 0,
+};
+
+/// Mail among sessions of two computers while others take theirs back.
+/// `kills`: daemons die between the ledger and the mailbox. `moves`: a
+/// session is closed on one computer and opened on the other.
+fn plainMail(seed: u64, kills: bool, moves: bool, tally: *Tally) !void {
+    var w = World.init();
+    defer w.deinit();
+    var prng = std.Random.DefaultPrng.init(seed);
+    const r = prng.random();
+    const p = try Pair.init(&w);
+    const sides = [_]*Side{ p.hub, p.mem };
+    const names = [2][]const []const u8{ &.{ "p-b", "p-c", "p-y", "+box" }, &.{ "p-a", "p-d", "p-z", "+" } };
+    _ = try p.hub.up("p-c");
+    _ = try p.mem.up("p-d");
+    if (moves) try open(p, 1);
+    var sent: std.ArrayList(struct { id: []const u8, side: *Side, asked: bool = false }) = .empty;
+    for (0..120) |_| {
+        const k = r.uintLessThan(usize, 2);
+        const s = sides[k];
+        const v = s.servers.items[r.uintLessThan(usize, s.servers.items.len)];
+        switch (r.uintLessThan(u32, if (moves) 17 else 16)) {
+            0, 1, 2, 3 => if (v.conn != 0) {
+                const far = r.boolean();
+                const to = names[if (far) 1 - k else k][r.uintLessThan(usize, 2)];
+                const host: []const u8 = if (!far) "" else if (s.hub) "box/" else "hub/";
+                const text = try std.fmt.allocPrint(w.a(), "text {d}", .{sent.items.len});
+                const target = if (moves and r.uintLessThan(u32, 3) == 0) "zenit" else try std.fmt.allocPrint(w.a(), "{s}{s}", .{ host, to });
+                if (v.send(target, text)) |id| try sent.append(w.a(), .{ .id = id, .side = s }) else |_| {}
+            },
+            4 => if (sent.items.len > 0) {
+                const m = &sent.items[r.uintLessThan(usize, sent.items.len)];
+                m.asked = true;
+                _ = try m.side.ask(USER, m.id);
+            },
+            5, 6, 7 => _ = try v.receive(),
+            8 => _ = v.deliverAnswers(),
+            9, 10 => if (s.relays.items.len > 0 and s.far != null) {
+                const f = s.far.?;
+                const kind = (try std.json.parseFromSliceLeaky(peermail.Relay, w.a(), s.relays.items[0], .{ .ignore_unknown_fields = true })).kind;
+                if (kills and kind == .mail and r.uintLessThan(u32, 4) == 0) {
+                    try killedTaking(f, names[1 - k]);
+                    for (f.servers.items) |x| if (x.runs) try x.dial();
+                } else _ = try s.carryRelay();
+            },
+            11 => if (v.runs) try v.turn(),
+            12 => switch (r.uintLessThan(u32, 3)) {
+                0 => {
+                    try s.restart();
+                    for (s.servers.items) |x| if (x.runs and r.boolean()) try x.dial();
+                },
+                1 => if (p.hub.far != null) w.cut(p.hub),
+                else => if (v.runs and v.conn == 0) try v.dial(),
+            },
+            13 => if (p.hub.far == null) try w.link(p.hub, p.mem),
+            14 => try w.pass(r.uintLessThan(u32, 4_000)),
+            15 => {
+                w.now += 500;
+                s.store.sweep(w.now);
+                s.store.tick(w.now);
+            },
+            else => try open(p, k),
+        }
+        try w.check();
+    }
+    for (sides) |s| for (s.servers.items) |v| if (v.runs and v.conn == 0) try v.dial();
+    if (p.hub.far == null) try w.link(p.hub, p.mem);
+    if (moves) try open(p, 1);
+    for (0..6) |_| try w.pass(1_000);
+    for (sides) |s| for (s.servers.items) |v| if (v.runs) try v.turn();
+    try w.pass(1_000);
+    for (sent.items) |m| {
+        if (m.asked) continue;
+        tally.plain += 1;
+        var n: usize = 0;
+        for (sides) |s| for (s.servers.items) |v| {
+            n += @intFromBool(v.shownAt(m.id) != null);
+        };
+        tally.twice += @intFromBool(n > 1);
+        // One for a session that is closed waits for it; one that was refused
+        // somewhere is told of, or waits to be.
+        for (sides) |s| for (s.store.boxes.items) |b| for (b.items.items) |x| {
+            n += @intFromBool(std.mem.eql(u8, x.item.id, m.id));
+        };
+        if (n > 0 or w.fact(m.id).refused) continue;
+        std.debug.print("seed {d}: {s} is lost\n", .{ seed, m.id });
+        tally.lost += 1;
+    }
+}
+
+/// The session `zenit` is closed wherever it is, and opened on computer `k`.
+fn open(p: Pair, k: usize) !void {
+    for ([_]*Side{ p.hub, p.mem }, [_][]const u8{ "p-y", "p-z" }) |s, name| for (s.servers.items) |v| {
+        if (v.runs and std.mem.eql(u8, v.address, name)) v.end();
+    };
+    const s = if (k == 0) p.hub else p.mem;
+    const v = try s.up(if (k == 0) "p-y" else "p-z");
+    try s.store.offerTitle(v.address, "zenit", p.w.now);
+}
+
+test "no message is lost that nobody asked back, with retractions beside it, moves, and daemons killed at the worst moment" {
+    for ([_]bool{ false, true }) |kills| for ([_]bool{ false, true }) |moves| {
+        var tally: Tally = .{};
+        for (0..400) |seed| try plainMail(seed, kills, moves, &tally);
+        errdefer std.debug.print("kills {}, moves {}: {any}\n", .{ kills, moves, tally });
+        try t.expect(tally.plain > 2_500);
+        try t.expectEqual(@as(usize, 0), tally.lost);
+        if (!moves) try t.expectEqual(@as(usize, 0), tally.twice);
+    };
+}
+
+/// Everything of `anyOrder`, and sessions that change address, move between
+/// the computers, are opened twice, predate recalls, or stay away until their
+/// mail expires. Only the promise is checked.
+fn chaos(seed: u64) !void {
+    var w = World.init();
+    defer w.deinit();
+    var prng = std.Random.DefaultPrng.init(seed);
+    const r = prng.random();
+    const p = try Pair.init(&w);
+    const sides = [_]*Side{ p.hub, p.mem };
+    const names = [2][]const []const u8{ &.{ "p-b", "p-c", "p-e" }, &.{ "p-a", "p-d", "p-f" } };
+    var sent: std.ArrayList(struct { id: []const u8, side: *Side }) = .empty;
+    for (0..160) |_| {
+        const k = r.uintLessThan(usize, 2);
+        const s = sides[k];
+        const v = s.servers.items[r.uintLessThan(usize, s.servers.items.len)];
+        switch (r.uintLessThan(u32, 21)) {
+            0, 1, 2 => if (v.conn != 0) {
+                const far = r.boolean();
+                const to = names[if (far) 1 - k else k][r.uintLessThan(usize, 3)];
+                const host: []const u8 = if (!far) "" else if (s.hub) "box/" else "hub/";
+                const text = try std.fmt.allocPrint(w.a(), "text {d}", .{sent.items.len});
+                const target = if (r.uintLessThan(u32, 4) == 0) "zenit" else try std.fmt.allocPrint(w.a(), "{s}{s}", .{ host, to });
+                if (v.send(target, text)) |id| try sent.append(w.a(), .{ .id = id, .side = s }) else |_| {}
+            },
+            3, 4, 5 => if (sent.items.len > 0) {
+                const m = sent.items[r.uintLessThan(usize, sent.items.len)];
+                _ = try m.side.ask(if (r.boolean()) USER else v.conn, m.id);
+            },
+            6, 7 => _ = try v.receive(),
+            8 => _ = v.deliverAnswers(),
+            9, 10 => _ = try s.carryRelay(),
+            11 => if (v.runs) try v.turn(),
+            12 => {
+                try s.restart();
+                for (s.servers.items) |x| if (x.runs and r.boolean()) try x.dial();
+            },
+            13 => if (p.hub.far != null) w.cut(p.hub) else {
+                w.retracts = r.uintLessThan(u32, 4) != 0;
+                try w.link(p.hub, p.mem);
+            },
+            14 => if (v.runs) v.end(),
+            15, 16 => {
+                const x = try s.server(names[k][r.uintLessThan(usize, 3)]);
+                x.recalls = r.uintLessThan(u32, 5) != 0;
+                x.durable = r.uintLessThan(u32, 8) != 0;
+                x.armed = r.boolean();
+                try x.dial();
+                if (r.boolean()) try s.store.offerTitle(x.address, "zenit", w.now);
+            },
+            17 => if (v.conn != 0 and s.store.addressOf(v.conn) != null) try s.store.offerTitle(s.store.addressOf(v.conn).?, "zenit", w.now),
+            18 => if (v.runs and v.conn == 0) try v.dial(),
+            19 => if (r.uintLessThan(u32, 3) == 0) try w.pass(r.uintLessThan(u32, 30 * 3_600_000)) else try w.pass(r.uintLessThan(u32, 4_000)),
+            else => {
+                w.now += 500;
+                s.store.sweep(w.now);
+                s.store.tick(w.now);
+            },
+        }
+        try w.check();
+    }
+    if (p.hub.far == null) try w.link(p.hub, p.mem);
+    for (sides) |s| for (s.servers.items) |v| if (v.runs and v.conn == 0) try v.dial();
+    try w.pass(9_000);
+    for (sent.items) |m| {
+        _ = m.side.takeBack(m.id) catch |e| if (e != error.NoAnswer) return e;
+        try w.check();
+    }
+    for (sides) |s| for (s.servers.items) |v| if (v.runs) try v.turn();
+    try w.check();
+    try w.pass(9_000);
+}
+
+test "no false answer with sessions that move, are opened twice, are older or stay away" {
+    for (0..300) |seed| chaos(seed) catch |e| {
+        std.debug.print("seed {d}\n", .{seed});
+        return e;
+    };
 }

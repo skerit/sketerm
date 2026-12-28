@@ -937,12 +937,9 @@ fn receive(m: *Mailbox, item: PeerItem) void {
     const added = m.add(item) catch return;
     switch (added) {
         .added, .pending_already => {},
-        .handed_already => ack(&.{idOf(item)}),
-        // A daemon that lost its record of that hands it out again; one that
-        // predates recalls only knows an ack.
-        .withdrawn_already => if (link.peer) |*p| {
-            if (p.retracts()) answerRecall(.{ .id = idOf(item), .outcome = .retracted }) else ack(&.{idOf(item)});
-        },
+        // A daemon that lost its record of what was taken back hands it out
+        // again.
+        .handed_already, .withdrawn_already => ack(&.{idOf(item)}),
     }
 }
 
@@ -2143,9 +2140,8 @@ test "a recall is answered on the link; without one, what is shown is noted wher
     defer f.deinit(t.allocator);
     try t.expectEqual(wire.FrameType.peer_recalled, f.ftype);
     try t.expectEqual(vocab.RetractOutcome.retracted, (try std.json.parseFromSliceLeaky(peermail.Recalled, a, f.payload, .{})).outcome);
-    // An older daemon that took over pushes it again: it is acked, since
-    // that one knows no other answer, and never shown.
-    link.conn.?.caps.peer_retract = false;
+    // An older daemon that took over pushes it again: it is acked, and never
+    // shown.
     try broker.sendJson(.peer_deliver, testMail("m-1").message);
     drain();
     const g = try broker.recvFrameFor(2_000);

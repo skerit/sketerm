@@ -4,11 +4,12 @@
 //! this is what `peer_retract` is answered from afterwards, also after a
 //! restart.
 //!
+//! It never decides what happens to an ordinary message, whatever it says of
+//! one: the delivery path asks it `isBack` alone. The rest is for answers.
+//!
 //! Persisted as one JSON line per change, the last line of a key counting
 //! (`<dir>/+sent.ledger`; no `peermail.FILE_EXT`, so an older broker ignores
-//! it). `peermail.Store` writes here BEFORE it hands a message on or
-//! rewrites a mailbox: a mailbox read back after a crash with an ended
-//! message in it loses that message, never what became of it.
+//! it). `peermail.Store` writes here BEFORE it hands a message on.
 
 const std = @import("std");
 const c = @import("../c.zig").c;
@@ -23,12 +24,12 @@ pub const FILE_NAME = "+sent.ledger";
 const FILE_MAX: usize = 16 * 1024 * 1024;
 /// How much of a waiting message's text is kept for the list (`words`).
 pub const WORDS_MAX: usize = 80;
-/// A message that did not end is forgotten this long after it was sent: its
-/// mailbox keeps it at most a TTL and a week.
+/// A message that did not end is forgotten this long after it was sent.
 pub const KEEP_MS: i64 = 21 * 24 * 3_600_000;
 /// One that ended, this long after that (wall ms).
 pub const ENDED_KEEP_MS: i64 = 8 * 24 * 3_600_000;
 /// Entries kept at most; the oldest that wait nowhere here go first.
+/// Neither limit is for what another computer still has to give back.
 pub const MAX: usize = 4096;
 
 pub const State = enum {
@@ -39,7 +40,8 @@ pub const State = enum {
     /// Its session was given it, at `at_ms`.
     read,
     /// It ended unread, at `at_ms`: taken back, expired for good, refused, or
-    /// its recipient is gone.
+    /// its recipient is gone. With `Had.unclear`: nobody will ever say whether
+    /// it was read.
     gone,
 
     pub fn ended(self: State) bool {
@@ -73,17 +75,22 @@ pub const Entry = struct {
     state: State = .waiting,
     /// When it ended; 0 = not, or not known.
     at_ms: i64 = 0,
-    /// Its sender asked for it back at this time and nobody has answered for
-    /// it yet; 0 = not asked. It is handed to nobody any more meanwhile.
-    wanted_ms: i64 = 0,
+    /// Its sender asked for it back at this time; 0 = not. From then on it is
+    /// in no mailbox here, and none takes it (`Ledger.isBack`).
+    back_ms: i64 = 0,
     had: Had = .unclear,
     /// `.waiting`: the server process that has it, or was the last that did;
     /// 0 = none, or not known.
     pid: i32 = 0,
     start: u64 = 0,
 
+    pub fn back(self: *const Entry) bool {
+        return self.back_ms > 0;
+    }
+
+    /// It was asked back, and whoever has it has not answered yet.
     pub fn wanted(self: *const Entry) bool {
-        return self.wanted_ms > 0;
+        return self.back() and !self.state.ended();
     }
 
     /// Sent by a peer of this computer rather than relayed here.
@@ -112,13 +119,15 @@ pub const Ledger = struct {
     /// Owned; "" = memory only.
     path: []u8 = &.{},
     kept: std.ArrayList(*Kept) = .empty,
-    /// Entries whose sender wants them back: 0 is the usual case, and spares
-    /// every delivery the search.
-    wanting: usize = 0,
+    /// Entries that were asked back: 0 is the usual case, and spares the
+    /// search.
+    backs: usize = 0,
     /// Lines in the file, against `kept` for when to rewrite it.
     lines: usize = 0,
     /// The disk refused the last change.
     unsaved: bool = false,
+    /// No power cut undoes what is in the file (`saved`).
+    synced: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, dir: ?[]const u8) error{OutOfMemory}!Ledger {
         return .{ .allocator = allocator, .path = if (dir) |d| try std.fmt.allocPrint(allocator, "{s}/" ++ FILE_NAME, .{d}) else &.{} };
@@ -173,7 +182,7 @@ pub const Ledger = struct {
     /// @return whether it is on disk (true when nothing has to be).
     pub fn add(self: *Ledger, entry: Entry) error{OutOfMemory}!bool {
         if (self.findAsked(entry.id, entry.asked) != null) return true;
-        return self.write(try self.put(entry), false);
+        return self.write(try self.put(entry));
     }
 
     fn put(self: *Ledger, entry: Entry) error{OutOfMemory}!*Entry {
@@ -183,7 +192,7 @@ pub const Ledger = struct {
         const a = k.arena.allocator();
         inline for (.{ "id", "from", "asked", "to", "words" }) |f| @field(k.entry, f) = try a.dupe(u8, @field(entry, f));
         try self.kept.append(self.allocator, k);
-        self.wanting += @intFromBool(entry.wanted());
+        self.backs += @intFromBool(entry.back());
         return &k.entry;
     }
 
@@ -194,35 +203,27 @@ pub const Ledger = struct {
     /// `e` ended as `state` at `now`. @return whether that is on disk.
     pub fn end(self: *Ledger, e: *Entry, state: State, now: i64) bool {
         std.debug.assert(state.ended());
-        // A sender is told that it has it back: no power cut undoes that.
-        const promised = e.wanted() and state == .gone;
-        self.unwant(e);
         e.state = state;
         e.at_ms = now;
         // What is over is not listed: its text is not kept.
         e.words = "";
-        return self.write(e, promised);
+        return self.write(e);
     }
 
-    /// Its sender asked for `e` back at `now`. @return whether that is on disk.
-    pub fn want(self: *Ledger, e: *Entry, now: i64) bool {
-        if (e.wanted()) return true;
-        e.wanted_ms = @max(now, 1);
-        self.wanting += 1;
-        return self.write(e, true);
+    /// Its sender asked for `e` back at `now`: for the caller to `write`, with
+    /// what came of it.
+    pub fn want(self: *Ledger, e: *Entry, now: i64) void {
+        if (e.back()) return;
+        e.back_ms = @max(now, 1);
+        self.backs += 1;
     }
 
-    /// Nobody will ever say what became of `e`: it is not asked for any more.
-    pub fn giveUp(self: *Ledger, e: *Entry) bool {
-        if (!e.wanted()) return true;
-        self.unwant(e);
-        return self.write(e, false);
-    }
-
-    fn unwant(self: *Ledger, e: *Entry) void {
-        if (!e.wanted()) return;
-        e.wanted_ms = 0;
-        self.wanting -= 1;
+    /// Whether message `id` was asked back: for every recipient at once, so
+    /// it does not matter which mailbox it was in, or comes to now.
+    pub fn isBack(self: *const Ledger, id: []const u8) bool {
+        if (self.backs == 0) return false;
+        for (self.kept.items) |k| if (k.entry.back() and std.mem.eql(u8, k.entry.id, id)) return true;
+        return false;
     }
 
     /// Who may show `e` from now on. @return whether that is on disk.
@@ -231,7 +232,7 @@ pub const Ledger = struct {
         e.had = had;
         e.pid = p.pid;
         e.start = p.start;
-        return self.write(e, false);
+        return self.write(e);
     }
 
     /// `e` is in the mailbox `to` now. Out of memory leaves it as it was.
@@ -240,14 +241,15 @@ pub const Ledger = struct {
         const owned = try keptOf(e).arena.allocator().dupe(u8, to);
         e.to = owned;
         e.state = state;
-        return self.write(e, false);
+        e.at_ms = 0;
+        return self.write(e);
     }
 
     /// What `from` sent is taken back by `owner` from now on.
     pub fn reown(self: *Ledger, from: []const u8, owner: []const u8) error{OutOfMemory}!void {
         for (self.kept.items) |k| if (std.mem.eql(u8, k.entry.from, from)) {
             k.entry.from = try k.arena.allocator().dupe(u8, owner);
-            _ = self.write(&k.entry, false);
+            _ = self.write(&k.entry);
         };
     }
 
@@ -261,8 +263,6 @@ pub const Ledger = struct {
     }
 
     /// Forget what is too old to be asked about, and the oldest past `MAX`.
-    /// One that waits here is never too old: `KEEP_MS` is longer than any
-    /// mailbox keeps a message.
     pub fn prune(self: *Ledger, now: i64) void {
         var over = self.kept.items.len -| MAX;
         const before = self.kept.items.len;
@@ -271,9 +271,11 @@ pub const Ledger = struct {
             const e = &k.entry;
             const old = now - e.sent_ms >= KEEP_MS or (e.state.ended() and now - e.at_ms >= ENDED_KEEP_MS);
             const spare = over > 0 and (e.state.ended() or (e.state == .outbound and e.had != .nobody));
-            if (old or spare) {
+            // The far computer has it, and has not been told yet.
+            const owed = e.wanted() and e.state == .outbound;
+            if ((old or spare) and !owed) {
                 over -|= 1;
-                self.unwant(e);
+                self.backs -= @intFromBool(e.back());
                 self.free(k);
                 continue;
             }
@@ -344,21 +346,20 @@ pub const Ledger = struct {
         // The newer line takes the older one's place, so the list stays by age.
         const was = self.kept.items[at_key.value_ptr.*];
         self.kept.items[at_key.value_ptr.*] = self.kept.pop().?;
-        self.unwant(&was.entry);
+        self.backs -= @intFromBool(was.entry.back());
         self.free(was);
     }
 
     /// Append `e` as it is now; the whole file once most of it is history, or
-    /// when a change before this one is missing from it. `sync` waits for the
-    /// disk to have it.
-    fn write(self: *Ledger, e: *const Entry, sync: bool) bool {
+    /// when a change before this one is missing from it.
+    pub fn write(self: *Ledger, e: *const Entry) bool {
         if (self.path.len == 0) return true;
         if (self.unsaved or self.lines >= 2 * self.kept.items.len + 256) return self.rewrite();
-        self.unsaved = !self.append(e, sync);
+        self.unsaved = !self.append(e);
         return !self.unsaved;
     }
 
-    fn append(self: *Ledger, e: *const Entry, sync: bool) bool {
+    fn append(self: *Ledger, e: *const Entry) bool {
         var aw: std.Io.Writer.Allocating = .init(self.allocator);
         defer aw.deinit();
         std.json.Stringify.value(e.*, .{}, &aw.writer) catch return false;
@@ -374,20 +375,30 @@ pub const Ledger = struct {
         // the next one begins on a line of its own.
         const n = c.write(fd, data.ptr, data.len);
         self.lines += 1;
-        if (n == @as(isize, @intCast(data.len))) return !sync or c.fsync(fd) == 0;
+        self.synced = false;
+        if (n == @as(isize, @intCast(data.len))) return true;
         if (n > 0) _ = c.write(fd, "\n", 1);
         return false;
     }
 
-    /// Whether the disk has every change, once more tried when it refused one.
+    /// Whether the disk has every change for good; one it refused is tried
+    /// once more.
     pub fn saved(self: *Ledger) bool {
-        return !self.unsaved or self.rewrite();
+        if (self.unsaved) return self.rewrite();
+        if (self.synced or self.path.len == 0) return true;
+        var z: [4096]u8 = undefined;
+        const fd = c.open(pathz.pathZ(&z, self.path) catch return false, c.O_WRONLY | c.O_CLOEXEC);
+        if (fd < 0) return self.rewrite();
+        defer _ = c.close(fd);
+        self.synced = c.fsync(fd) == 0;
+        return self.synced or self.rewrite();
     }
 
     fn rewrite(self: *Ledger) bool {
         if (self.path.len == 0) return true;
-        self.unsaved = !self.replaceFile();
-        return !self.unsaved;
+        self.synced = self.replaceFile();
+        self.unsaved = !self.synced;
+        return self.synced;
     }
 
     fn replaceFile(self: *Ledger) bool {
@@ -462,13 +473,14 @@ test "what became of a message, a wish and a move are read back from the file, w
         try t.expect(try l.add(moves));
         // 1. The same message for two recipients: one is read, one asked back.
         try t.expect(l.end(l.find("m-1", "p-b").?, .read, 50));
-        try t.expect(l.want(l.find("m-1", "box/p-c").?, 60));
+        l.want(l.find("m-1", "box/p-c").?, 60);
+        try t.expect(l.write(l.find("m-1", "box/p-c").?));
         // 2. The other went on to a new address, wanted there from then on.
         const m2 = l.find("m-2", "p-b").?;
-        try t.expect(l.want(m2, 70));
+        l.want(m2, 70);
         try t.expect(l.hold(m2, .one, .{ .pid = 7, .start = 8 }));
         try t.expect(try l.move(m2, "p-d", .waiting));
-        try t.expectEqual(@as(usize, 2), l.wanting);
+        try t.expectEqual(@as(usize, 2), l.backs);
         // 3. A known key is not taken twice.
         try t.expect(try l.add(testEntry("m-1", "p-b", 9)));
         try t.expectEqual(State.read, l.find("m-1", "p-b").?.state);
@@ -488,7 +500,8 @@ test "what became of a message, a wish and a move are read back from the file, w
     try t.expect(on == l.findAsked("m-2", "p-b").?);
     try t.expectEqualStrings("again", on.words);
     try t.expect(on.wanted() and on.had == .one and on.holder().eql(.{ .pid = 7, .start = 8 }));
-    try t.expectEqual(@as(usize, 2), l.wanting);
+    try t.expectEqual(@as(usize, 2), l.backs);
+    try t.expect(l.isBack("m-1") and l.isBack("m-2") and !l.isBack("m-3"));
     // 4. Many changes of few messages do not grow the file without end.
     for (0..2000) |i| _ = l.hold(on, .one, .{ .pid = @intCast(i + 10) });
     try t.expect(l.lines <= 2 * l.len() + 256);
