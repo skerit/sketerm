@@ -136,7 +136,7 @@ const sync_attr_path = "/deep/path";
 /// 30 days, well inside the cap, so the assertion measures OUR round
 /// trip and not the engine's policy.
 fn syncAttrExpiresMs() u64 {
-    const ms = @import("util/clock.zig").wallMs();
+    const ms = wallMs();
     const base: u64 = if (ms <= 0) 0 else @intCast(ms);
     return base + 30 * 24 * 60 * 60 * 1000;
 }
@@ -660,6 +660,8 @@ fn pass(comptime msg: []const u8) void {
 }
 
 const nowMs = @import("util/clock.zig").nowMs;
+const wallMs = @import("util/clock.zig").wallMs;
+const mtimeMs = @import("mux/fsserve.zig").mtimeMs;
 
 const nowUs = @import("util/clock.zig").nowUs;
 
@@ -8556,17 +8558,26 @@ const CutServer = struct {
     }
 };
 
-/// The `sketerm-webdl-XXXXXX` of the staged download the helper `pid` writes.
-fn openStage(pid: c.pid_t, out: []u8) ?[]const u8 {
+/// The `sketerm-webdl-XXXXXX` of the staged download the helper `pid` writes
+/// since `since` (`clock.wallMs`). macOS does not say what a process has open:
+/// there it is the one that came since.
+fn openStage(pid: c.pid_t, since: i64, out: []u8) ?[]const u8 {
     var dir_buf: [64:0]u8 = undefined;
-    const fds = std.fmt.bufPrintSentinel(&dir_buf, "/proc/{d}/fd", .{pid}, 0) catch unreachable;
-    const d = c.opendir(fds.ptr) orelse fail("cannot list the helper's files");
+    const linux = builtin.os.tag == .linux;
+    const from = if (linux) std.fmt.bufPrintSentinel(&dir_buf, "/proc/{d}/fd", .{pid}, 0) catch unreachable else "/tmp";
+    const d = c.opendir(from.ptr) orelse fail("cannot list the helper's files");
     defer _ = c.closedir(d);
     while (c.readdir(d)) |ent| {
+        const entry: [*:0]const u8 = @ptrCast(&ent.*.d_name);
         var link: [512]u8 = undefined;
-        const n = c.readlinkat(c.dirfd(d), @ptrCast(&ent.*.d_name), &link, link.len);
-        if (n <= 0) continue;
-        const path = link[0..@intCast(n)];
+        const path = if (linux) blk: {
+            const n = c.readlinkat(c.dirfd(d), entry, &link, link.len);
+            break :blk link[0..@intCast(@max(n, 0))];
+        } else blk: {
+            var st: c.struct_stat = undefined;
+            if (c.fstatat(c.dirfd(d), entry, &st, c.AT_SYMLINK_NOFOLLOW) != 0 or mtimeMs(&st) < since) continue;
+            break :blk std.mem.span(entry);
+        };
         const at = std.mem.indexOf(u8, path, STAGE_PREFIX) orelse continue;
         const len = STAGE_PREFIX.len + 6;
         if (path.len < at + len) continue;
@@ -13043,6 +13054,7 @@ fn runDownloadStages(cl: *Client) void {
         cl.send(proto.DownloadStart{ .view = view_id, .req = 4244, .url = url });
         if (!cl.waitSeq(&cl.dl_offer_seq, offer0, 20_000)) fail("stage 22j4: no offer");
         const id = cl.dl_id;
+        const decided = wallMs();
         cl.send(proto.DownloadDecide{ .view = view_id, .id = id, .path = "cut.bin", .stage = 1 });
         {
             const d = nowMs() + 20_000;
@@ -13053,7 +13065,7 @@ fn runDownloadStages(cl: *Client) void {
         var stage_buf: [64]u8 = undefined;
         const kept_by = nowMs() + 20_000;
         const staged = while (nowMs() < kept_by) {
-            if (openStage(cl.helper, &stage_buf)) |name| break name;
+            if (openStage(cl.helper, decided, &stage_buf)) |name| break name;
             cl.pump(50);
         } else fail("stage 22j4: the download is not staged where this stage looks");
         server.cut.store(true, .release);
