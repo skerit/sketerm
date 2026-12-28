@@ -8389,10 +8389,11 @@ fn waitOcrWordCenter(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u
     if (!ocr.available()) return null;
     const deadline = clock.nowMs() + patience.wait(timeout_ms);
     // A window full of text can take the whole budget to read once, and that picture is from before
-    // the change that is waited for.
+    // the change that is waited for: then the next one counts too, if it comes soon.
     var looks: u32 = 0;
+    var looked_ms = clock.nowMs();
     var last_frame: u64 = 0;
-    while (looks < 2 or clock.nowMs() < deadline) {
+    while (clock.nowMs() < deadline or (looks < 2 and clock.nowMs() < looked_ms + patience.wait(5_000))) {
         // The live head, as `viewerWaitOcr` does: past the harness's
         // backlog cap frames arrive by resync only, and OCR of the last
         // replica frame kept reading a popover still fading in.
@@ -8421,6 +8422,7 @@ fn waitOcrWordCenter(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u
                 };
             }
         }
+        looked_ms = clock.nowMs();
     }
     return null;
 }
