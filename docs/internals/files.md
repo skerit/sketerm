@@ -2,6 +2,39 @@
 
 The rules for copies and cuts are in `src/ui/browser/CLAUDE.md`; here are two of them in full.
 
+## A step of a copy between computers is never waited for alone
+
+Copying a file takes some ten steps at the other computer (write, times, sync, digest, rights,
+name, two looks), and each answer takes as long as the network does. Waiting for each made a folder
+of 42 files of 40 kB take 12 s at 15 ms, two thirds of it for the network, where `tar` takes 0.4.
+
+- **Files of up to 1 MiB in a folder that this attempt made** go up to 64 at a time
+  (`CrossCopy.startSmall`, `turnSmall`). Each takes the steps of `copyFile` in the same order: its
+  text and what follows from it are sent together, and only when the digests agree its rights and
+  its name. It counts as copied after the answer to that. Everything else (a name that may be
+  taken, a file that is there in part, one of two names that a disk may take for one) goes through
+  `copyFile`, one by one, after what was on its way.
+- **A lost connection** takes along what was asked over it. `redoSmall` gives those files to
+  `copyFile`, which looks at what became of each. `begun` counts files that are on their way, so
+  `readBack` compares them, and a sync is asked for only when none is on its way.
+- **A refusal is not tried again**: after one the disk may show a good text from memory. It ends the
+  copy with the words and the marks (`refuse`) of `copyFile`. A cut that has each file synced by
+  itself sends the next one only when the last has its name, so a disk that refuses loses one.
+- **Looks are asked ahead** (`foresee`) where several follow each other and nothing is changed in
+  between: the folders above the target, the check of the whole copy, the last look before the
+  name. What `look` finds asked it takes, the rest is dropped. Once the source of a cut is put
+  aside nothing is asked ahead any more: each file is looked at just before it is deleted.
+- **`Fs.tell` is for a step whose failure was ignored already**: rights and times. The daemon serves
+  one connection in the order of its questions, so whatever follows finds it done.
+- **A daemon without `fs_settle`** (0.2.6 and older) gets 16 at a time, and is asked for the text of
+  a file of up to 256 KiB again instead of for its digest, since it writes a record of each such job
+  to its disk. It still syncs twice for each file.
+
+`smoke-fs` counts the round trips over a bridge that holds every answer back (`slowBridge`).
+
+Still one by one: the folders of a tree (one round trip for each, and one for the listing at the
+end), the sources that a cut deletes, and files that are continued or merged.
+
 ## A cut whose target's disk refused something deletes nothing any more
 
 A cut syncs its copies, compares them and deletes the sources. When the disk refuses a write, that

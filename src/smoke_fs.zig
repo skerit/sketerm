@@ -3197,6 +3197,118 @@ fn bridgeMain(sock_path: []const u8, die_after: u64) u8 {
     }
 }
 
+/// A bridge over a network where every answer takes long, and which counts them instead of taking that time: what the
+/// daemon says is held back until both sides have nothing more to say, and then all of it is let through as one round
+/// trip. Whoever waits for each answer before the next question needs one for each. The count goes into `count_path`.
+fn slowBridge(sock_path: []const u8, count_path: [*:0]const u8) u8 {
+    const QUIET_MS = 15;
+    const fd = @import("util/platform.zig").socketCloexec(c.AF_UNIX, c.SOCK_STREAM, 0);
+    var addr: c.struct_sockaddr_un = undefined;
+    daemon_mod.fillSockaddrUn(&addr, sock_path) catch return 1;
+    if (fd < 0 or c.connect(fd, @ptrCast(&addr), @sizeOf(c.struct_sockaddr_un)) != 0) return 1;
+    const kept: [*]u8 = @ptrCast(c.malloc(KEPT_MAX) orelse return 1);
+    var len: usize = 0;
+    var trips: u32 = 0;
+    while (true) {
+        var pfds = [_]c.struct_pollfd{
+            .{ .fd = 0, .events = c.POLLIN, .revents = 0 },
+            .{ .fd = fd, .events = if (len < KEPT_MAX) c.POLLIN else 0, .revents = 0 },
+        };
+        const ready = c.poll(&pfds, 2, if (len > 0) QUIET_MS else 5000);
+        if (ready == 0 and len > 0) {
+            trips += 1;
+            if (!writeAll(1, kept[0..len])) break;
+            len = 0;
+        }
+        var buf: [65536]u8 = undefined;
+        if (pfds[0].revents != 0) {
+            const n = c.read(0, &buf, buf.len);
+            if (n <= 0 or !writeAll(fd, buf[0..@intCast(n)])) break;
+        }
+        if (pfds[1].revents != 0) {
+            const n = c.read(fd, kept + len, KEPT_MAX - len);
+            if (n <= 0) break;
+            len += @intCast(n);
+        }
+    }
+    const fp = c.fopen(count_path, "wb") orelse return 1;
+    _ = c.fprintf(fp, "%u", trips);
+    _ = c.fclose(fp);
+    return 0;
+}
+
+const KEPT_MAX = 16 << 20;
+
+/// Many small files to another computer and back take a few round trips, however many files there are; one file takes
+/// fewer than it has steps; and a connection that is lost with many of them on their way loses none.
+fn roundTripStage(fs: *fsdrive.Fs, exe: []const u8, sock_far: []const u8, dir: []const u8) void {
+    var paths: [3][256]u8 = undefined;
+    var scripts: [3][256:0]u8 = undefined;
+    const count = std.fmt.bufPrintSentinel(&scripts[0], "{s}/trips", .{dir}, 0) catch unreachable;
+    const slow = std.fmt.bufPrintSentinel(&scripts[1], "{s}/fake-ssh-slow", .{dir}, 0) catch unreachable;
+    const cut = std.fmt.bufPrintSentinel(&scripts[2], "{s}/fake-ssh-cut", .{dir}, 0) catch unreachable;
+    var body: [1024]u8 = undefined;
+    writeScript(slow, std.fmt.bufPrint(&body,
+        \\#!/bin/sh
+        \\exec "{s}" --bridge "{s}" 0 "{s}"
+        \\
+    , .{ exe, sock_far, count }) catch unreachable);
+    writeScript(cut, std.fmt.bufPrint(&body,
+        \\#!/bin/sh
+        \\mkdir "{s}/was-cut" 2>/dev/null && exec "{s}" --bridge "{s}" 14000
+        \\exec "{s}" --bridge "{s}"
+        \\
+    , .{ dir, exe, sock_far, exe, sock_far }) catch unreachable);
+
+    // Empty ones, and some with a folder of their own.
+    const files = 48;
+    runIn(dir, "mkdir -p small/sub && for i in $(seq 40); do head -c $((i * 1999 % 60000)) /dev/urandom > small/f$i; done && " ++
+        "for i in 1 2 3 4 5 6; do echo $i > small/sub/$i; done && : > small/empty && : > small/sub/empty && chmod 640 small/f7 && touch -d @1000000000 small/f8");
+    const small = std.fmt.bufPrint(&paths[0], "{s}/small", .{dir}) catch unreachable;
+    const there = std.fmt.bufPrint(&paths[1], "{s}/small-there", .{dir}) catch unreachable;
+    const back = std.fmt.bufPrint(&paths[2], "{s}/small-back", .{dir}) catch unreachable;
+    _ = c.setenv("SKETERM_SSH", slow.ptr, 1);
+    defer _ = unsetEnv("SKETERM_SSH");
+    const Way = struct { from: []const u8, src: []const u8, to: []const u8, dst: []const u8 };
+    for ([_]Way{ .{ .from = "", .src = small, .to = "ssh:127.0.0.1", .dst = there }, .{ .from = "ssh:127.0.0.1", .src = there, .to = "", .dst = back } }) |way| {
+        const trips = crossTrips(fs, way.from, way.src, way.to, way.dst, count);
+        std.debug.print("smoke-fs: {d} files in {d} round trips\n", .{ files, trips });
+        if (trips >= files) fail("cross: small files wait for one another");
+    }
+    runIn(dir, "diff -r small small-there && diff -r small small-back && test $(stat -c %a%Y small-back/f7) = $(stat -c %a%Y small/f7) && test $(stat -c %Y small-there/f8) = 1000000000");
+
+    var one: [2][256]u8 = undefined;
+    const trips = crossTrips(fs, "", std.fmt.bufPrint(&one[0], "{s}/f9", .{small}) catch unreachable, "ssh:127.0.0.1", std.fmt.bufPrint(&one[1], "{s}/one", .{dir}) catch unreachable, count);
+    std.debug.print("smoke-fs: one file in {d} round trips\n", .{trips});
+    if (trips > 14) fail("cross: one file takes a round trip for every step");
+
+    _ = c.setenv("SKETERM_SSH", cut.ptr, 1);
+    runIn(dir, "rm -r small-there");
+    const job = fs.startCrossCopy("", small, "ssh:127.0.0.1", there, .{ .resumable = true, .no_replace = true }) catch failErr("cross: start small files", fs.lastErr());
+    const end = collectJob(fs, job, 120_000);
+    if (!end.is("done")) failErr("cross: small files after a lost connection", end.messageText());
+    runIn(dir, "test -d was-cut && diff -r small small-there && test -z \"$(ls -A | grep sketerm)\"");
+    std.debug.print("smoke-fs: small files over a slow connection OK\n", .{});
+}
+
+/// The round trips that a copy took.
+fn crossTrips(fs: *fsdrive.Fs, from: []const u8, src: []const u8, to: []const u8, dst: []const u8, count: [*:0]const u8) u32 {
+    _ = c.unlink(count);
+    const job = fs.startCrossCopy(from, src, to, dst, .{ .resumable = true, .no_replace = true }) catch failErr("cross: start over a slow connection", fs.lastErr());
+    const end = collectJob(fs, job, 120_000);
+    if (!end.is("done")) failErr("cross: copy over a slow connection", end.messageText());
+    // The bridge writes it when the job hangs up, which may be after it said that it is done.
+    var buf: [16]u8 = undefined;
+    for (0..2_000) |_| {
+        const got = std.fmt.parseInt(u32, readSmall(std.mem.span(count), &buf), 10) catch {
+            _ = c.usleep(5_000);
+            continue;
+        };
+        return got;
+    }
+    fail("cross: the slow connection did not end");
+}
+
 fn writeAll(fd: c_int, data: []const u8) bool {
     var off: usize = 0;
     while (off < data.len) {
@@ -3793,6 +3905,8 @@ fn crossStage(
             fail("cross: moved root link was dereferenced");
         if (exists(move_link)) fail("cross: moved root link source survived");
     }
+
+    roundTripStage(&fs, exe, sock_src, dir);
 
     // ── link dies mid-transfer: reconnect, resume, same bytes ──
     _ = c.setenv("SKETERM_SSH", ssh_flaky.ptr, 1);
@@ -5376,6 +5490,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             std.fmt.parseInt(u64, std.mem.span(argv[3]), 10) catch 0
         else
             0;
+        if (argv.len > 4) return slowBridge(std.mem.span(argv[2]), argv[4]);
         return bridgeMain(std.mem.span(argv[2]), die_after);
     }
     if (parts.wanted(PARTS.suite)) return parts.run(PARTS.suite, argv);

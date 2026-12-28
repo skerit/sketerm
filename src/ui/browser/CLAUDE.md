@@ -58,7 +58,9 @@ move that fails after the `copied` phase reports "the copy is complete and insta
 retry copies nothing: what was changed since stays on both sides (`CrossCopy.again`), and the rest
 of the source goes. The cross-copy helper pipelines a bounded read/write window
 (`CrossCopy.transferBytes`) and caches verified digests per run (`hashCached`, stat-identity keyed)
-— do not reintroduce stop-and-wait chunking or per-phase full re-hashes of unchanged files.
+— do not reintroduce stop-and-wait chunking or per-phase full re-hashes of unchanged files. Small
+files go many at a time and looks are asked ahead: **a step that waits for one file by itself costs
+a round trip per file** (`docs/internals/files.md`, "A step of a copy between computers").
 
 **The transfers UI is a header button plus the Transfer Center** (`jobpanel.zig`; pure rules in
 `filebrowser/xferlist.zig`): a toolbar menu button beside Search whose ring is the aggregate of LIVE

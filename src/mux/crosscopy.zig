@@ -214,10 +214,20 @@ const CrossCopy = struct {
     /// The folder of the last rename on the disk of the rest.
     last_buf: [4096]u8 = undefined,
     last_len: usize = 0,
+    /// The files of `startSmall` that are on their way, the oldest first, their size, and `reconnects` when the
+    /// first of them began: a connection takes with it what was asked over it.
+    small: std.ArrayListUnmanaged(*Small) = .empty,
+    small_bytes: u64 = 0,
+    small_since: u32 = 0,
+    /// Whether the hidden name of the copy was made by this attempt, so that nothing can be there yet.
+    fresh_stage: bool = false,
+    /// What `look` will be asked for soon, by side (`foresee`).
+    foreseen: [2]std.ArrayListUnmanaged(Foreseen) = .{ .empty, .empty },
 
     const Held = struct { at: []const u8 = "", id: u32 = 0, dev: u64 = 0, kind: platform.Disk.Kind = .other, refused: bool = false };
     const Tree = struct { manifest: *const Manifest, src: []const u8, dst: []const u8 };
     const Far = struct { path: []const u8, dev: u64 };
+    const Foreseen = struct { path: []const u8, req: u32 };
 
     const HashSeen = struct {
         size: u64,
@@ -241,6 +251,12 @@ const CrossCopy = struct {
     const HASH_SEEN_MAX: usize = 200_000;
 
     fn deinitCaches(self: *CrossCopy) void {
+        self.dropSmall();
+        self.small.deinit(self.allocator);
+        for ([_]Side{ .src, .dst }) |side| {
+            self.unforesee(side);
+            self.foreseen[@intFromEnum(side)].deinit(self.allocator);
+        }
         for (self.far.items) |far| self.allocator.free(far.path);
         self.far.deinit(self.allocator);
         if (self.disk) |*disk| disk.end();
@@ -482,6 +498,7 @@ const CrossCopy = struct {
     }
 
     fn redial(self: *CrossCopy, side: Side) bool {
+        self.unforesee(side);
         if (side == .dst) self.dst_gone = true;
         if (self.reconnects >= RECONNECT_BUDGET) {
             self.retryable_transport = true;
@@ -560,11 +577,40 @@ const CrossCopy = struct {
     /// here: dozens of looks for each small file add up.
     fn look(self: *CrossCopy, side: Side, arena: std.mem.Allocator, path: []const u8) fsdrive.Error!fsdrive.Entry {
         const fs = self.fsOf(side);
-        if (self.hostOf(side).len != 0) return fs.statPath(arena, path);
+        if (self.hostOf(side).len != 0) {
+            const asked = &self.foreseen[@intFromEnum(side)];
+            for (asked.items, 0..) |one, i| if (std.mem.eql(u8, one.path, path)) {
+                self.allocator.free(asked.orderedRemove(i).path);
+                return (try fs.answer(arena, one.req, fsdrive.OP_TIMEOUT_MS)).entry orelse fsdrive.Error.BadReply;
+            };
+            return fs.statPath(arena, path);
+        }
         return fsserve.statPath(arena, path, false) orelse {
             fs.setErr(fsserve.errnoName(@as(c_int, -1)));
             return fsdrive.Error.FsOpFailed;
         };
+    }
+
+    /// Ask already what `look` will be asked for, so that several looks at another computer take one round trip.
+    /// Whoever does so changes nothing there before the last of those looks, and ends with `unforesee`.
+    fn foresee(self: *CrossCopy, side: Side, path: []const u8) void {
+        if (self.hostOf(side).len == 0) return;
+        const own = self.allocator.dupe(u8, path) catch return;
+        const fs = self.fsOf(side);
+        const req = fs.ask("stat", .{ .path = path }) catch return self.allocator.free(own);
+        self.foreseen[@intFromEnum(side)].append(self.allocator, .{ .path = own, .req = req }) catch {
+            fs.forget(req);
+            self.allocator.free(own);
+        };
+    }
+
+    fn unforesee(self: *CrossCopy, side: Side) void {
+        const asked = &self.foreseen[@intFromEnum(side)];
+        for (asked.items) |one| {
+            self.fsOf(side).forget(one.req);
+            self.allocator.free(one.path);
+        }
+        asked.clearRetainingCapacity();
     }
 
     /// stat whose "not there" is an ordinary answer (the resume probes
@@ -688,9 +734,12 @@ const CrossCopy = struct {
 
     /// `settle` once in a while (`Settle.step`).
     fn settleStep(self: *CrossCopy) bool {
-        if (self.settle_at.len == 0) return true;
-        if (self.progress.done -| self.settled < settling.MAX_BYTES and nowMs() - self.settled_ms < settling.MAX_MS) return true;
-        return self.settle();
+        return !self.settleDue() or self.settle();
+    }
+
+    fn settleDue(self: *const CrossCopy) bool {
+        return self.settle_at.len > 0 and
+            (self.progress.done -| self.settled >= settling.MAX_BYTES or nowMs() - self.settled_ms >= settling.MAX_MS);
     }
 
     /// Sync the disk that `hold` opened.
@@ -745,16 +794,18 @@ const CrossCopy = struct {
                 if (!self.recoverOrFail(side, "hash", path, err)) return null;
                 continue;
             };
-            if (!end.ok or !end.has_hash) {
-                if (from_disk and std.mem.startsWith(u8, end.messageText(), "sync")) self.refuse();
-                self.fail("hash {s} on {s}: {s}", .{
-                    tailOf(path),                                                               self.hostLabel(side),
-                    if (end.messageText().len > 0) end.messageText() else "no digest returned",
-                });
-                return null;
-            }
-            return end.hash;
+            if ((!end.ok or !end.has_hash) and from_disk and std.mem.startsWith(u8, end.messageText(), "sync")) self.refuse();
+            return self.digestOf(side, path, &end);
         }
+    }
+
+    fn digestOf(self: *CrossCopy, side: Side, path: []const u8, end: *const fsdrive.JobEnd) ?[64]u8 {
+        if (end.ok and end.has_hash) return end.hash;
+        self.fail("hash {s} on {s}: {s}", .{
+            tailOf(path),                                                               self.hostLabel(side),
+            if (end.messageText().len > 0) end.messageText() else "no digest returned",
+        });
+        return null;
     }
 
     /// The files of this computer are read here: a job for each of thousands takes longer than the rest.
@@ -858,7 +909,7 @@ const CrossCopy = struct {
         var arena_meta = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_meta.deinit();
         const sent = self.statProbe(.src, arena_meta.allocator(), src_path);
-        if (sent) |e| self.dst.utimens(part, e.atime_ms, e.mtime_ms) catch {};
+        if (sent) |e| self.dst.tell("utimens", .{ .path = part, .atime_ms = @as(?i64, e.atime_ms), .mtime_ms = @as(?i64, e.mtime_ms) }) catch {};
         const sh = self.hashCached(.src, src_path) orelse return false;
         const before = self.fail_len;
         // The text of a file that is replaced must not be lost to a power cut
@@ -870,9 +921,7 @@ const CrossCopy = struct {
         if (found == null and (resumed_from == 0 or self.retryable_transport)) return false;
         self.fail_len = before;
         if (found == null or !std.mem.eql(u8, &sh, &found.?)) {
-            // A network mount says nothing when its server is full, or only later.
-            const room = self.dst.statFs(parentOf(part)) catch null;
-            const full = room != null and room.?.bavail *| room.?.frsize < size;
+            const full = self.isFull(part, size);
             if (resumed_from > 0 or (allow_resume and self.begun > 0 and self.doubt == self.begun)) {
                 // The staged prefix did not belong to this source after
                 // all, or its computer lost what it got before a restart.
@@ -882,14 +931,7 @@ const CrossCopy = struct {
                 self.notice("staged partial for {s} did not verify -- restarting the file", .{tailOf(dst_path)});
                 return self.copyFile(src_path, dst_path, size, false, false);
             }
-            // Else what was read was changed on the way.
-            const now = self.statProbe(.src, arena_meta.allocator(), src_path);
-            if (now != null and now.?.ctime_ns == self.seen_ns) self.refuse();
-            if (full) {
-                self.fail("{s}: no space left at the destination", .{tailOf(src_path)});
-            } else if (!waiting or self.settle()) {
-                self.fail("{s}: checksum mismatch after transfer", .{tailOf(dst_path)});
-            } // Else the disk refused it, and says so, but memory had let go of it before anybody asked.
+            self.wrongText(src_path, dst_path, waiting, full);
             return false;
         }
         const dh = found.?;
@@ -902,23 +944,366 @@ const CrossCopy = struct {
         // Verification precedes replacement: a corrupt transfer can
         // never destroy the destination that existed before this job.
         if (!self.renameDstClaimed(part, dst_path, &dh, size)) return false;
-        // Rebind the proven digest to what a later verify pass will stat
-        // under the final name, so it does not reread the whole file.
-        _ = arena_meta.reset(.retain_capacity);
-        if (self.statProbe(.dst, arena_meta.allocator(), dst_path)) |e| {
-            if (std.mem.eql(u8, e.kind, "file") and e.size == size)
-                self.hashRemember(.dst, e, &dh);
-            if (sent) |from| self.checkRights(src_path, from.mode, e.mode);
-            if (waiting and e.dev != self.settle_dev) {
-                self.fail("another disk was mounted at {s} during the copy", .{tailOf(std.fs.path.dirname(dst_path) orelse "/")});
-                return false;
-            }
-        }
+        if (self.statProbe(.dst, arena_meta.allocator(), dst_path)) |e|
+            if (!self.arrived(src_path, dst_path, sent, e, &dh, size, waiting)) return false;
         if (!self.progress.entryDone()) {
             self.fail("file-count overflow while copying {s}", .{tailOf(dst_path)});
             return false;
         }
         return self.settleStep();
+    }
+
+    /// Whether `size` bytes have no room beside `path`. A network mount says nothing when its server is full, or only later.
+    fn isFull(self: *CrossCopy, path: []const u8, size: u64) bool {
+        const room = self.dst.statFs(parentOf(path)) catch return false;
+        return room.bavail *| room.frsize < size;
+    }
+
+    /// Say why the copy of a file is not the text that was sent. `seen_ns` is the source as it was sent.
+    fn wrongText(self: *CrossCopy, src_path: []const u8, dst_path: []const u8, waiting: bool, full: bool) void {
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        // Else what was read was changed on the way.
+        const now = self.statProbe(.src, arena.allocator(), src_path);
+        if (now != null and now.?.ctime_ns == self.seen_ns) self.refuse();
+        if (full) {
+            self.fail("{s}: no space left at the destination", .{tailOf(src_path)});
+        } else if (!waiting or self.settle()) {
+            self.fail("{s}: checksum mismatch after transfer", .{tailOf(dst_path)});
+        } // Else the disk refused it, and says so, but memory had let go of it before anybody asked.
+    }
+
+    /// A file on its way, one of many (`startSmall`).
+    const Small = struct {
+        arena: std.heap.ArenaAllocator,
+        /// Not to be looked at any more once the copy failed: the manifest goes first.
+        item: *ManifestItem,
+        size: u64,
+        src: []const u8,
+        dst: []const u8,
+        part: []const u8,
+        waiting: bool,
+        step: enum { read, written, named } = .read,
+        /// What was asked and not read yet, each once.
+        first: ?u32 = null,
+        data: ?u32 = null,
+        sent: ?u32 = null,
+        sum: [2]?u32 = .{ null, null },
+        text: [2]?u32 = .{ null, null },
+        empty: ?u32 = null,
+        write: ?u32 = null,
+        sync: ?u32 = null,
+        name: ?u32 = null,
+        there: ?u32 = null,
+        last: ?u32 = null,
+        /// The source as it was when its text was sent, and the digest of the copy.
+        entry: ?fsdrive.Entry = null,
+        digest: [64]u8 = undefined,
+    };
+
+    /// How many files may be on their way at once, and how many bytes. A daemon that knows no `fs_settle` has more to
+    /// do for each: a record for each digest, and two syncs.
+    const SMALL_FILES: usize = 64;
+    const SMALL_FILES_OLD: usize = 16;
+    const SMALL_BYTES: u64 = 4 << 20;
+    /// Up to this size a daemon without `fs_settle` is asked for the text of a file again and not for its digest: it
+    /// keeps a record of each job, on the disk, which takes longer.
+    const READ_AGAIN: u64 = 256 << 10;
+
+    /// `lost`: `side` does not answer any more, or nobody knows what was answered.
+    const SmallError = error{ Lost, Failed };
+
+    /// Whether `startSmall` may have this file. `fresh` as for `copyFile`: with nothing at the destination there is
+    /// nothing to ask, to keep or to go on with.
+    fn isSmall(self: *const CrossCopy, item: *const ManifestItem, fresh: bool) bool {
+        return fresh and item.kind == .file and item.size <= XFER_CHUNK and !self.again and self.only_if == null and !self.here();
+    }
+
+    /// Begin a file, and go on with those before it while there is no room. Each file takes the steps of `copyFile` in
+    /// their order, and gets its name only once its text was compared, but many are on their way at once: over a
+    /// network the answer to each step takes longer than a small file. It counts when all of it is done
+    /// (`finishSmall`). When a connection is lost `copyFile` does what was on its way once more.
+    fn startSmall(self: *CrossCopy, item: *ManifestItem, src_path: []const u8, dst_path: []const u8) bool {
+        // A cut that has each file synced by itself stops at the first one that the disk refuses, and no other is lost.
+        const most = if (self.move and !self.waits(dst_path)) 1 else if (self.knowsSettle(.src) and self.knowsSettle(.dst)) SMALL_FILES else SMALL_FILES_OLD;
+        while (self.small.items.len > 0 and (self.small.items.len >= most or self.small_bytes + item.size > SMALL_BYTES))
+            if (!self.turnSmall()) return false;
+        if (self.small.items.len == 0) self.small_since = self.reconnects;
+        self.found_file = false;
+        self.other_version = false;
+        self.progress.setFile(src_path);
+        const file = self.addSmall(item, src_path, dst_path) catch {
+            self.fail("out of memory while copying {s}", .{tailOf(src_path)});
+            return false;
+        };
+        self.askSource(file) catch |err| return self.smallFailed(.src, err);
+        return true;
+    }
+
+    fn knowsSettle(self: *CrossCopy, side: Side) bool {
+        return self.hostOf(side).len == 0 or self.fsOf(side).conn.caps.fs_settle;
+    }
+
+    fn addSmall(self: *CrossCopy, item: *ManifestItem, src_path: []const u8, dst_path: []const u8) !*Small {
+        const file = try self.allocator.create(Small);
+        errdefer self.allocator.destroy(file);
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        const src = try a.dupe(u8, src_path);
+        const part = try std.fmt.allocPrint(a, "{s}" ++ PART_SUFFIX, .{dst_path});
+        file.* = .{ .arena = arena, .item = item, .size = item.size, .src = src, .dst = part[0..dst_path.len], .part = part, .waiting = self.waits(dst_path) };
+        try self.small.append(self.allocator, file);
+        self.small_bytes += item.size;
+        return file;
+    }
+
+    fn askSource(self: *CrossCopy, file: *Small) fsdrive.Error!void {
+        const away = self.src_host.len > 0;
+        if (away) file.first = try self.src.ask("stat", .{ .path = file.src });
+        if (file.size > 0) file.data = try self.src.readSubmit(file.src, 0, @intCast(file.size));
+        if (!away) return;
+        file.sent = try self.src.ask("stat", .{ .path = file.src });
+        try self.askDigest(.src, file, file.src);
+    }
+
+    fn askDigest(self: *CrossCopy, side: Side, file: *Small, path: []const u8) fsdrive.Error!void {
+        const at = @intFromEnum(side);
+        if (self.knowsSettle(side) or file.size > READ_AGAIN) {
+            file.sum[at] = try self.fsOf(side).ask("hash", .{ .path = path, .lazy = true });
+        } else file.text[at] = try self.fsOf(side).readSubmit(path, 0, @intCast(file.size + 1));
+    }
+
+    /// Everything that was begun is copied.
+    fn finishSmall(self: *CrossCopy) bool {
+        while (self.small.items.len > 0) if (!self.turnSmall()) return false;
+        return true;
+    }
+
+    /// Each file one step further, the oldest first.
+    fn turnSmall(self: *CrossCopy) bool {
+        var i: usize = 0;
+        while (i < self.small.items.len) {
+            if (self.canceled()) return false;
+            if (self.reconnects != self.small_since) return self.redoSmall();
+            const file = self.small.items[i];
+            const step = file.step;
+            (switch (step) {
+                .read => self.sendSmall(file),
+                .written => self.nameSmall(file),
+                .named => self.endSmall(file),
+            }) catch |err| switch (err) {
+                error.Lost => return self.redoSmall(),
+                error.Failed => return false,
+            };
+            if (step == .named) self.freeSmall(self.small.orderedRemove(i)) else i += 1;
+        }
+        return true;
+    }
+
+    fn freeSmall(self: *CrossCopy, file: *Small) void {
+        self.small_bytes -= file.size;
+        file.arena.deinit();
+        self.allocator.destroy(file);
+    }
+
+    fn dropSmall(self: *CrossCopy) void {
+        for (self.small.items) |file| self.freeSmall(file);
+        self.small.clearRetainingCapacity();
+    }
+
+    /// An op could not even be sent: true when what was on its way is copied nevertheless.
+    fn smallFailed(self: *CrossCopy, side: Side, err: fsdrive.Error) bool {
+        if (isTransportError(err) and !self.reconnect(side)) return false;
+        return self.redoSmall();
+    }
+
+    /// Copy what is on its way one by one, after whatever came of it. What has its name already is found by its text.
+    fn redoSmall(self: *CrossCopy) bool {
+        self.unforesee(.src);
+        self.unforesee(.dst);
+        self.src.cancelSubmitted();
+        self.dst.cancelSubmitted();
+        defer self.found_file = false;
+        while (self.small.items.len > 0) {
+            const file = self.small.items[0];
+            var arena = std.heap.ArenaAllocator.init(self.allocator);
+            defer arena.deinit();
+            self.seen_ns = file.item.ctime_ns;
+            if (!self.copyFile(file.src, file.dst, file.size, true, false)) return false;
+            if (!self.sourceIs(file, self.statRequired(.src, arena.allocator(), file.src) orelse return false)) return false;
+            self.freeSmall(self.small.orderedRemove(0));
+        }
+        return true;
+    }
+
+    fn sourceIs(self: *CrossCopy, file: *const Small, now: fsdrive.Entry) bool {
+        if (file.item.matches(now)) return true;
+        self.fail("source changed while copying: {s}", .{tailOf(file.src)});
+        return false;
+    }
+
+    /// The reply to one of the asks of a file, null when it was refused.
+    fn replyTo(self: *CrossCopy, side: Side, file: *Small, asked: *?u32) SmallError!?fsdrive.Reply {
+        const req = asked.* orelse return error.Lost;
+        asked.* = null;
+        const patience = fsdrive.OP_TIMEOUT_MS + fsdrive.uploadBudgetMs(self.small_bytes);
+        return self.fsOf(side).answer(file.arena.allocator(), req, patience) catch |err| {
+            if (err == fsdrive.Error.FsOpFailed) return null;
+            return self.lose(side, err);
+        };
+    }
+
+    fn lose(self: *CrossCopy, side: Side, err: fsdrive.Error) SmallError {
+        return if (isTransportError(err) and !self.reconnect(side)) error.Failed else error.Lost;
+    }
+
+    /// The digest of the text that is at `path`, which `askDigest` asked for if that is another computer.
+    fn digestFor(self: *CrossCopy, side: Side, file: *Small, path: []const u8) SmallError![64]u8 {
+        if (self.hostOf(side).len == 0) return self.hashHere(path, false) orelse error.Failed;
+        if (file.text[@intFromEnum(side)]) |req| {
+            file.text[@intFromEnum(side)] = null;
+            var text = (try self.textOf(side, req, path)).data;
+            defer text.deinit(self.allocator);
+            var digest: [Sha256.digest_length]u8 = undefined;
+            Sha256.hash(text.items, &digest, .{});
+            return std.fmt.bytesToHex(digest, .lower);
+        }
+        const started = try self.replyTo(side, file, &file.sum[@intFromEnum(side)]) orelse {
+            self.failOp(side, "hash", path, fsdrive.Error.FsOpFailed);
+            return error.Failed;
+        };
+        const end = self.fsOf(side).waitJobAlive(started.job, 120_000) catch |err| return self.lose(side, err);
+        return self.digestOf(side, path, &end) orelse error.Failed;
+    }
+
+    fn textOf(self: *CrossCopy, side: Side, req: u32, path: []const u8) SmallError!fsdrive.PendingOp {
+        return self.fsOf(side).awaitSubmitted(req, fsdrive.OP_TIMEOUT_MS + fsdrive.uploadBudgetMs(self.small_bytes)) catch |err| {
+            if (err != fsdrive.Error.FsOpFailed) return self.lose(side, err);
+            self.failOp(side, "read", path, err);
+            return error.Failed;
+        };
+    }
+
+    /// The text is here: send it.
+    fn sendSmall(self: *CrossCopy, file: *Small) SmallError!void {
+        const a = file.arena.allocator();
+        const away = self.src_host.len > 0;
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(self.allocator);
+        const seen = if (away) (try self.replyTo(.src, file, &file.first) orelse {
+            self.failOp(.src, "stat", file.src, fsdrive.Error.FsOpFailed);
+            return error.Failed;
+        }).entry orelse return error.Lost else null;
+        if (seen) |now| {
+            if (!self.sourceIs(file, now)) return error.Failed;
+            file.item.mode_alone = now.mode_alone;
+        }
+        if (file.data) |req| {
+            file.data = null;
+            text = (try self.textOf(.src, req, file.src)).data;
+        }
+        // Shorter or longer than it was: `copyFile` has the words for that.
+        if (text.items.len != file.size) return error.Lost;
+        file.entry = if (away) if (try self.replyTo(.src, file, &file.sent)) |reply| reply.entry else null else self.look(.src, a, file.src) catch null;
+        self.askWritten(file, text.items) catch |err| return self.lose(.dst, err);
+        file.step = .written;
+    }
+
+    fn askWritten(self: *CrossCopy, file: *Small, text: []const u8) fsdrive.Error!void {
+        self.dst.lazy = file.waiting;
+        defer self.dst.lazy = false;
+        var flags = fsdrive.WriteFlags{ .create = true, .truncate = true, .keep = !file.waiting };
+        if (self.dst.conn.caps.fs_create_mode) flags.mode = 0o600 else {
+            file.empty = try self.dst.askWrite(file.part, 0, "", flags);
+            try self.dst.tell("chmod", .{ .path = file.part, .mode = @as(u32, 0o600) });
+        }
+        file.write = try self.dst.askWrite(file.part, 0, text, flags);
+        if (file.entry) |e| try self.dst.tell("utimens", .{ .path = file.part, .atime_ms = @as(?i64, e.atime_ms), .mtime_ms = @as(?i64, e.mtime_ms) });
+        if (!file.waiting) {
+            delayForTest("SKETERM_FSJOB_WRITTEN_DELAY_MS");
+            file.sync = try self.dst.ask("fsync", .{ .path = file.part });
+        }
+        if (self.dst_host.len > 0) try self.askDigest(.dst, file, file.part);
+    }
+
+    /// The text arrived: compare it, and give it its name.
+    fn nameSmall(self: *CrossCopy, file: *Small) SmallError!void {
+        const size = file.size;
+        if (file.empty != null and try self.replyTo(.dst, file, &file.empty) == null) return self.smallRefused(file, 0);
+        const wrote = try self.replyTo(.dst, file, &file.write) orelse return self.smallRefused(file, size);
+        if (wrote.written != size) {
+            self.refuse();
+            self.fail("write {s} on {s}: {d} of {d} bytes accepted", .{ tailOf(file.part), self.hostLabel(.dst), wrote.written, size });
+            return error.Failed;
+        }
+        if (!file.waiting and try self.replyTo(.dst, file, &file.sync) == null) {
+            const before = self.fail_len;
+            self.progress.setFile(file.src);
+            self.failOp(.dst, "fsync", file.part, fsdrive.Error.FsOpFailed);
+            if (!isNoEnt(self.dst)) self.refusedText(file.part, size, before);
+            return error.Failed;
+        }
+        const sent = if (self.src_host.len == 0) self.hashCached(.src, file.src) orelse return error.Failed else blk: {
+            const digest = try self.digestFor(.src, file, file.src);
+            if (file.entry) |e| self.hashRemember(.src, e, &digest);
+            break :blk digest;
+        };
+        file.digest = try self.digestFor(.dst, file, file.part);
+        if (!std.mem.eql(u8, &sent, &file.digest)) {
+            self.seen_ns = file.item.ctime_ns;
+            self.wrongText(file.src, file.dst, file.waiting, self.isFull(file.part, size));
+            return error.Failed;
+        }
+        if (!self.carryAttrs(file.src, file.part, false)) return error.Failed;
+        if (self.reconnects != self.small_since) return error.Lost;
+        self.askNamed(file) catch |err| return self.lose(.dst, err);
+        file.step = .named;
+    }
+
+    fn smallRefused(self: *CrossCopy, file: *Small, len: usize) SmallError {
+        self.progress.setFile(file.src);
+        self.writeRefused(file.part, len, fsdrive.Error.FsOpFailed);
+        return error.Failed;
+    }
+
+    fn askNamed(self: *CrossCopy, file: *Small) fsdrive.Error!void {
+        self.dst.lazy = file.waiting;
+        defer self.dst.lazy = false;
+        if (file.entry) |e| _ = self.giveRights(file.src, file.part, e.mode, e.mode_alone);
+        file.name = try self.dst.ask("rename", .{ .path = file.part, .to = file.dst });
+        file.there = try self.dst.ask("stat", .{ .path = file.dst });
+        if (self.src_host.len > 0) file.last = try self.src.ask("stat", .{ .path = file.src });
+    }
+
+    /// It has its name: see that it is there, and that the source is still what was sent.
+    fn endSmall(self: *CrossCopy, file: *Small) SmallError!void {
+        const a = file.arena.allocator();
+        if (try self.replyTo(.dst, file, &file.name) == null) {
+            self.failOp(.dst, "rename", file.dst, fsdrive.Error.FsOpFailed);
+            return error.Failed;
+        }
+        self.noteRename(file.dst);
+        const there = if (try self.replyTo(.dst, file, &file.there)) |reply| reply.entry else null;
+        if (there) |e| if (!self.arrived(file.src, file.dst, file.entry, e, &file.digest, file.size, file.waiting)) return error.Failed;
+        const now = if (self.src_host.len > 0) (try self.replyTo(.src, file, &file.last) orelse {
+            self.failOp(.src, "stat", file.src, fsdrive.Error.FsOpFailed);
+            return error.Failed;
+        }).entry orelse return error.Lost else self.statRequired(.src, a, file.src) orelse return error.Failed;
+        if (!self.sourceIs(file, now)) return error.Failed;
+        if (self.progress.add(file.size) and self.progress.entryDone()) return;
+        self.fail("progress overflow while copying {s}", .{tailOf(file.dst)});
+        return error.Failed;
+    }
+
+    /// The copy `e` has its final name: remember its digest for it, so that a later look does not read the whole file
+    /// again, and see what it became.
+    fn arrived(self: *CrossCopy, src_path: []const u8, dst_path: []const u8, sent: ?fsdrive.Entry, e: fsdrive.Entry, digest: *const [64]u8, size: u64, waiting: bool) bool {
+        if (std.mem.eql(u8, e.kind, "file") and e.size == size) self.hashRemember(.dst, e, digest);
+        if (sent) |from| self.checkRights(src_path, from.mode, e.mode);
+        if (!waiting or e.dev == self.settle_dev) return true;
+        self.fail("another disk was mounted at {s} during the copy", .{tailOf(std.fs.path.dirname(dst_path) orelse "/")});
+        return false;
     }
 
     /// The disk that `path` is on. One of another computer is `other` unless its daemon says what it is.
@@ -1229,7 +1614,7 @@ const CrossCopy = struct {
             self.dst.chmod(dst_path, mode) catch {};
             return true;
         };
-        self.dst.chmodExact(dst_path, alone orelse mode) catch {};
+        self.dst.tell("chmod", .{ .path = dst_path, .mode = alone orelse mode, .exact = true }) catch {};
         return kept;
     }
 
@@ -1712,6 +2097,8 @@ const CrossCopy = struct {
         if (self.already) |*set| if (!root_ours) set.set(root_at);
         self.tree = .{ .manifest = manifest, .src = src_root, .dst = dst_root };
         for (manifest.items.items, 0..) |*item, at| {
+            // Of what is on its way nobody can vouch.
+            if (self.settleDue() and !(self.finishSmall() and self.settleStep())) return false;
             self.begun = at + 1;
             var sbuf: [4096]u8 = undefined;
             var dbuf: [4096]u8 = undefined;
@@ -1723,6 +2110,13 @@ const CrossCopy = struct {
                 self.fail("destination path too long under {s}", .{tailOf(dst_root)});
                 return false;
             };
+            const fresh = item.kind == .file and if (std.fs.path.dirname(item.rel)) |rel| if (manifest.indexOf(rel)) |i| ours.isSet(i) else false else root_ours;
+            const small = !twins.isSet(at) and self.isSmall(item, fresh);
+            if (small and self.src_host.len > 0) {
+                if (!self.startSmall(item, sp, dp)) return false;
+                continue;
+            }
+            if (!small and item.kind != .dir and !self.finishSmall()) return false;
             var stat_arena = std.heap.ArenaAllocator.init(self.allocator);
             defer stat_arena.deinit();
             const current = self.statRequired(.src, stat_arena.allocator(), sp) orelse return false;
@@ -1731,6 +2125,10 @@ const CrossCopy = struct {
             if (!item.matches(current)) {
                 self.fail("source changed while copying: {s}", .{tailOf(sp)});
                 return false;
+            }
+            if (small) {
+                if (!self.startSmall(item, sp, dp)) return false;
+                continue;
             }
             // It was there. Either somebody took it away, or this is the folder below a disk that is not mounted.
             if (self.again and !(self.present(.dst, dp) orelse false)) return self.copyGone("{s} is missing", dp);
@@ -1748,7 +2146,6 @@ const CrossCopy = struct {
                     if (self.already) |*set| set.set(at);
                 },
                 .file => {
-                    const fresh = if (std.fs.path.dirname(item.rel)) |rel| if (manifest.indexOf(rel)) |i| ours.isSet(i) else false else root_ours;
                     if (!self.copyFile(sp, dp, item.size, allow_resume, fresh)) return false;
                     if (self.already) |*set| if (self.found_file) set.set(at);
                     _ = stat_arena.reset(.retain_capacity);
@@ -1772,22 +2169,42 @@ const CrossCopy = struct {
                 };
             };
         }
-        var i = manifest.items.items.len;
+        if (!self.finishSmall()) return false;
+        // From the deepest folder up to the root. Nobody waits for each, so a connection that was lost takes some along:
+        // those are done once more.
+        var i = root_at + 1;
         while (i > 0) {
-            i -= 1;
-            const item = &manifest.items.items[i];
-            if (item.kind != .dir or !(self.staged or ours.isSet(i))) continue;
-            var sbuf: [4096]u8 = undefined;
-            var dbuf: [4096]u8 = undefined;
-            const sp = treePath(&sbuf, src_root, item.rel) orelse continue;
-            const dp = treePath(&dbuf, dst_root, item.rel) orelse continue;
-            _ = self.giveRights(sp, dp, item.mode, item.mode_alone);
-            self.dst.utimens(dp, item.atime_ms, item.mtime_ms) catch {};
+            const from = i;
+            const since = self.reconnects;
+            var told: usize = 0;
+            while (i > 0 and told < FOLDERS_TOLD) {
+                i -= 1;
+                if (i == 0) {
+                    if (self.staged or root_ours) self.endFolder(src_root, dst_root, root.mode, root.mode_alone, root.atime_ms, root.mtime_ms);
+                    break;
+                }
+                const item = &manifest.items.items[i - 1];
+                if (item.kind != .dir or !(self.staged or ours.isSet(i - 1))) continue;
+                var sbuf: [4096]u8 = undefined;
+                var dbuf: [4096]u8 = undefined;
+                const sp = treePath(&sbuf, src_root, item.rel) orelse continue;
+                const dp = treePath(&dbuf, dst_root, item.rel) orelse continue;
+                self.endFolder(sp, dp, item.mode, item.mode_alone, item.atime_ms, item.mtime_ms);
+                told += 1;
+            }
+            _ = self.present(.dst, dst_root);
+            if (self.retryable_transport) return false;
+            if (self.reconnects != since) i = from;
         }
-        if (!self.staged and !root_ours) return true;
-        _ = self.giveRights(src_root, dst_root, root.mode, root.mode_alone);
-        self.dst.utimens(dst_root, root.atime_ms, root.mtime_ms) catch {};
         return true;
+    }
+
+    const FOLDERS_TOLD: usize = 64;
+
+    /// Nothing is made in this folder any more: give it the rights and the times of its source.
+    fn endFolder(self: *CrossCopy, src_path: []const u8, dst_path: []const u8, mode: u32, alone: ?u32, atime_ms: i64, mtime_ms: i64) void {
+        _ = self.giveRights(src_path, dst_path, mode, alone);
+        self.dst.tell("utimens", .{ .path = dst_path, .atime_ms = @as(?i64, atime_ms), .mtime_ms = @as(?i64, mtime_ms) }) catch {};
     }
 
     /// Copy everything, have it on the disk, and see that the source is still what was copied.
@@ -1799,7 +2216,10 @@ const CrossCopy = struct {
         self.progress.emitNow();
         self.seen_ns = root.ctime_ns;
         const copied = switch (manifestKind(root.kind)) {
-            .file => self.copyFile(src_root, dst_root, root.size, allow_resume, false),
+            .file => if (self.isSmall(&manifest.items.items[0], self.fresh_stage))
+                self.startSmall(&manifest.items.items[0], src_root, dst_root) and self.finishSmall()
+            else
+                self.copyFile(src_root, dst_root, root.size, allow_resume, false),
             .link => self.copyLink(root.target orelse {
                 self.fail("source symlink has no readable target: {s}", .{tailOf(src_root)});
                 return false;
@@ -1948,15 +2368,26 @@ const CrossCopy = struct {
             self.fail("destination no longer proves copied directory {s}", .{tailOf(dst_root)});
             return false;
         }
+        var asked: usize = 0;
+        defer for ([_]Side{ .src, .dst }) |side| self.unforesee(side);
         for (manifest.items.items, 0..) |*item, at| {
             var sbuf: [4096]u8 = undefined;
             var dbuf: [4096]u8 = undefined;
+            while (asked < @min(at + LOOKS_AHEAD, manifest.items.items.len)) : (asked += 1) {
+                const next = &manifest.items.items[asked];
+                if (self.isLeft(asked)) continue;
+                if (next.kind == .file) self.foresee(.src, treePath(&sbuf, src_root, next.rel) orelse return false);
+                self.foresee(.dst, treePath(&dbuf, dst_root, next.rel) orelse return false);
+            }
             const sp = treePath(&sbuf, src_root, item.rel) orelse return false;
             const dp = treePath(&dbuf, dst_root, item.rel) orelse return false;
             if (!self.isLeft(at) and !self.verifyEntry(item, sp, dp, false)) return false;
         }
         return true;
     }
+
+    /// How many entries `verifyDestination` asks for ahead.
+    const LOOKS_AHEAD: usize = 64;
 
     /// One entry of `verifyDestination`; `from_disk` does not believe what is only in memory there.
     fn verifyEntry(self: *CrossCopy, item: *const ManifestItem, sp: []const u8, dp: []const u8, from_disk: bool) bool {
@@ -2106,16 +2537,27 @@ const CrossCopy = struct {
     fn diskRoot(self: *CrossCopy) ?[]const u8 {
         // With "/." after it a link leads to its folder.
         const Look = struct {
+            fn place(buf: *[4096]u8, folder: []const u8) ?[]const u8 {
+                return std.fmt.bufPrint(buf, "{s}/.", .{if (folder.len == 1) "" else folder}) catch null;
+            }
+
             fn disk(cc: *CrossCopy, folder: []const u8) ?u64 {
                 var path: [4096]u8 = undefined;
                 var arena = std.heap.ArenaAllocator.init(cc.allocator);
                 defer arena.deinit();
-                const at = std.fmt.bufPrint(&path, "{s}/.", .{if (folder.len == 1) "" else folder}) catch return null;
+                const at = place(&path, folder) orelse return null;
                 return (cc.statProbe(.dst, arena.allocator(), at) orelse return null).dev;
             }
         };
         // A folder that is merged into may be where a disk belongs.
         var at = if (self.no_replace) self.home[1] else self.dst_path;
+        defer self.unforesee(.dst);
+        var above = at;
+        while (true) : (above = parentOf(above)) {
+            var path: [4096]u8 = undefined;
+            if (Look.place(&path, above)) |place| self.foresee(.dst, place);
+            if (above.len <= 1) break;
+        }
         const disk = Look.disk(self, at) orelse if (self.no_replace) return null else blk: {
             at = self.home[1];
             break :blk Look.disk(self, at) orelse return null;
@@ -2798,6 +3240,9 @@ const CrossCopy = struct {
         while (true) {
             var arena = std.heap.ArenaAllocator.init(self.allocator);
             defer arena.deinit();
+            defer self.unforesee(.dst);
+            // The last is for `verifyDestination`.
+            for ([_][]const u8{ stage, dst_root, stage }) |path| self.foresee(.dst, path);
             const staged = self.statProbe(.dst, arena.allocator(), stage);
             const final = self.statProbe(.dst, arena.allocator(), dst_root);
             if (staged) |staged_root| {
@@ -3610,6 +4055,7 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
     const staged_root = spec.no_replace and !again and
         resume_phase < fsjournal.phaseRank("copied");
     cc.staged = staged_root;
+    cc.fresh_stage = staged_root and spec.destination_stage.len == 0;
     var copy_dst = spec.dst;
     if (staged_root) {
         copy_dst = durable.destination_stage;
