@@ -1525,6 +1525,17 @@ fn editorChromeStage(allocator: std.mem.Allocator, rt: []const u8, sock_path: [:
         return "the gutter menu lost its Copy Line Number row";
     defer allocator.free(copy.id);
     if (!hub.doAction(allocator, copy.id, 0)) return "activating Copy Line Number over AT-SPI failed";
+    {
+        // What the row says is there before its menu is gone from the screen.
+        var wait = rig.within(5_000);
+        while (wait.more()) {
+            const said = rig.ask(struct { status: []const u8 = "" }, .{ .cmd = "editor-status", .pane = epane }) orelse continue;
+            if (std.mem.indexOf(u8, said.status, "Copied line number ") != null) break;
+        } else {
+            rig.say("its menu is {s}", .{if (tabPopup(app) == null) "closed" else "open"});
+            return "activating Copy Line Number did nothing";
+        }
+    }
     _ = waitTabPopup(app, false, 5_000);
     var line_no: [16]u8 = undefined;
     var line_len: usize = 0;
@@ -1544,8 +1555,7 @@ fn editorChromeStage(allocator: std.mem.Allocator, rt: []const u8, sock_path: [:
             } else |err| got = @errorName(err);
         }
         if (line_len == 0) {
-            const said = rig.ask(struct { status: []const u8 = "" }, .{ .cmd = "editor-status", .pane = epane });
-            rig.say("on the clipboard: {s}; the status line: {s}", .{ got, if (said) |r| r.status else rig.answer });
+            rig.say("on the clipboard: {s}", .{got});
             return "Copy Line Number put no line number on the clipboard";
         }
     }
