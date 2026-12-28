@@ -1030,6 +1030,9 @@ pub const Client = struct {
     read_only: bool = false,
     /// Disks that the client writes to and will ask a sync of (`hold_disk`).
     disks: std.ArrayListUnmanaged(settle.Settle) = .empty,
+    /// The file it writes and will ask an `fsync` of, open since its first write: who opens it later may not be told
+    /// of a write that failed (`fsdrive.WriteFlags.keep`).
+    part_fd: c_int = -1,
     /// A watcher (`AttachReq.view_only`): its input and resize are
     /// dropped until it acquires control. See `drivesTerminal`.
     view_only: bool = false,
@@ -1107,6 +1110,7 @@ pub const Client = struct {
     pub fn deinit(self: *Client) void {
         _ = c.close(self.fd);
         for (self.disks.items) |*disk| disk.end();
+        if (self.part_fd >= 0) _ = c.close(self.part_fd);
         self.disks.deinit(self.allocator);
         self.rbuf.deinit(self.allocator);
         self.wbuf.deinit(self.allocator);

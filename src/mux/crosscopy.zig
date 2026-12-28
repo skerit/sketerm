@@ -778,6 +778,7 @@ const CrossCopy = struct {
             const flags = self.partFlags(part, 0) orelse return false;
             if (!self.writeChunk(part, 0, &.{}, flags)) return false;
         }
+        if (!waiting) delayForTest("SKETERM_FSJOB_WRITTEN_DELAY_MS");
         // The version whose text was just sent, if the two hashes agree. Asked
         // later, a source saved again would lend its time to the older text.
         var arena_meta = std.heap.ArenaAllocator.init(self.allocator);
@@ -1165,7 +1166,7 @@ const CrossCopy = struct {
     /// The flags for a write to the partial at `off`, which nobody else can read
     /// until it is whole. Null when it failed.
     fn partFlags(self: *CrossCopy, part: []const u8, off: u64) ?fsdrive.WriteFlags {
-        const flags = fsdrive.WriteFlags{ .create = true, .truncate = off == 0 };
+        const flags = fsdrive.WriteFlags{ .create = true, .truncate = off == 0, .keep = !self.dst.lazy };
         while (true) {
             return self.dst.privateFlags(part, flags) catch |err| {
                 if (!self.recoverOrFail(.dst, "write", part, err)) return null;

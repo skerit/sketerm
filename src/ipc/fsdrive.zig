@@ -128,6 +128,9 @@ pub const WriteFlags = struct {
     mode: ?u32 = null,
     /// The program opened the file before it became read-only.
     held: bool = false,
+    /// The daemon keeps the file open until it is asked to `fsync` it, and does that through what wrote it: to anybody
+    /// else Linux may not tell that a write failed. An older daemon opens it once more.
+    keep: bool = false,
 
     fn byte(self: WriteFlags) u8 {
         var b: u8 = 0;
@@ -137,6 +140,7 @@ pub const WriteFlags = struct {
         if (self.exclusive) b |= 8;
         if (self.mode != null) b |= 16;
         if (self.held) b |= 32;
+        if (self.keep) b |= 64;
         return b;
     }
 };

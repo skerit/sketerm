@@ -381,6 +381,22 @@ fn syncParentDir(path: []const u8, what: []const u8) void {
         log.info("fs {s}: fsync of '{s}' refused ({s}); the change stands but is not yet durable", .{ what, parent, fsserve.errnoName(@as(c_int, -1)) });
 }
 
+/// The file of `fd` through the descriptor that wrote it first, if this client had it kept, and that is closed then.
+fn syncWritten(cl: *Client, fd: c_int) c_int {
+    if (!sameOpenFile(cl.part_fd, fd)) return c.fsync(fd);
+    defer cl.part_fd = -1;
+    const rc = c.fsync(cl.part_fd);
+    const why = std.c._errno().*;
+    _ = c.close(cl.part_fd);
+    std.c._errno().* = why;
+    return rc;
+}
+
+fn sameOpenFile(a: c_int, b: c_int) bool {
+    var st: [2]c.struct_stat = undefined;
+    return a >= 0 and c.fstat(a, &st[0]) == 0 and c.fstat(b, &st[1]) == 0 and st[0].st_dev == st[1].st_dev and st[0].st_ino == st[1].st_ino;
+}
+
 pub fn handleFsOp(self: *Daemon, cl: *Client, payload: []const u8) void {
     const parsed = std.json.parseFromSlice(FsOpReq, self.allocator, payload, .{
         .ignore_unknown_fields = true,
@@ -714,7 +730,7 @@ pub fn handleFsOp(self: *Daemon, cl: *Client, payload: []const u8) void {
             .failed => |rc| return fsReplyErr(cl, r.req, fsserve.errnoName(rc)),
         };
         defer _ = c.close(fd);
-        const rc = c.fsync(fd);
+        const rc = syncWritten(cl, fd);
         if (rc != 0) return fsReplyErr(cl, r.req, fsserve.errnoName(rc));
         cl.queueJson(.fs_reply, .{ .req = r.req, .ok = true });
     } else if (std.mem.eql(u8, r.op, "statfs")) {
@@ -1809,7 +1825,7 @@ pub fn fsApps(self: *Daemon, cl: *Client, r: FsOpReq) void {
 
 /// fs_write payload: [u32 req][u64 off][u8 flags][u16 path_len]
 /// [path][data]. flags bit0=create bit1=truncate bit2=append
-/// bit3=exclusive bit4=[u32 mode] before the data bit5=held.
+/// bit3=exclusive bit4=[u32 mode] before the data bit5=held bit6=keep.
 pub fn handleFsWrite(self: *Daemon, cl: *Client, payload: []const u8) void {
     _ = self;
     if (payload.len < 15) {
@@ -1857,7 +1873,10 @@ pub fn handleFsWrite(self: *Daemon, cl: *Client, payload: []const u8) void {
             return fsReplyErr(cl, req, @tagName(why));
         },
     };
-    defer _ = c.close(fd);
+    var open = true;
+    defer if (open) {
+        _ = c.close(fd);
+    };
 
     var written: usize = 0;
     while (written < data.len) {
@@ -1867,6 +1886,13 @@ pub fn handleFsWrite(self: *Daemon, cl: *Client, payload: []const u8) void {
             c.pwrite(fd, data.ptr + written, data.len - written, @intCast(off + written));
         if (n <= 0) return fsReplyErr(cl, req, fsserve.errnoName(@as(c_int, @intCast(n))));
         written += @intCast(n);
+    }
+    if (flags & 64 != 0) {
+        open = false;
+        if (!sameOpenFile(cl.part_fd, fd)) {
+            if (cl.part_fd >= 0) _ = c.close(cl.part_fd);
+            cl.part_fd = fd;
+        } else if (c.close(fd) != 0) return fsReplyErr(cl, req, fsserve.errnoName(@as(c_int, -1))); // a mount may tell only now
     }
     cl.queueJson(.fs_reply, .{ .req = req, .ok = true, .written = written });
 }
