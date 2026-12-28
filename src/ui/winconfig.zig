@@ -1042,6 +1042,7 @@ pub fn applyConfigChangeOpts(self: *Window, new_cfg: *const Config, opts: ApplyO
         self.setTabPosition(self.config.tab_position);
     }
     self.tabbar.refreshCloseButtons();
+    self.tabbar.ensureTick(); // `tab_glow_fps`, before a slow tick is over
 
     // Window-level flags.
     self.search.force_cs = self.config.search_case_sensitive;

@@ -359,6 +359,7 @@ that framebuffer and costs nothing extra.
 | `shell_integration` | bool/enum | `true` | Accepts `auto` (= true) and `off` (= false) as well as the bool forms. Injects the OSC 7/133 scripts into zsh/fish/bash at spawn; they also tell sketerm the command line that runs. |
 | `notify_command_secs` | int | `15` | Desktop-notify when a command in a non-visible pane finishes after at least this many seconds. `0` = off. Needs OSC 133. |
 | `track_tab_activity` | bool | `true` | Per-tab activity indicator, computed in the event drain so it works for unfocused tabs. |
+| `tab_glow_fps` | int | `30` | How many times a second the glow of a busy background tab is drawn, `5`..`60`; its inactivity warning flashes at the same rate. Out of range is a parse error. Fewer cost less processor time and look less smooth, but the glow moves just as fast. |
 | `inactive_warn_secs` | int | `60` | Silence before a tab's inactivity warning fires. The toggle itself is per-tab (right-click a tab); this is the shared threshold. |
 | `tab_ack_delay_secs` | float | `1.0` | Clamped 0..6. How long a tab must stay selected before viewing it clears its inactivity warning. |
 | `image_memory_mb` | int | `320` | Per-pane target for retained decoded-image memory; past it the oldest images are evicted FIFO. It is a retention budget, not a per-image size limit: a single image larger than the whole budget still renders (the hard per-image ceiling is 256 MB and does not move with this key). `0` = unlimited. |

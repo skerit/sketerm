@@ -23,7 +23,7 @@ pub const Activation = struct {
     /// 0 = inactive (skip). Otherwise the effect's strength, for fades.
     intensity: f64 = 0,
     /// True while the look is still changing (fading, pulsing) so the tab
-    /// bar keeps its 33ms tick alive. False lets the tick stop.
+    /// bar keeps its tick alive. False lets the tick stop.
     animating: bool = false,
 };
 
@@ -603,4 +603,23 @@ test "aurora shares tiny textures per frame and preserves its gradient" {
     var next: [65 * 5]u32 = undefined;
     c.gdk_texture_download(renderer.wash.?, @ptrCast(&next), 65 * 4);
     try t.expect(!std.mem.eql(u32, &pixels, &next)); // genuinely animated
+}
+
+test "a glow that is drawn half as often goes just as fast" {
+    const Shown = struct {
+        /// The pixels of the glow after two seconds at `fps`.
+        fn after(fps: i64) ![65 * 5]u32 {
+            var renderer: Renderer = .{};
+            defer renderer.deinit();
+            var frame: i64 = 0;
+            while (frame <= 2 * fps) : (frame += 1)
+                try std.testing.expect(renderer.prepare(1_000_000 + @divTrunc(frame * 1_000_000, fps)));
+            var pixels: [65 * 5]u32 = undefined;
+            c.gdk_texture_download(renderer.wash.?, @ptrCast(&pixels), 65 * 4);
+            return pixels;
+        }
+    };
+    const often = try Shown.after(30);
+    try std.testing.expectEqualSlices(u32, &often, &try Shown.after(15));
+    try std.testing.expectEqualSlices(u32, &often, &try Shown.after(5));
 }

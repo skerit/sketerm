@@ -455,6 +455,8 @@ pub const TabBar = struct {
     box: *c.GtkWidget,
     tabs: std.ArrayList(*Tab) = .empty,
     tick_id: c.guint = 0,
+    /// How long after it was armed the tick of `tick_id` comes.
+    tick_ms: c.guint = 0,
     effect_renderer: tab_effects.Renderer = .{},
     reorder_gesture: ?*c.GtkGesture = null,
     drop_target: ?*c.GtkDropTarget = null,
@@ -639,10 +641,21 @@ pub const TabBar = struct {
         return self;
     }
 
+    /// Arm the next tick; one that comes later than is wanted now gives way.
     pub fn ensureTick(self: *TabBar) void {
-        if (self.callbacks_severed or self.tick_id != 0) return;
+        if (self.callbacks_severed) return;
+        const ms = if (self.sliding()) SLIDE_TICK_MS else glowTickMs(self.config.tab_glow_fps);
+        if (self.tick_id != 0 and self.tick_ms <= ms) return;
         if (!self.verify_teardown and c.gtk_widget_get_mapped(self.root) == 0) return;
-        self.tick_id = c.g_timeout_add(33, @ptrCast(&onTick), self);
+        self.stopTick();
+        self.tick_ms = ms;
+        self.tick_id = c.g_timeout_add(ms, @ptrCast(&onTick), self);
+    }
+
+    fn sliding(self: *const TabBar) bool {
+        if (self.reorder) |r| if (r.active) return true;
+        for (self.tabs.items) |t| if (t.slide != t.slide_target) return true;
+        return false;
     }
 
     fn stopTick(self: *TabBar) void {
@@ -653,7 +666,7 @@ pub const TabBar = struct {
     }
 
     /// The inactive-warning fires on *silence*, with no event to wake the
-    /// 33ms tick (which sleeps once the aurora has faded). A single timer
+    /// tick (which sleeps once the aurora has faded). A single timer
     /// re-runs the tick when silence is reached — but it must target the
     /// SOONEST deadline across ALL warn-enabled tabs, not just the one that
     /// last changed. The old code armed a flat threshold from `page` and
@@ -1500,11 +1513,21 @@ fn separatorHidden(idx: usize, selected: ?usize) bool {
     return sel == idx or sel + 1 == idx;
 }
 
-/// One reorder tick: the slide eases (ADW_EASE-ish) toward `target`
-/// and snaps onto it once within half a pixel.
+/// One reorder tick, `SLIDE_TICK_MS` after the one before: the slide eases
+/// (ADW_EASE-ish) toward `target` and snaps onto it once within half a pixel.
 fn easeSlide(slide: f64, target: f64) struct { value: f64, moving: bool } {
     if (@abs(slide - target) > 0.5) return .{ .value = slide + (target - slide) * 0.35, .moving = true };
     return .{ .value = target, .moving = false };
+}
+
+/// The pace of a reorder. `easeSlide` moves by the tick and not by the clock,
+/// so `tab_glow_fps` must not change it.
+const SLIDE_TICK_MS: c.guint = 33;
+
+/// Milliseconds between two frames of the glow.
+fn glowTickMs(fps: u32) c.guint {
+    const rate = @max(fps, 1);
+    return (1000 + rate / 2) / rate;
 }
 
 /// Fold one tab's inactive-warning deadline into the soonest one still
@@ -1584,6 +1607,13 @@ test "a slide eases toward its target and then snaps and stops" {
     var ticks: usize = 0;
     while (easeSlide(s, 0).moving) : (ticks += 1) s = easeSlide(s, 0).value;
     try testing.expect(ticks < 30);
+}
+
+test "the tick keeps the rate that was asked for" {
+    try testing.expectEqual(@as(c.guint, 33), glowTickMs(30));
+    try testing.expectEqual(@as(c.guint, 67), glowTickMs(15));
+    try testing.expectEqual(@as(c.guint, 17), glowTickMs(60));
+    try testing.expectEqual(@as(c.guint, 200), glowTickMs(5));
 }
 
 test "the silence wake-up targets the soonest deadline still ahead" {
@@ -1761,6 +1791,19 @@ test "tab indicators keep moving, expire, and pause only when hidden" {
     try t.expect(c.g_bytes_equal(image_before, image_after) == 0);
     try t.expect(c.g_bytes_equal(idle_before, idle_after) != 0);
     try t.expect(bar.tabs.items[1].effect_mask != 0);
+    // The rate is a setting, and another one counts from the next frame on.
+    var paced: Config = .{ .tab_glow_fps = 5 };
+    bar.config = &paced;
+    Probe.stream(bar, active, 100);
+    before = c.gdk_frame_clock_get_frame_counter(clock);
+    Probe.stream(bar, active, 1200);
+    const at_five = c.gdk_frame_clock_get_frame_counter(clock) - before;
+    std.debug.print("tab animation: frames at 5 per second={d}\n", .{at_five});
+    try t.expect(at_five >= 1 and at_five <= 7);
+    try t.expectEqual(@as(c.guint, 200), bar.tick_ms);
+    paced.tab_glow_fps = 30;
+    bar.ensureTick();
+    try t.expectEqual(@as(c.guint, 33), bar.tick_ms);
     // Stopped output fades away, then sleeps: later when the pictures above
     // took long, which looks like a slow program (SUSTAIN_FACTOR).
     for (0..40) |_| if (bar.tick_id != 0) Probe.stream(bar, null, 300);

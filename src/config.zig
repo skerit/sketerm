@@ -894,6 +894,11 @@ pub const Config = struct {
     /// drain (so it works for unfocused tabs); off skips that work.
     track_tab_activity: bool = true,
 
+    /// How many times a second the glow of a background tab is drawn anew,
+    /// its inactivity warning with it. What shows is a matter of the clock,
+    /// so the rate changes how smooth it looks and never how fast it goes.
+    tab_glow_fps: u32 = 30,
+
     /// Seconds of silence (no visible change in any pane) after the last
     /// activity before a tab's per-tab inactivity warning fires. The toggle
     /// itself is per-tab (right-click a tab); this is the shared threshold.
@@ -2854,6 +2859,7 @@ pub const keys = [_]Key{
     // Behavioural extras.
     .{ .name = "scroll_on_output", .codec = .bool },
     .{ .name = "track_tab_activity", .codec = .bool },
+    .{ .name = "tab_glow_fps", .codec = .{ .int = .{ .min = 5, .max = 60 } } },
     .{ .name = "inactive_warn_secs", .codec = .{ .int = .{} } },
     .{ .name = "tab_ack_delay_secs", .codec = .{ .float = .{ .min = 0, .max = 6 } } },
     .{ .name = "image_memory_mb", .codec = .{ .int = .{} } },
@@ -4695,6 +4701,20 @@ test "config: nonfinite floating settings are refused before clamping" {
         try t.expectError(error.OutOfRange, parseScalar(.{ .float = .{} }, f32, t.allocator, value));
         try t.expectError(error.OutOfRange, parseScalar(.{ .float = .{ .min = 0, .max = 1 } }, f32, t.allocator, value));
     }
+}
+
+test "config: the rate of the tab glow is 30 unless it says something between 5 and 60" {
+    const t = std.testing;
+    const rate = struct {
+        fn of(comptime value: []const u8) !u32 {
+            var cfg = try Config.loadFromBytes(t.allocator, "tab_glow_fps = " ++ value ++ "\n");
+            defer cfg.deinit();
+            return cfg.tab_glow_fps;
+        }
+    }.of;
+    try t.expectEqual(@as(u32, 30), (Config{}).tab_glow_fps);
+    inline for (.{ .{ "5", 5 }, .{ "15", 15 }, .{ "60", 60 } }) |case| try t.expectEqual(@as(u32, case[1]), try rate(case[0]));
+    inline for (.{ "0", "4", "61", "-15", "fast" }) |value| try t.expectEqual(@as(u32, 30), try rate(value));
 }
 
 test "config: every table key round-trips through serialise and parse" {
