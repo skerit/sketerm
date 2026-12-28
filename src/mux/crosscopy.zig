@@ -2512,7 +2512,8 @@ const CrossCopy = struct {
         if (!tree) return true;
         var folders: std.StringArrayHashMapUnmanaged(std.ArrayList([]const u8)) = .empty;
         for (manifest.items.items, 0..) |*item, at| {
-            if (self.isLeft(at)) continue;
+            // A folder is left with any file in it, and can be lost all the same.
+            if (self.isLeft(at) and item.kind != .dir) continue;
             const folder = folders.getOrPutValue(a, std.fs.path.dirname(item.rel) orelse "", .empty) catch return false;
             folder.value_ptr.append(a, std.fs.path.basename(item.rel)) catch return false;
         }
@@ -2529,11 +2530,8 @@ const CrossCopy = struct {
         // Twice, as a listing may miss a name that goes to another file just then.
         for (0..2) |_| {
             var found = while (true) break self.dst.listRaw(folder) catch |err| {
-                // Gone like a name, or nobody may look: what is in it is asked for one by one.
-                if (err == fsdrive.Error.FsOpFailed) switch (std.meta.stringToEnum(std.posix.E, self.dst.lastErr()) orelse .IO) {
-                    .NOENT, .NOTDIR, .ACCES => return true,
-                    else => {},
-                };
+                // Gone like a name: what was in it is asked for one by one.
+                if (err == fsdrive.Error.FsOpFailed and (isNoEnt(self.dst) or std.mem.eql(u8, self.dst.lastErr(), "NOTDIR"))) return true;
                 if (!self.recoverOrFail(.dst, "list", folder, err)) return false;
                 continue;
             };

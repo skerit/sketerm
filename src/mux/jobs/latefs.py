@@ -7,7 +7,7 @@
 #           shows as free inodes how many files the disk does not have like that.
 #   unlist  whoever opens or asks for a name made since then finds it, but no listing of its folder shows it
 #   once    the next listing of each folder does not show the name 3
-#   unread  no folder in it can be opened to list it
+#   unread  no folder in it can be opened to list it, and with `denied` nobody may
 #   case    names are looked for without a look at the case
 #   wait    whoever reads a file of more than one page waits until this is over, and argv[2].waits is there
 #   names   only the sync of a folder is refused, with `sync` only that of a file
@@ -165,8 +165,8 @@ def read(n, b):
 
 
 def open_folder(n, b):
-    if how() == "unread" and n is not nodes[1]:
-        raise OSError(errno.EIO, "")
+    if how() in ("unread", "denied") and n is not nodes[1]:
+        raise OSError(errno.EIO if how() == "unread" else errno.EACCES, "")
     return bytes(16)
 
 

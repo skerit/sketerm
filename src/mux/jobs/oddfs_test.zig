@@ -724,6 +724,26 @@ test "a cut onto a disk that knows no case replaces a file with the same name in
     );
 }
 
+test "a cut finds a lost folder of which one file is left out, and one that nobody may list" {
+    try expect(as_exfat ++ other_box ++ late_disk ++
+        \\at=QUARANTINE; for how in '"dst_host":"ssh:box"' '"dst_host":""'; do
+        \\  many s/p/sub; mkdir -p late/$k/sub; cp s/p/sub/3 late/$k/sub; late_go; rm late/$k/sub/3; lose sub; ended
+        \\  late_cut; echo denied > bad; ended; rm bad
+        \\done
+        \\
+    ,
+        \\kept
+        \\24
+        \\error: the copy is complete and installed; list late/1 on ssh:box: permission denied
+        \\24
+        \\kept
+        \\24
+        \\error: the copy is complete and installed; list late/3 on local: permission denied
+        \\24
+        \\
+    );
+}
+
 test "a cancelled cut does not wait for the disk of its copies" {
     try expect(traced ++ as_server ++ late_disk ++
         \\export poke=53ef000000000000; mkdir late/s to; many late/s/p; head -c 9000000 /dev/zero > late/s/p/z; sync -f late; forget late/s/p/z
