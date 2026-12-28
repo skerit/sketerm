@@ -27,6 +27,7 @@ const shader_pass_mod = @import("../render/shader_pass.zig");
 const shader_preset_mod = @import("../shader_preset.zig");
 const tree_mod = @import("tree.zig");
 const tabbar_mod = @import("tabbar.zig");
+const taboverview = @import("taboverview.zig");
 const tab_effects = @import("tab_effects.zig");
 const file_transfers = @import("file_transfers.zig");
 const files_entry = @import("../filebrowser/entry.zig");
@@ -660,9 +661,7 @@ pub const Window = struct {
         // panes render via the same paintable path as screenshots).
         // Wraps the whole toolbar view; a tab-count button in the
         // header toggles it, and its "+" creates a tab.
-        const overview = c.adw_tab_overview_new();
-        c.adw_tab_overview_set_view(@ptrCast(overview), @ptrCast(tab_view_w));
-        c.adw_tab_overview_set_child(@ptrCast(overview), toolbar_view);
+        const overview = taboverview.create(toolbar_view.?);
         // A new tab is a folder in the file manager, and the folder tabs
         // are the browser's: they are not among these pages.
         c.adw_tab_overview_set_enable_new_tab(@ptrCast(overview), @intFromBool(!files_identity));
@@ -671,7 +670,7 @@ pub const Window = struct {
         const tab_btn = c.adw_tab_button_new();
         c.adw_tab_button_set_view(@ptrCast(tab_btn), @ptrCast(tab_view_w));
         c.gtk_widget_set_tooltip_text(tab_btn, "Tab Overview");
-        c.gtk_actionable_set_action_name(@ptrCast(tab_btn), "overview.open");
+        _ = c.g_signal_connect_data(tab_btn, "clicked", @ptrCast(&onTabButton), overview, null, c.G_CONNECT_DEFAULT);
         // AdwHeaderBar spaces packed children against each other but
         // not against the window edge; without CSD window controls the
         // last pack_end child sits flush right. 6 px mirrors the pane
@@ -691,7 +690,7 @@ pub const Window = struct {
             c.gtk_widget_set_margin_end(tab_btn, 6);
         }
         c.adw_header_bar_pack_end(@ptrCast(header_bar), tab_btn);
-        c.adw_application_window_set_content(@ptrCast(app_window), overview);
+        c.adw_application_window_set_content(@ptrCast(app_window), @ptrCast(@alignCast(overview)));
 
         // Double-click on the tab bar → rename the selected tab.
         // AdwTabBar handles single-click selection internally, so
@@ -2917,6 +2916,10 @@ pub const Window = struct {
         // their own selection once every tab exists.
         if (!at_end) c.adw_tab_view_set_selected_page(self.tab_view, page);
         return page;
+    }
+
+    fn onTabButton(button: *c.AdwTabButton, overview: ?*anyopaque) callconv(.c) void {
+        taboverview.open(@ptrCast(@alignCast(overview)), c.adw_tab_button_get_view(button) orelse return);
     }
 
     fn onOverviewOpen(overview: *c.AdwTabOverview, _: *c.GParamSpec, _: ?*anyopaque) callconv(.c) void {
