@@ -511,14 +511,14 @@ pub const JobEnd = struct {
     }
 };
 
-/// One pipelined read or write in flight (see Fs.readSubmit). Owned by
+/// One pipelined op in flight (see Fs.readSubmit, Fs.ask). Owned by
 /// the Fs until awaitSubmitted hands it (and its buffer) to the caller.
 pub const PendingOp = struct {
     req: u32,
-    kind: enum { read, write, job },
+    kind: enum { read, write, job, ask },
     done: bool = false,
     failed: bool = false,
-    /// read: collected fs_data payload bytes.
+    /// read: collected fs_data payload bytes. ask: the reply as it came.
     data: std.ArrayList(u8) = .empty,
     info: ReadInfo = .{ .size = 0, .eof = false },
     written: u64 = 0,
@@ -670,7 +670,7 @@ pub const Fs = struct {
         var scratch = std.heap.ArenaAllocator.init(self.allocator);
         defer scratch.deinit();
         const rep = self.parse(Reply, scratch.allocator(), payload) catch return;
-        _ = self.completePending(&rep);
+        _ = self.completePending(&rep, payload);
     }
 
     /// Pop the oldest pending delta (caller deinits), draining any
@@ -789,7 +789,7 @@ pub const Fs = struct {
                     if (rep.req != req) {
                         // A pipelined op's reply, or a stale reply for
                         // an abandoned request.
-                        _ = self.completePending(&rep);
+                        _ = self.completePending(&rep, f.payload);
                         continue;
                     }
                     return rep;
@@ -1274,13 +1274,20 @@ pub const Fs = struct {
         };
     }
 
-    /// Complete a pending op from a parsed fs_reply. Returns true when
-    /// the reply belonged to one.
-    fn completePending(self: *Fs, rep: *const Reply) bool {
+    /// Complete a pending op from an fs_reply and its text. Returns true
+    /// when the reply belonged to one.
+    fn completePending(self: *Fs, rep: *const Reply, payload: []const u8) bool {
         const i = self.pendingIndex(rep.req) orelse return false;
         const p = &self.pending_ops.items[i];
         if (p.done) return true;
         p.done = true;
+        if (p.kind == .ask) {
+            p.data.appendSlice(self.allocator, payload) catch {
+                p.failed = true;
+                self.setErr("out of memory collecting a reply");
+            };
+            return true;
+        }
         if (!rep.ok) {
             p.failed = true;
             self.setErr(rep.@"error");
@@ -1319,6 +1326,58 @@ pub const Fs = struct {
         return req;
     }
 
+    /// Send any op without waiting; `answer` gives its reply. A caller with many small things to do puts them on the
+    /// wire together: over a network each round trip takes longer than the thing itself.
+    pub fn ask(self: *Fs, op: []const u8, args: anytype) Error!u32 {
+        const req = self.nextReq();
+        self.pending_ops.append(self.allocator, .{ .req = req, .kind = .ask }) catch
+            return Error.OutOfMemory;
+        self.sendOp(op, req, args) catch |err| {
+            self.forget(req);
+            return err;
+        };
+        return req;
+    }
+
+    /// `write` as an `ask`.
+    pub fn askWrite(self: *Fs, path: []const u8, off: u64, data: []const u8, flags: WriteFlags) Error!u32 {
+        if (path.len > std.math.maxInt(u16)) return Error.BadRequest;
+        const req = self.nextReq();
+        self.pending_ops.append(self.allocator, .{ .req = req, .kind = .ask }) catch
+            return Error.OutOfMemory;
+        self.sendWriteFor(req, path, off, data, flags, OP_TIMEOUT_MS + uploadBudgetMs(data.len)) catch |err| {
+            self.forget(req);
+            return err;
+        };
+        return req;
+    }
+
+    /// The reply to an `ask`, with `arena` for its strings. A refusal is `FsOpFailed`, with the words in `lastErr`
+    /// whatever else was refused meanwhile.
+    pub fn answer(self: *Fs, arena: std.mem.Allocator, req: u32, idle_ms: i64) Error!Reply {
+        var p = try self.awaitSubmitted(req, idle_ms);
+        defer p.data.deinit(self.allocator);
+        const rep = self.parse(Reply, arena, p.data.items) catch return Error.BadReply;
+        if (!rep.ok) {
+            self.setErr(rep.@"error");
+            return Error.FsOpFailed;
+        }
+        if (rep.unsynced) self.unsynced = true;
+        return rep;
+    }
+
+    /// Send an op whose reply nobody reads. What is sent after it finds it done, unless the connection is lost.
+    pub fn tell(self: *Fs, op: []const u8, args: anytype) Error!void {
+        try self.sendOp(op, self.nextReq(), args);
+    }
+
+    /// Nobody waits for the reply to `req` any more.
+    pub fn forget(self: *Fs, req: u32) void {
+        const i = self.pendingIndex(req) orelse return;
+        var p = self.pending_ops.orderedRemove(i);
+        p.data.deinit(self.allocator);
+    }
+
     /// Start a job without waiting for its id; pair with `awaitJob`. Lets
     /// a caller put several job starts (and reads) on the wire at once
     /// instead of paying a round trip for each.
@@ -1348,7 +1407,7 @@ pub const Fs = struct {
     /// Unlink without waiting for the reply, which any later receive
     /// loop drops by its nonce; for best-effort cleanup off the critical path.
     pub fn unlinkNoWait(self: *Fs, path: []const u8) Error!void {
-        try self.sendOp("unlink", self.nextReq(), .{ .path = path });
+        try self.tell("unlink", .{ .path = path });
     }
 
     /// Wait for one submitted op, routing every other frame to its
@@ -1383,7 +1442,7 @@ pub const Fs = struct {
                     var scratch = std.heap.ArenaAllocator.init(self.allocator);
                     defer scratch.deinit();
                     const rep = self.parse(Reply, scratch.allocator(), f.payload) catch continue;
-                    _ = self.completePending(&rep);
+                    _ = self.completePending(&rep, f.payload);
                 },
                 .err => {
                     self.setErr(f.payload);
@@ -1433,7 +1492,7 @@ pub const Fs = struct {
                     defer scratch.deinit();
                     const rep = self.parse(Reply, scratch.allocator(), f.payload) catch return Error.BadReply;
                     if (rep.req != req) {
-                        _ = self.completePending(&rep);
+                        _ = self.completePending(&rep, f.payload);
                         continue;
                     }
                     if (!rep.ok) {
@@ -2231,4 +2290,37 @@ test "install trusts the rename an older daemon made before its directory sync f
     // A failure before the rename is still a failure.
     try peer.sendJson(.fs_reply, .{ .req = fs.next_req, .ok = false, .@"error" = "cannot fsync staged file" });
     try t.expectError(Error.FsOpFailed, fs.install("/d/.f.tmp", "/d/f", null));
+}
+
+test "answers are told apart when many ops are on the wire, each with its own words" {
+    const t = std.testing;
+    var pair: [2]c_int = undefined;
+    try t.expectEqual(@as(c_int, 0), c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+    var fs = Fs.initConn(t.allocator, .{ .allocator = t.allocator, .fd = pair[0] });
+    defer fs.deinit();
+    var peer = client.Conn{ .allocator = t.allocator, .fd = pair[1] };
+    defer peer.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const write = try fs.askWrite("/d/f", 0, "text", .{ .create = true });
+    try fs.tell("chmod", .{ .path = "/d/f", .mode = @as(u32, 0o600) });
+    const name = try fs.ask("rename", .{ .path = "/d/f", .to = "/d/g" });
+    const look = try fs.ask("stat", .{ .path = "/d/g" });
+    const dropped = try fs.ask("stat", .{ .path = "/d/h" });
+    fs.forget(dropped);
+    try peer.sendJson(.fs_reply, .{ .req = write, .ok = false, .@"error" = "NOSPC" });
+    try peer.sendJson(.fs_reply, .{ .req = write + 1, .ok = false, .@"error" = "PERM" });
+    try peer.sendJson(.fs_reply, .{ .req = name, .ok = true, .unsynced = true });
+    try peer.sendJson(.fs_reply, .{ .req = dropped, .ok = false, .@"error" = "NOENT" });
+    try peer.sendJson(.fs_reply, .{ .req = look, .ok = true, .entry = .{ .name = "g", .kind = "file", .size = 4 } });
+    // A blocking op in between routes the others to where they are waited for.
+    try peer.sendJson(.fs_reply, .{ .req = fs.next_req, .ok = true });
+    try fs.mkdir("/d/sub");
+    try t.expect(!fs.unsynced);
+    try t.expectEqual(@as(u64, 4), (try fs.answer(arena.allocator(), look, 1_000)).entry.?.size);
+    try t.expectError(Error.FsOpFailed, fs.answer(arena.allocator(), write, 1_000));
+    try t.expectEqualStrings("NOSPC", fs.lastErr());
+    _ = try fs.answer(arena.allocator(), name, 1_000);
+    try t.expect(fs.unsynced);
+    try t.expectEqual(@as(usize, 0), fs.pending_ops.items.len);
 }
