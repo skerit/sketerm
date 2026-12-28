@@ -21,6 +21,10 @@
 //!     shutdown checks run through it. The old broker leaves the worker's
 //!     question for the whole computer unanswered; its own list follows.
 //!
+//!   refused cut: this build leaves the record of a cut whose target refused a
+//!     write (`fsjournal.Refused`). The old daemon must not delete its source at
+//!     Retry, nor this build after that; without the mark it does.
+//!
 //! Not exercised, with a printed SKIP: an OLD CLIENT attaching. The old
 //! GUI needs its commit's GTK build, and an old sketerm-mux has no
 //! attaching client of its own. What an old client would make the old
@@ -57,6 +61,9 @@ const mux_cli = @import("ipc/mux_cli.zig");
 const wire = @import("mux/wire.zig");
 const upgrade = @import("mux/upgrade.zig");
 const attachprobe = @import("mux/attachprobe.zig");
+const fsjournal = @import("mux/fsjournal.zig");
+const fsdrive = @import("ipc/fsdrive.zig");
+const Daemon = @import("mux/daemon.zig").Daemon;
 
 const RIG = "test-skew";
 const alive = muxrig.alive;
@@ -561,6 +568,83 @@ fn reverse(allocator: std.mem.Allocator, n: usize, short: []const u8, old_bin: [
     shutdown(allocator, w.sock(), old_pid, before.pid);
 }
 
+/// The cut from `src` to `dst` goes on in a daemon of `bin`, as a client's Retry asks. @return whether it ended with
+/// `words` instead of deleting the source.
+fn cutAgain(allocator: std.mem.Allocator, w: *const World, bin: [:0]const u8, src: []const u8, dst: []const u8, words: []const u8) bool {
+    const pid = muxrig.execBroker(RIG, bin, w.sock());
+    defer endBroker(pid);
+    var fs = fsdrive.Fs.connect(allocator, w.sock()) catch |err| fail("connect for files: {s}", .{@errorName(err)});
+    defer fs.deinit();
+    const job = fs.startCrossCopy("", src, "", dst, .{ .resumable = true, .client_token = "again", .transfer_token = "skew-cut", .delete_src = true, .no_replace = true }) catch
+        fail("the cut does not go on: {s}", .{fs.lastErr()});
+    const end = fs.waitJobEnd(job, STEP_MS) catch |err| fail("the cut does not end: {s}", .{@errorName(err)});
+    step("it says '{s}'", .{end.messageText()});
+    return !end.ok and std.mem.startsWith(u8, end.messageText(), words);
+}
+
+fn endBroker(pid: c.pid_t) void {
+    _ = c.kill(pid, c.SIGKILL);
+    _ = c.waitpid(pid, null, 0);
+}
+
+fn refusedCut(allocator: std.mem.Allocator, n: usize, short: []const u8, old_bin: [:0]const u8, head_bin: [:0]const u8, marked: bool) void {
+    var w: World = .{};
+    w.init(n);
+    defer w.deinit();
+    step("{s} refused cut: this build copies", .{short});
+    var bufs: [2][128:0]u8 = undefined;
+    const src = std.fmt.bufPrintSentinel(&bufs[0], "{s}/cut", .{w.dir()}, 0) catch unreachable;
+    const dst = std.fmt.bufPrintSentinel(&bufs[1], "/dev/shm/skw-{d}-{d}", .{ c.getpid(), n }, 0) catch unreachable;
+    writeScript(src, "text", .{});
+    defer _ = c.unlink(dst.ptr);
+
+    setenvZ("SKETERM_FSJOB_QUARANTINE_DELAY_MS", "10000");
+    const pid = muxrig.execBroker(RIG, head_bin, w.sock());
+    _ = unsetEnv("SKETERM_FSJOB_QUARANTINE_DELAY_MS");
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const dir = Daemon.fsJobsDirAlloc(arena.allocator(), w.sock()) catch unreachable;
+    var fs = fsdrive.Fs.connect(allocator, w.sock()) catch |err| fail("connect for files: {s}", .{@errorName(err)});
+    const job = fs.startCrossCopy("", src, "", dst, .{ .resumable = true, .client_token = "first", .transfer_token = "skew-cut", .delete_src = true, .no_replace = true }) catch
+        fail("no cut: {s}", .{fs.lastErr()});
+    fs.deinit();
+    const path = std.fmt.allocPrint(arena.allocator(), "{s}/{d}.json", .{ dir, job }) catch unreachable;
+    const deadline = nowMs() + STEP_MS;
+    var record: fsjournal.Record = while (true) : (_ = c.usleep(10_000)) {
+        if (fsjournal.load(arena.allocator(), path)) |saved| {
+            if (std.mem.eql(u8, saved.value.phase, "copied")) break saved.value;
+            if (std.mem.eql(u8, saved.value.state, "done")) {
+                endBroker(pid);
+                return std.debug.print(RIG ++ ": SKIP [{s} refused cut]: /tmp and /dev/shm are one disk here\n", .{short});
+            }
+        } else |_| {}
+        if (nowMs() > deadline) fail("the cut never had its copy", .{});
+    };
+    endBroker(pid);
+    _ = c.kill(-@as(c.pid_t, @intCast(record.pid)), c.SIGKILL);
+    record.pid = 0;
+    record.state = "failed";
+    const nameless = "move recovery record has no source identity";
+    if (!marked) {
+        step("{s} refused cut: the old daemon goes on with one without the mark", .{short});
+        fsjournal.save(dir, record) catch fail("no record", .{});
+        if (cutAgain(allocator, &w, old_bin, src, dst, nameless)) fail("the record is no good for this", .{});
+        return;
+    }
+
+    // A job that ends gives its source the name back.
+    const hidden = std.fmt.allocPrintSentinel(arena.allocator(), "{s}", .{record.source_quarantine}, 0) catch unreachable;
+    if (c.access(src.ptr, c.F_OK) != 0 and c.rename(hidden.ptr, src.ptr) != 0) fail("the source is nowhere", .{});
+    record.refused = .{};
+    fsjournal.save(dir, record) catch fail("no record", .{});
+    step("{s} refused cut: the old daemon does not, and this build neither after that", .{short});
+    if (!cutAgain(allocator, &w, old_bin, src, dst, nameless) or !cutAgain(allocator, &w, head_bin, src, dst, nameless)) fail("it went on", .{});
+    step("{s} refused cut: this build says why it keeps the source", .{short});
+    fsjournal.save(dir, record) catch fail("no record", .{});
+    if (!cutAgain(allocator, &w, head_bin, src, dst, "The disk refused a write, so the originals were kept.")) fail("it says something else", .{});
+    if (c.access(src.ptr, c.F_OK) != 0 or c.access(dst.ptr, c.F_OK) != 0) fail("a file is gone", .{});
+}
+
 pub fn main(init: std.process.Init.Minimal) u8 {
     const argv = init.args.vector;
     if (argv.len < 4 or (argv.len - 2) % 2 != 0) {
@@ -582,8 +666,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         const old_bin = std.mem.span(argv[i + 1]);
         forward(allocator, n, short, old_bin, head_bin);
         reverse(allocator, n + 1, short, old_bin, head_bin);
+        refusedCut(allocator, n + 2, short, old_bin, head_bin, false);
+        refusedCut(allocator, n + 3, short, old_bin, head_bin, true);
         std.debug.print(RIG ++ ": PASS {s}: old->head handover + adoption + GUI attach + probe, head->old likewise\n", .{short});
-        n += 2;
+        n += 4;
     }
     std.debug.print(RIG ++ ": PASS: {d} baseline(s)\n", .{(argv.len - 2) / 2});
     return 0;
