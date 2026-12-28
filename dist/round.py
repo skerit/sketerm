@@ -369,7 +369,7 @@ class Round:
         self.times = json.loads((MEMORY / "times.json").read_text()) if (MEMORY / "times.json").exists() else {}
         self.began = time.monotonic()
         self.build = None
-        self.build_cores = self.most_memory = self.busy = 0
+        self.build_cores = self.most_memory = self.busy = self.others = 0
         self.busy_was = None
         self.used_before = threads_used()
         self.free = min(GIGABYTES << 10, available() - 3000)
@@ -490,12 +490,12 @@ class Round:
         for kind in part.kinds:
             if sum(kind in p.kinds for p in others) >= KINDS[kind]:
                 return False
-        if len(others) > 1 and self.busy + 0.5 > THREADS * self.options.load:  # whoever it is that keeps them busy
+        if len(others) > 1 and self.busy + 0.5 > self.room():
             return False
         cores = self.build_cores + sum(p.expected("cores", 1) for p in others)
         memory = (megabytes(self.build.group) + 1500 if self.build and self.build.group else 0) \
             + sum(max(p.peak, p.expected("megabytes", 700)) for p in others)
-        return not others or (cores + part.expected("cores", 1) <= THREADS * self.options.load
+        return not others or (cores + part.expected("cores", 1) <= self.room()
                               and memory + part.expected("megabytes", 700) <= self.free
                               and part.expected("megabytes", 700) + 3000 <= available())
 
@@ -520,14 +520,23 @@ class Round:
             cpu, at = cpu_seconds(self.build.group), time.monotonic()
             was, then = getattr(self, "build_was", (0, self.build.started))
             if at - then >= 2:
-                self.build_cores = min(THREADS * 0.7, (cpu - was) / (at - then))
+                self.build_cores = min(self.room() * 0.7, (cpu - was) / (at - then))
                 self.build_was = cpu, at
         elif not self.build:
             self.build_cores = 0
         used, at = threads_used(), time.monotonic()
-        was, then = self.busy_was or (used, at - 1)
-        self.busy = (self.busy + (used - was) / (at - then)) / 2
-        self.busy_was = used, at
+        ours = cpu_seconds(self.groups.top) if self.groups.top else used
+        used_then, ours_then, then = self.busy_was or (used, ours, at - 1)
+        self.busy = (self.busy + (ours - ours_then) / (at - then)) / 2
+        self.others = (self.others * 9 + max(0, used - used_then - ours + ours_then) / (at - then)) / 10
+        self.busy_was = used, ours, at
+
+    def room(self):
+        """How many threads our work may keep busy: three quarters, less beside others so that a tenth stays free,
+        but never under six tenths of that. Crowded in between somebody's builds the checks run out of time, and
+        with less the round does."""
+        most = THREADS * self.options.load
+        return min(most, max(THREADS * 0.9 - self.others, most * 0.6))
 
     def finish_numbers(self, part):
         part.seconds = time.monotonic() - part.started
@@ -786,7 +795,7 @@ def in_scope():
     if os.environ.get("SKETERM_ROUND_SCOPE") or not shutil.which("systemd-run"):
         return
     scope = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "-p", "Delegate=yes",
-             "-p", "CPUWeight=20", "-p", f"MemoryHigh={GIGABYTES}G", "-p", f"MemoryMax={GIGABYTES + 2}G", "-p", f"RuntimeMaxSec={LIMIT * 6}"]
+             "-p", "CPUWeight=60", "-p", f"MemoryHigh={GIGABYTES}G", "-p", f"MemoryMax={GIGABYTES + 2}G", "-p", f"RuntimeMaxSec={LIMIT * 6}"]
     if subprocess.run([*scope, "true"], stderr=subprocess.DEVNULL).returncode == 0:
         os.environ["SKETERM_ROUND_SCOPE"] = "1"
         os.execvp(scope[0], [*scope, sys.executable, "-B", __file__, *sys.argv[1:]])
