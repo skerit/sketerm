@@ -998,8 +998,10 @@ pub fn flushNetPolicy(self: *Host) void {
     for (stops[0..nstops]) |view_id| {
         const v = self.find(view_id) orelse continue;
         const b = v.browser orelse continue;
-        if (b.stop_load) |f| f(b);
+        // The waiting loads first: `stop_load` takes their requests away, and
+        // CEF aborts when a load fails to open after its request is gone.
         cancelWaitingLoads(v.cef_id);
+        if (b.stop_load) |f| f(b);
     }
     for (pending[0..n]) |ev| self.post(ev);
 }

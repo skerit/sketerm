@@ -3188,6 +3188,8 @@ pub const Host = struct {
         v.login.clear(self.gpa);
         for (&v.perms) |*p| resolvePerm(p, false);
         self.dropDownloadsOf(v.id);
+        // Before the browser goes, as in `flushNetPolicy`.
+        host_icpt.cancelWaitingLoads(v.cef_id);
         if (close and !browser_closed) {
             if (browserHost(v)) |host| {
                 // force_close: a windowless browser has no user to
@@ -3202,7 +3204,6 @@ pub const Host = struct {
         // for this browser after it returns. Clearing the id is what
         // stops `viewOf` resolving them onto a view whose buffer is
         // gone (browser ids start at 1, so 0 matches nothing).
-        host_icpt.cancelWaitingLoads(v.cef_id);
         v.cef_id = 0;
         if (v.map.len != 0) {
             _ = c.munmap(v.map.ptr, v.map.len);
