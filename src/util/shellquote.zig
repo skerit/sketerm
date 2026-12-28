@@ -327,28 +327,35 @@ test "every shell here reads back the bytes a variable was given" {
     const odd = [_][]const u8{ "", "/a b", "it's", "\\", "a\\\\b\\'c\\", "$HOME `id` $(id) {a,b} * ~ # ; & | < > \"", "wow!! !x", "two\nlines", "a\tb\x1b[31m\x7f", "caf\xe9 \u{e9} 5%s 5%%", "-n", "\\n\\101" };
     for ([_][:0]const u8{ "sh", "bash", "zsh", "fish", "tcsh" }) |program| {
         const shell = Shell.of(program);
+        // One script sets them all, each printed with a NUL behind it.
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(a);
+        var sent: [odd.len][]const u8 = undefined;
+        var n_sent: usize = 0;
         for (odd) |value| {
-            var out: std.ArrayList(u8) = .empty;
-            defer out.deinit(a);
             shell.appendSet(&out, a, "V", value) catch |err| {
                 try t.expectEqual(error.NoShellForm, err);
                 try t.expectEqual(Shell.csh, shell);
                 continue;
             };
-            try out.appendSlice(a, "\nenv printf '%s' \"$V\"\n");
-            const script = try std.fmt.allocPrintSentinel(a, "{s}/script", .{td.path()}, 0);
-            defer a.free(script);
-            const f = c.fopen(script.ptr, "wb") orelse return error.CreateFailed;
-            _ = c.fwrite(out.items.ptr, 1, out.items.len, f);
-            _ = c.fclose(f);
-            const command = try std.fmt.allocPrintSentinel(a, "command -v {s} >/dev/null || exit 9; HOME='{s}' XDG_CONFIG_HOME='{s}' exec {s} '{s}'", .{ program, td.path(), td.path(), program, script }, 0);
-            defer a.free(command);
-            const p = c.popen(command.ptr, "r") orelse return error.SkipZigTest;
-            var got: [256]u8 = undefined;
-            const n = c.fread(&got, 1, got.len, p);
-            if ((c.pclose(p) >> 8) & 0xff == 9) break; // that shell is not here
-            errdefer std.debug.print("{s} on: {s}\n", .{ program, out.items });
-            try t.expectEqualStrings(value, got[0..n]);
+            try out.appendSlice(a, "\nenv printf '%s\\0' \"$V\"\n");
+            sent[n_sent] = value;
+            n_sent += 1;
         }
+        const script = try std.fmt.allocPrintSentinel(a, "{s}/script", .{td.path()}, 0);
+        defer a.free(script);
+        const f = c.fopen(script.ptr, "wb") orelse return error.CreateFailed;
+        _ = c.fwrite(out.items.ptr, 1, out.items.len, f);
+        _ = c.fclose(f);
+        const command = try std.fmt.allocPrintSentinel(a, "command -v {s} >/dev/null || exit 9; HOME='{s}' XDG_CONFIG_HOME='{s}' exec {s} '{s}'", .{ program, td.path(), td.path(), program, script }, 0);
+        defer a.free(command);
+        const p = c.popen(command.ptr, "r") orelse return error.SkipZigTest;
+        var got: [2048]u8 = undefined;
+        const n = c.fread(&got, 1, got.len, p);
+        if ((c.pclose(p) >> 8) & 0xff == 9) continue; // that shell is not here
+        errdefer std.debug.print("{s} on: {s}\n", .{ program, out.items });
+        var answers = std.mem.splitScalar(u8, got[0..n], 0);
+        for (sent[0..n_sent]) |value| try t.expectEqualStrings(value, answers.next() orelse return error.ShellStoppedEarly);
+        try t.expectEqualStrings("", answers.rest());
     }
 }

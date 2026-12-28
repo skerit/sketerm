@@ -1619,7 +1619,7 @@ pub const Conn = struct {
                 return conn;
             } else |err| {
                 if (sshSaidNo(err) or attempt + 1 >= 3) return err;
-                _ = c.usleep(400_000);
+                _ = c.usleep(if (builtin.is_test) 10_000 else 400_000);
             }
         }
     }
@@ -1926,7 +1926,7 @@ pub const Conn = struct {
                 return if (n > 0) buf[0..@intCast(n)] else "";
             }
             last = size;
-            _ = c.usleep(100_000);
+            _ = c.usleep(if (builtin.is_test) 10_000 else 100_000);
         }
     }
 

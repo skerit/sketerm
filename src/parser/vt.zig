@@ -76,6 +76,8 @@ pub const Parser = struct {
     /// "shell prints long line" workloads.
     print_buf: [64]u8 = @splat(0),
     print_len: u8 = 0,
+    /// `osc_max`, but for the test that goes past it.
+    string_max: usize = osc_max,
 
     /// Hard cap on osc_buf growth; refusing further bytes once
     /// exceeded. 16 MiB is comfortably above the largest kitty
@@ -262,7 +264,7 @@ pub const Parser = struct {
 
     fn appendStringBody(self: *Parser, body: []const u8) void {
         if (self.osc_truncated) return;
-        if (body.len > osc_max - self.osc_buf.items.len) {
+        if (body.len > self.string_max - self.osc_buf.items.len) {
             self.osc_truncated = true;
             return;
         }
@@ -710,14 +712,16 @@ test "a string body past the cap is refused, one at the cap is not" {
             }
         }
     };
-    const chunk = try a.alloc(u8, Parser.osc_max / 2);
-    defer a.free(chunk);
-    @memset(chunk, 'x');
     var p = Parser.init(a);
     defer p.deinit();
+    try std.testing.expectEqual(16 << 20, p.string_max);
+    p.string_max = 64 << 10;
+    const chunk = try a.alloc(u8, p.string_max / 2);
+    defer a.free(chunk);
+    @memset(chunk, 'x');
     var got: Got = .{};
     for ([_][]const u8{ "\x1b_", chunk, chunk, "\x1b\\" }) |bytes| p.advance(bytes, Got.emit, &got);
-    try std.testing.expectEqual(Parser.osc_max, got.body);
+    try std.testing.expectEqual(p.string_max, got.body);
     try std.testing.expectEqual(@as(usize, 0), got.errors);
     got = .{};
     for ([_][]const u8{ "\x1b_", chunk, chunk, "y\x1b\\" }) |bytes| p.advance(bytes, Got.emit, &got);
