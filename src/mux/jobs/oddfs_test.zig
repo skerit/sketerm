@@ -588,6 +588,21 @@ test "a cut of a few files hears that a folder was refused, and a text that anot
     );
 }
 
+// The files of a new folder are on their way together: what the disk said of one counts though another failed first.
+test "a cut that fails at a name hears that the disk refused the file after it" {
+    try expect(other_box ++ late_disk ++
+        \\mkdir fat; python3 latefs.py fat $PWD/bad fat; how='"dst_host":"ssh:box","no_replace":true'
+        \\many s/p; echo odd > s/p/+:; : > bad; job cross_copy s/p fat/p "$cross,$how" | sed 's/.*\(+:.*\)/\1/'
+        \\rm bad; mv s/p/+: s/p/+; job cross_copy s/p fat/p "$cross,$how" | words; ls s/p | wc -l
+        \\
+    ,
+        \\+:.skpart on ssh:box: INVAL
+        \\kept
+        \\25
+        \\
+    );
+}
+
 test "a cut whose copies the disk refused keeps its source when the daemon starts anew" {
     try expect(other_box ++ late_disk ++
         \\record() { python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); print(r["state"] + ":", r["message"])' run/sketerm/fsjobs/*/1.json; }

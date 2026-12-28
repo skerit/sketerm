@@ -381,6 +381,7 @@ const CrossCopy = struct {
         if (fsjob.durable_state.cancel_requested and fsjournal.phaseRank(phase) < fsjournal.phaseRank("deleting")) {
             return cancelCleanupRetry("cancel requested; resolving the durable source state");
         }
+        if (self.move) _ = self.hearSmall(true);
         if (self.move and !self.dst_gone and (self.begun > self.sure + 1 or self.progress.done > self.settled)) {
             // Whatever stopped it: what it wrote until now may have been refused too, and nobody else is told.
             const retryable = self.retryable_transport;
@@ -500,6 +501,7 @@ const CrossCopy = struct {
     fn redial(self: *CrossCopy, side: Side) bool {
         self.unforesee(side);
         if (side == .dst) self.dst_gone = true;
+        if (side == .dst and !self.hearSmall(false)) return false;
         if (self.reconnects >= RECONNECT_BUDGET) {
             self.retryable_transport = true;
             self.fail("{s} host {s} kept dropping ({d} reconnects)", .{
@@ -1120,6 +1122,7 @@ const CrossCopy = struct {
 
     /// Copy what is on its way one by one, after whatever came of it. What has its name already is found by its text.
     fn redoSmall(self: *CrossCopy) bool {
+        if (!self.hearSmall(true)) return false;
         self.unforesee(.src);
         self.unforesee(.dst);
         self.src.cancelSubmitted();
@@ -1137,6 +1140,34 @@ const CrossCopy = struct {
         return true;
     }
 
+    /// What the disk said to the files on their way that nobody goes on with: another one failed first, or a connection
+    /// was lost. A refusal is told once, so it has to count here too. `wait` for what is not answered yet.
+    /// @return false when there was one.
+    fn hearSmall(self: *CrossCopy, wait: bool) bool {
+        var good = true;
+        for (self.small.items) |file| {
+            for ([_]*?u32{ &file.empty, &file.write, &file.sync, &file.name }) |asked| {
+                const req = asked.* orelse continue;
+                if (!self.dst.answered(req) and (!wait or self.dst_gone)) continue;
+                const writes = asked == &file.write;
+                const reply = self.takeReply(.dst, file, asked) catch |err| {
+                    if (isTransportError(err)) return good;
+                    continue;
+                };
+                good = good and reply != null and (!writes or reply.?.written == file.size);
+                if (reply) |said| {
+                    if (!writes or said.written == file.size) continue;
+                    self.refuse();
+                    self.fail("write {s} on {s}: {d} of {d} bytes accepted", .{ tailOf(file.part), self.hostLabel(.dst), said.written, file.size });
+                } else if (asked == &file.empty or writes) {
+                    self.writeRefused(file.part, if (writes) file.size else 0, fsdrive.Error.FsOpFailed);
+                } else self.failOp(.dst, if (asked == &file.name) "rename" else "fsync", file.part, fsdrive.Error.FsOpFailed);
+            }
+        }
+        if (self.dst.unsynced) self.refuse();
+        return good;
+    }
+
     fn sourceIs(self: *CrossCopy, file: *const Small, now: fsdrive.Entry) bool {
         if (file.item.matches(now)) return true;
         self.fail("source changed while copying: {s}", .{tailOf(file.src)});
@@ -1145,13 +1176,15 @@ const CrossCopy = struct {
 
     /// The reply to one of the asks of a file, null when it was refused.
     fn replyTo(self: *CrossCopy, side: Side, file: *Small, asked: *?u32) SmallError!?fsdrive.Reply {
-        const req = asked.* orelse return error.Lost;
+        return self.takeReply(side, file, asked) catch |err| self.lose(side, err);
+    }
+
+    fn takeReply(self: *CrossCopy, side: Side, file: *Small, asked: *?u32) fsdrive.Error!?fsdrive.Reply {
+        const req = asked.* orelse return fsdrive.Error.BadRequest;
         asked.* = null;
         const patience = fsdrive.OP_TIMEOUT_MS + fsdrive.uploadBudgetMs(self.small_bytes);
-        return self.fsOf(side).answer(file.arena.allocator(), req, patience) catch |err| {
-            if (err == fsdrive.Error.FsOpFailed) return null;
-            return self.lose(side, err);
-        };
+        return self.fsOf(side).answer(file.arena.allocator(), req, patience) catch |err|
+            if (err == fsdrive.Error.FsOpFailed) null else err;
     }
 
     fn lose(self: *CrossCopy, side: Side, err: fsdrive.Error) SmallError {

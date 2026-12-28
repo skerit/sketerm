@@ -1366,6 +1366,11 @@ pub const Fs = struct {
         return rep;
     }
 
+    /// Whether the reply to `req` is here already.
+    pub fn answered(self: *Fs, req: u32) bool {
+        return if (self.pendingIndex(req)) |i| self.pending_ops.items[i].done else false;
+    }
+
     /// Send an op whose reply nobody reads. What is sent after it finds it done, unless the connection is lost.
     pub fn tell(self: *Fs, op: []const u8, args: anytype) Error!void {
         try self.sendOp(op, self.nextReq(), args);
@@ -2317,6 +2322,7 @@ test "answers are told apart when many ops are on the wire, each with its own wo
     try peer.sendJson(.fs_reply, .{ .req = fs.next_req, .ok = true });
     try fs.mkdir("/d/sub");
     try t.expect(!fs.unsynced);
+    try t.expect(fs.answered(look) and !fs.answered(dropped));
     try t.expectEqual(@as(u64, 4), (try fs.answer(arena.allocator(), look, 1_000)).entry.?.size);
     try t.expectError(Error.FsOpFailed, fs.answer(arena.allocator(), write, 1_000));
     try t.expectEqualStrings("NOSPC", fs.lastErr());

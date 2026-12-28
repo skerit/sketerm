@@ -20,6 +20,8 @@ of 42 files of 40 kB take 12 s at 15 ms, two thirds of it for the network, where
 - **A refusal is not tried again**: after one the disk may show a good text from memory. It ends the
   copy with the words and the marks (`refuse`) of `copyFile`. A cut that has each file synced by
   itself sends the next one only when the last has its name, so a disk that refuses loses one.
+  Before a copy ends or begins anew, `hearSmall` reads what the disk said to the others on their
+  way: it says so once, and another file may have failed first, for a harmless reason.
 - **Looks are asked ahead** (`foresee`) where several follow each other and nothing is changed in
   between: the folders above the target, the check of the whole copy, the last look before the
   name. What `look` finds asked it takes, the rest is dropped. Once the source of a cut is put
