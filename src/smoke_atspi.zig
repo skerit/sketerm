@@ -1413,9 +1413,16 @@ fn probeMenuAt(allocator: std.mem.Allocator, points: []const Point, marker: []co
             return null;
         }
         _ = waitTabPopup(app, false, 2_000);
+        // The rows of a menu that closed stay in the tree for a moment, and activating one of those does nothing.
+        var gone = rig.within(10_000);
+        while (gone.more()) {
+            for (MENU_MARKS) |mark| {
+                if (menuHasRow(allocator, mark)) break;
+            } else break;
+        }
         const id = rightClickAt(p.x, p.y, 6_000) orelse continue;
         // The popup is on screen before its rows are in the tree.
-        var wait = rig.within(3_000);
+        var wait = rig.within(10_000);
         look: while (wait.more()) {
             if (menuHasRow(allocator, marker)) return id;
             for (MENU_MARKS) |other| if (!std.mem.eql(u8, other, marker) and menuHasRow(allocator, other)) break :look;
