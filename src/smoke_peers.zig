@@ -36,12 +36,12 @@ const peerwork = @import("mux/peerwork.zig");
 const agentpush = @import("ipc/agentpush.zig");
 const version = @import("version.zig");
 
-fn fail(comptime msg: []const u8) noreturn {
+pub fn fail(comptime msg: []const u8) noreturn {
     std.debug.print("smoke peers stage: FAIL: " ++ msg ++ "\n", .{});
     std.process.exit(1);
 }
 
-const Mcp = mcpproc.Mcp(fail);
+pub const Mcp = mcpproc.Mcp(fail);
 
 /// The rig broker's mail TTL: long enough for a server restart, short
 /// enough to wait out.
@@ -61,9 +61,15 @@ var st_buf: [80:0]u8 = undefined;
 var cfg_buf: [80:0]u8 = undefined;
 var prepared = false;
 
-fn mkdirOrFail(path: [:0]const u8) void {
+pub fn mkdirOrFail(path: [:0]const u8) void {
     _ = c.mkdir(path.ptr, 0o700);
     if (c.access(path.ptr, c.F_OK) != 0) fail("mkdir of an isolated directory");
+}
+
+/// The short private directory of this rig (`prepare`).
+pub fn rootDir() []const u8 {
+    if (!prepared) fail("prepare() must run before a stage with daemons of its own");
+    return std.mem.sliceTo(&root_buf, 0);
 }
 
 /// After the rig's broker stopped, when the rig passed.
@@ -92,7 +98,7 @@ pub fn prepare() void {
 }
 
 /// What would point a server at the developer's own sketerm, or name it.
-const UNSET = [_][*:0]const u8{
+pub const UNSET = [_][*:0]const u8{
     "SKETERM_SOCKET",
     "SKETERM_PANE_ID",
     "SKETERM_MUX_SOCKET",
@@ -166,14 +172,14 @@ const Stage = struct {
 };
 
 /// What a script run inside a server's client tree printed, and its status.
-const TreeRun = struct { out: []const u8, rc: []const u8 };
+pub const TreeRun = struct { out: []const u8, rc: []const u8 };
 
 var tree_seq: u32 = 0;
 
 /// Drop `body` (a sh command line; `{exe}` is the sketerm-mcp binary)
 /// in `runs` and wait for the parent shell to have run it: its stdout,
 /// stderr dropped, and exit status.
-fn runInTree(arena: std.mem.Allocator, runs: []const u8, exe: [*:0]const u8, body: []const u8, comptime what: []const u8) TreeRun {
+pub fn runInTree(arena: std.mem.Allocator, runs: []const u8, exe: [*:0]const u8, body: []const u8, comptime what: []const u8) TreeRun {
     tree_seq += 1;
     const base = std.fmt.allocPrint(arena, "{s}/r{d}", .{ runs, tree_seq }) catch fail("oom");
     const cmd = std.mem.replaceOwned(u8, arena, body, "{exe}", std.mem.span(exe)) catch fail("oom");
@@ -192,7 +198,7 @@ fn runInTree(arena: std.mem.Allocator, runs: []const u8, exe: [*:0]const u8, bod
 }
 
 /// Write `bytes` to `<runs>/<name>`; its path.
-fn inputFile(arena: std.mem.Allocator, runs: []const u8, name: []const u8, bytes: []const u8) []const u8 {
+pub fn inputFile(arena: std.mem.Allocator, runs: []const u8, name: []const u8, bytes: []const u8) []const u8 {
     const p = std.fmt.allocPrint(arena, "{s}/{s}", .{ runs, name }) catch fail("oom");
     atomicwrite.writeFile(p, bytes, 0o600) catch fail("write an input file");
     return p;
@@ -237,7 +243,7 @@ fn isError(result: std.json.ObjectMap) bool {
 }
 
 /// One tools/call: its structuredContent.
-fn call(m: *Mcp, arena: std.mem.Allocator, tool: []const u8, args: []const u8, comptime what: []const u8) std.json.ObjectMap {
+pub fn call(m: *Mcp, arena: std.mem.Allocator, tool: []const u8, args: []const u8, comptime what: []const u8) std.json.ObjectMap {
     const r = resultOf(m, arena, tool, args, what);
     if (isError(r.result)) {
         std.debug.print("{s}\n", .{r.line});
@@ -248,26 +254,26 @@ fn call(m: *Mcp, arena: std.mem.Allocator, tool: []const u8, args: []const u8, c
 }
 
 /// One tools/call that must fail: its error code.
-fn callErrorCode(m: *Mcp, arena: std.mem.Allocator, tool: []const u8, args: []const u8, comptime what: []const u8) []const u8 {
+pub fn callErrorCode(m: *Mcp, arena: std.mem.Allocator, tool: []const u8, args: []const u8, comptime what: []const u8) []const u8 {
     const r = resultOf(m, arena, tool, args, what);
     if (!isError(r.result)) fail(what ++ ": not an error result");
     const sc = r.result.get("structuredContent") orelse fail(what ++ ": no structuredContent");
     return str((sc.object.get("error") orelse fail(what ++ ": no error")).object, "code", what);
 }
 
-fn str(o: std.json.ObjectMap, key: []const u8, comptime what: []const u8) []const u8 {
+pub fn str(o: std.json.ObjectMap, key: []const u8, comptime what: []const u8) []const u8 {
     const v = o.get(key) orelse fail(what ++ ": a fact is missing");
     if (v != .string) fail(what ++ ": a fact is not a string");
     return v.string;
 }
 
-fn boolOf(o: std.json.ObjectMap, key: []const u8, comptime what: []const u8) bool {
+pub fn boolOf(o: std.json.ObjectMap, key: []const u8, comptime what: []const u8) bool {
     const v = o.get(key) orelse fail(what ++ ": a flag is missing");
     if (v != .bool) fail(what ++ ": a flag is not a bool");
     return v.bool;
 }
 
-fn expectStr(o: std.json.ObjectMap, key: []const u8, want: []const u8, comptime what: []const u8) void {
+pub fn expectStr(o: std.json.ObjectMap, key: []const u8, want: []const u8, comptime what: []const u8) void {
     const got = str(o, key, what);
     if (!std.mem.eql(u8, got, want)) {
         std.debug.print("{s}: got \"{s}\", want \"{s}\"\n", .{ key, got, want });
@@ -275,7 +281,7 @@ fn expectStr(o: std.json.ObjectMap, key: []const u8, want: []const u8, comptime 
     }
 }
 
-fn contains(hay: []const u8, needle: []const u8, comptime what: []const u8) void {
+pub fn contains(hay: []const u8, needle: []const u8, comptime what: []const u8) void {
     if (std.mem.indexOf(u8, hay, needle) == null) {
         std.debug.print("missing \"{s}\" in:\n{s}\n", .{ needle, hay });
         fail(what);
@@ -283,7 +289,7 @@ fn contains(hay: []const u8, needle: []const u8, comptime what: []const u8) void
 }
 
 /// `capabilities.peers` once the broker answered the registration.
-fn registered(m: *Mcp, arena: std.mem.Allocator, comptime what: []const u8) std.json.ObjectMap {
+pub fn registered(m: *Mcp, arena: std.mem.Allocator, comptime what: []const u8) std.json.ObjectMap {
     const deadline = nowMs() + 10_000;
     while (nowMs() < deadline) {
         const caps = call(m, arena, "capabilities", "{}", what ++ " capabilities");
@@ -299,7 +305,7 @@ fn registered(m: *Mcp, arena: std.mem.Allocator, comptime what: []const u8) std.
 }
 
 /// peer_send's structuredContent.
-fn send(m: *Mcp, arena: std.mem.Allocator, to: []const u8, text: []const u8, comptime what: []const u8) std.json.ObjectMap {
+pub fn send(m: *Mcp, arena: std.mem.Allocator, to: []const u8, text: []const u8, comptime what: []const u8) std.json.ObjectMap {
     const args = std.fmt.allocPrint(arena, "{{\"to\":{f},\"text\":{f}}}", .{ std.json.fmt(to, .{}), std.json.fmt(text, .{}) }) catch fail("oom");
     const r = call(m, arena, "peer_send", args, what);
     if (!boolOf(r, "available", what)) fail(what ++ ": peer_send says peers are unavailable");
@@ -328,7 +334,7 @@ fn items(m: *Mcp, arena: std.mem.Allocator, comptime what: []const u8) []std.jso
 var left_unread: [2][]const u8 = @splat("");
 
 /// peer_read until it returns something (bounded); exactly one item.
-fn readOne(m: *Mcp, arena: std.mem.Allocator, budget_ms: i64, comptime what: []const u8) std.json.ObjectMap {
+pub fn readOne(m: *Mcp, arena: std.mem.Allocator, budget_ms: i64, comptime what: []const u8) std.json.ObjectMap {
     const deadline = nowMs() + budget_ms;
     while (nowMs() < deadline) {
         const got = items(m, arena, what);
@@ -342,7 +348,7 @@ fn readOne(m: *Mcp, arena: std.mem.Allocator, budget_ms: i64, comptime what: []c
     fail(what ++ ": nothing arrived");
 }
 
-fn expectNothing(m: *Mcp, arena: std.mem.Allocator, comptime what: []const u8) void {
+pub fn expectNothing(m: *Mcp, arena: std.mem.Allocator, comptime what: []const u8) void {
     const got = items(m, arena, what);
     if (got.len == 0) return;
     std.debug.print("peers: {f}\n", .{std.json.fmt(got, .{})});
@@ -402,7 +408,7 @@ fn printList(m: *Mcp, arena: std.mem.Allocator, comptime what: []const u8) void 
 
 /// Poll `m`'s peer_list until `address` is offline (`gone_entirely`:
 /// not listed at all).
-fn awaitOffline(m: *Mcp, arena: std.mem.Allocator, address: []const u8, gone_entirely: bool, comptime what: []const u8) void {
+pub fn awaitOffline(m: *Mcp, arena: std.mem.Allocator, address: []const u8, gone_entirely: bool, comptime what: []const u8) void {
     const deadline = nowMs() + 10_000;
     while (nowMs() < deadline) {
         if (listed(m, arena, address, what)) |p| {
@@ -1267,20 +1273,20 @@ const MEMBER_TTL_TEXT = "5000";
 const HELD_RETRY_MS: i64 = 3_000;
 const HELD_RETRY_TEXT = "3000";
 /// The hub's name for the member host.
-const FED_DOMAIN = "fedbox";
+pub const FED_DOMAIN = "fedbox";
 /// The hub's name for the call-in member, which is also its own host name.
 const FED_CALLIN = "cin";
 /// A call-in member's config: it dials the hub's host, `fedhub`.
 const CALLIN_CONFIG = "peer_hub_domain = fedhub\n\n[domain.fedhub]\nhost = fedhub\ntransport = ssh\n";
 
 /// One isolated daemon's directories.
-const FedHost = struct {
+pub const FedHost = struct {
     rt: [:0]const u8,
     st: [:0]const u8,
     cfg: [:0]const u8,
     ttl: [:0]const u8 = FED_TTL_TEXT,
 
-    fn make(arena: std.mem.Allocator, root: []const u8, name: []const u8) FedHost {
+    pub fn make(arena: std.mem.Allocator, root: []const u8, name: []const u8) FedHost {
         const base = std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ root, name }, 0) catch fail("oom");
         mkdirOrFail(base);
         const h = FedHost{
@@ -1296,7 +1302,7 @@ const FedHost = struct {
     }
 
     /// Its directories, and `extra` (a peer name, a session origin id).
-    fn env(self: *const FedHost, arena: std.mem.Allocator, extra: ?[2][*:0]const u8) []const [2][*:0]const u8 {
+    pub fn env(self: *const FedHost, arena: std.mem.Allocator, extra: ?[2][*:0]const u8) []const [2][*:0]const u8 {
         const out = arena.alloc([2][*:0]const u8, 4) catch fail("oom");
         out[0] = .{ "XDG_RUNTIME_DIR", self.rt.ptr };
         out[1] = .{ "XDG_STATE_HOME", self.st.ptr };
@@ -1305,7 +1311,7 @@ const FedHost = struct {
         return out;
     }
 
-    fn server(self: *const FedHost, allocator: std.mem.Allocator, arena: std.mem.Allocator, exe: [*:0]const u8, name: [*:0]const u8) Mcp {
+    pub fn server(self: *const FedHost, allocator: std.mem.Allocator, arena: std.mem.Allocator, exe: [*:0]const u8, name: [*:0]const u8) Mcp {
         return Mcp.spawnWith(allocator, exe, .{ .extra = &.{"--no-record"}, .unset_env = &UNSET, .set_env = self.env(arena, .{ "SKETERM_PEER_NAME", name }) });
     }
 
@@ -1315,7 +1321,7 @@ const FedHost = struct {
         return Mcp.spawnWith(allocator, exe, .{ .extra = &.{"--no-record"}, .unset_env = &UNSET, .set_env = self.env(arena, .{ "SKETERM_SESSION_ORIGIN_ID", origin.ptr }) });
     }
 
-    fn sock(self: *const FedHost, arena: std.mem.Allocator) []const u8 {
+    pub fn sock(self: *const FedHost, arena: std.mem.Allocator) []const u8 {
         return std.fmt.allocPrint(arena, "{s}/sketerm/mux.sock", .{self.rt}) catch fail("oom");
     }
 
@@ -1355,7 +1361,7 @@ const FedHost = struct {
 /// Exec `mux_bin --broker` under `h`'s directories (and `ssh`, the fake
 /// ssh, when set; `host`, its peer host name, when set); wait for its
 /// socket. @return its pid.
-fn startFedDaemon(arena: std.mem.Allocator, h: *const FedHost, mux_bin: [*:0]const u8, ssh: ?[*:0]const u8, host: ?[*:0]const u8) c.pid_t {
+pub fn startFedDaemon(arena: std.mem.Allocator, h: *const FedHost, mux_bin: [*:0]const u8, ssh: ?[*:0]const u8, host: ?[*:0]const u8) c.pid_t {
     const sock = std.fmt.allocPrintSentinel(arena, "{s}/sketerm/mux.sock", .{h.rt}, 0) catch fail("oom");
     const pid = c.fork();
     if (pid < 0) fail("fork a federation daemon");
@@ -1381,7 +1387,7 @@ fn startFedDaemon(arena: std.mem.Allocator, h: *const FedHost, mux_bin: [*:0]con
 }
 
 /// SIGTERM the daemon `pid` this stage started, reap it (SIGKILL after 10 s).
-fn stopFedDaemon(pid: c.pid_t) void {
+pub fn stopFedDaemon(pid: c.pid_t) void {
     _ = c.kill(pid, c.SIGTERM);
     const deadline = nowMs() + 10_000;
     var st: c_int = 0;
@@ -1393,19 +1399,19 @@ fn stopFedDaemon(pid: c.pid_t) void {
     _ = c.waitpid(pid, &st, 0);
 }
 
-fn writeFileOrFail(path: [:0]const u8, body: []const u8, mode: c.mode_t) void {
+pub fn writeFileOrFail(path: [:0]const u8, body: []const u8, mode: c.mode_t) void {
     atomicwrite.writeFile(path, body, 0o600) catch fail("write a federation file");
     if (c.chmod(path.ptr, mode) != 0) fail("chmod a federation file");
 }
 
 /// A fake ssh into `target`: refuses while `down` exists, else records
 /// its pid in `pid_file` and becomes `target`'s `sketerm-mux --proxy`.
-const FakeSsh = struct {
+pub const FakeSsh = struct {
     path: [:0]const u8,
     down: [:0]const u8,
     pid_file: []const u8,
 
-    fn make(arena: std.mem.Allocator, root: []const u8, name: []const u8, target: *const FedHost, mux_bin: [*:0]const u8) FakeSsh {
+    pub fn make(arena: std.mem.Allocator, root: []const u8, name: []const u8, target: *const FedHost, mux_bin: [*:0]const u8) FakeSsh {
         const f = FakeSsh{
             .path = std.fmt.allocPrintSentinel(arena, "{s}/fake-{s}-ssh", .{ root, name }, 0) catch fail("oom"),
             .down = std.fmt.allocPrintSentinel(arena, "{s}/{s}-down", .{ root, name }, 0) catch fail("oom"),
@@ -1441,7 +1447,7 @@ fn mailBothWays(from: *Mcp, to: *Mcp, arena: std.mem.Allocator, to_addr: []const
 
 /// Cut the link through `ssh` and keep it down: its proxy is stopped by
 /// its exact pid, and the fake ssh refuses until `down` is removed.
-fn cutLink(arena: std.mem.Allocator, ssh: *const FakeSsh, comptime tag: []const u8) void {
+pub fn cutLink(arena: std.mem.Allocator, ssh: *const FakeSsh, comptime tag: []const u8) void {
     writeFileOrFail(ssh.down, "", 0o600);
     const pid_text = readfile.capped(arena, ssh.pid_file, 64) orelse fail(tag ++ " the fake ssh left no pid");
     const link_pid = std.fmt.parseInt(c.pid_t, std.mem.trim(u8, pid_text, " \n"), 10) catch fail(tag ++ " the fake ssh pid is not a number");
@@ -1492,7 +1498,7 @@ fn awaitHostWhy(m: *Mcp, arena: std.mem.Allocator, host: []const u8, why: []cons
 }
 
 /// Poll `m`'s peer_list until `address` is listed with `link` (null: any).
-fn awaitListed(m: *Mcp, arena: std.mem.Allocator, address: []const u8, link: ?[]const u8, budget_ms: i64, comptime what: []const u8) std.json.ObjectMap {
+pub fn awaitListed(m: *Mcp, arena: std.mem.Allocator, address: []const u8, link: ?[]const u8, budget_ms: i64, comptime what: []const u8) std.json.ObjectMap {
     const deadline = nowMs() + budget_ms;
     while (nowMs() < deadline) {
         if (listed(m, arena, address, what)) |p| {

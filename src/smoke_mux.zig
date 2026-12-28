@@ -1099,6 +1099,8 @@ const PARTS = @import("smoke/partlist.zig").Of("mux", Part, &.{
     .{ "BASE", .{ .run = base } },
     .{ "DISPLAY", .{ .run = display } },
     .{ "PEER_CALLIN", .{ .run = peerCallin, .broker = false } },
+    .{ "PEER_RETRACT", .{ .run = peerRetract, .broker = false } },
+    .{ "PEER_RETRACT_LINK", .{ .run = peerRetractLink, .broker = false } },
     .{ "FACTS", .{ .run = facts } },
     .{ "PANEL", .{ .run = panel } },
 });
@@ -1157,6 +1159,15 @@ fn peerLinks(allocator: std.mem.Allocator, _: []const u8, mcp: [*:0]const u8) vo
 
 fn peerCallin(allocator: std.mem.Allocator, _: []const u8, mcp: [*:0]const u8) void {
     @import("smoke_peers.zig").runFederation(allocator, mcp, .calls_in);
+}
+
+/// A sent message taken back, on one computer and over a link.
+fn peerRetract(allocator: std.mem.Allocator, _: []const u8, mcp: [*:0]const u8) void {
+    @import("smoke_peer_retract.zig").run(allocator, mcp);
+}
+
+fn peerRetractLink(allocator: std.mem.Allocator, _: []const u8, mcp: [*:0]const u8) void {
+    @import("smoke_peer_retract.zig").runLinked(allocator, mcp);
 }
 
 /// Sessions, attaches and forwarded apps.
