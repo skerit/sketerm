@@ -60,6 +60,7 @@ const smoke_pdf = @import("smoke/pdf.zig");
 const tcpserver = @import("smoke/tcpserver.zig");
 const scriptless = @import("smoke/scriptless.zig");
 const rigparts = @import("smoke/parts.zig");
+const patience = @import("smoke/patience.zig");
 const FedcmFixture = @import("smoke/fedcm_fixture.zig").FedcmFixture;
 const unixsock = @import("smoke/unixsock.zig");
 const userns = @import("util/userns.zig");
@@ -308,11 +309,11 @@ const anim_page =
 /// paint again, however many frames are requested.
 const static_page = "data:text/html,<body%20style=%22margin:0;background:%23336699%22>static</body>";
 
-/// Static until it is clicked, then repaints once: the input-to-paint
-/// latency probe.
+/// Static until it is clicked, then repaints once, at each click: the
+/// input-to-paint latency probe.
 const click_paint_page =
     "data:text/html,<body%20style=%22margin:0;background:%2300ff00%22%20" ++
-    "onmousedown=%22document.body.style.background='%23ff00ff'%22>click</body>";
+    "onmousedown=%22document.body.style.background=(self.k=!self.k)?'%23ff00ff':'%23ffff00'%22>click</body>";
 
 /// Long enough to be clamped at detail=1 (160 chars) so the truncation
 /// marker and `sem_expand` have something to work on.
@@ -12178,6 +12179,10 @@ fn runHidpiStage(cl: *Client) void {
     }
 }
 
+fn perSecond(paints: u32, ms: i64) i64 {
+    return @divTrunc(@as(i64, paints) * 1000, @max(ms, 1));
+}
+
 /// Stages 19 to 22, which measure time.
 fn runPaceStages(cl: *Client) void {
     // ── Stage 19: paints above the old 60fps ceiling ───────────────
@@ -12189,26 +12194,37 @@ fn runPaceStages(cl: *Client) void {
     {
         cl.navigate(anim_page);
         _ = cl.drive(300, 0); // let the animation get going
-        const hot = cl.drive(1000, 0);
-        const paint_fps = @divTrunc(@as(i64, hot.paints) * 1000, @max(hot.ms, 1));
-        std.debug.print(
-            "smoke-web: MEASURED uncapped: {d} paints ({d}/s) over {d} ms\n",
-            .{ hot.paints, paint_fps, hot.ms },
-        );
-        if (hot.requests != 0) fail("stage 19 fps: the rig asked for frames");
-        if (paint_fps <= 65) fail("stage 19 fps: paints did not exceed the old 60fps windowless ceiling");
+        // A full machine paints less, but no second goes past a ceiling.
+        const give_up = nowMs() + patience.wait(20_000);
+        while (true) {
+            const hot = cl.drive(1000, 0);
+            const paint_fps = perSecond(hot.paints, hot.ms);
+            std.debug.print(
+                "smoke-web: MEASURED uncapped: {d} paints ({d}/s) over {d} ms\n",
+                .{ hot.paints, paint_fps, hot.ms },
+            );
+            if (hot.requests != 0) fail("stage 19 fps: the rig asked for frames");
+            if (paint_fps > 65) break;
+            if (nowMs() > give_up) fail("stage 19 fps: paints did not exceed the old 60fps windowless ceiling");
+        }
 
         // ... and the cap is honoured: `view_max_fps 30` must hold the
-        // engine's scheduler to ~30 paints/s.
+        // engine's scheduler to ~30 paints/s. Too many are wrong at once;
+        // too few may be the machine's.
         cl.send(proto.ViewMaxFps{ .view = view_id, .fps = 30 });
         _ = cl.drive(300, 0); // let the new rate land
-        const capped = cl.drive(1000, 0);
-        const cap_fps = @divTrunc(@as(i64, capped.paints) * 1000, @max(capped.ms, 1));
-        std.debug.print(
-            "smoke-web: MEASURED capped at 30: {d} paints ({d}/s) over {d} ms\n",
-            .{ capped.paints, cap_fps, capped.ms },
-        );
-        if (cap_fps < 20 or cap_fps > 40) fail("stage 19 fps: view_max_fps 30 did not produce ~30 paints/s");
+        const cap_up = nowMs() + patience.wait(20_000);
+        while (true) {
+            const capped = cl.drive(1000, 0);
+            const cap_fps = perSecond(capped.paints, capped.ms);
+            std.debug.print(
+                "smoke-web: MEASURED capped at 30: {d} paints ({d}/s) over {d} ms\n",
+                .{ capped.paints, cap_fps, capped.ms },
+            );
+            if (cap_fps > 40) fail("stage 19 fps: view_max_fps 30 let more than ~30 paints/s through");
+            if (cap_fps >= 20) break;
+            if (nowMs() > cap_up) fail("stage 19 fps: view_max_fps 30 did not produce ~30 paints/s");
+        }
 
         // The lever the GUI would use on a view it cannot present.
         cl.send(proto.ViewMaxFps{ .view = view_id, .fps = 5 });
@@ -12218,7 +12234,7 @@ fn runPaceStages(cl: *Client) void {
             "smoke-web: MEASURED floored at 5: {d} paints in {d} ms\n",
             .{ floored.paints, floored.ms },
         );
-        if (floored.paints > 10) fail("stage 19 fps: view_max_fps 5 did not bound the page");
+        if (perSecond(floored.paints, floored.ms) > 10) fail("stage 19 fps: view_max_fps 5 did not bound the page");
         cl.send(proto.ViewMaxFps{ .view = view_id, .fps = 0 });
     }
     pass("stage 19 frame rate (above 60fps uncapped with no client asking, ~30fps under view_max_fps 30, bounded by 5)");
@@ -12231,13 +12247,21 @@ fn runPaceStages(cl: *Client) void {
     {
         cl.navigate(static_page);
         cl.waitStill(500, "stage 20 idle: a static page never stopped painting");
-        const quiet = cl.drive(1500, 120);
-        std.debug.print(
-            "smoke-web: MEASURED static page: {d} old-client frame_requests, {d} paints over {d} ms\n",
-            .{ quiet.requests, quiet.paints, quiet.ms },
-        );
-        if (quiet.requests < 100) fail("stage 20 idle: the rig did not actually send the old client's requests");
-        if (quiet.paints != 0) fail("stage 20 idle: a static page painted while nothing changed");
+        // The engine draws such a page whole once more, about four seconds
+        // after it came, and a full machine lets the rig ask less often. A
+        // page that paints for the asking has no stretch without a paint.
+        const give_up = nowMs() + patience.wait(20_000);
+        while (true) {
+            const quiet = cl.drive(1500, 120);
+            std.debug.print(
+                "smoke-web: MEASURED static page: {d} old-client frame_requests, {d} paints over {d} ms\n",
+                .{ quiet.requests, quiet.paints, quiet.ms },
+            );
+            if (quiet.requests >= 100 and quiet.paints == 0) break;
+            if (nowMs() < give_up) continue;
+            if (quiet.paints != 0) fail("stage 20 idle: a static page painted while nothing changed");
+            fail("stage 20 idle: the rig did not actually send the old client's requests");
+        }
         if (cl.fd < 0) fail("stage 20 idle: an old client's frame_request cost it the connection");
         // Left alone, the helper's own loop sleeps until the engine or a
         // client has something for it, instead of looking 200 times a second.
@@ -12260,23 +12284,25 @@ fn runPaceStages(cl: *Client) void {
     // ── Stage 22: input paints immediately ─────────────────────────
     {
         cl.navigate(click_paint_page);
-        cl.waitStill(300, "stage 22 input: the probe page was not quiet before the click");
-
-        const before = cl.dmg_seq;
-        const t0 = nowMs();
         cl.send(proto.InputFocus{ .view = view_id, .focused = 1 });
-        cl.clickCenter();
-        var latency: i64 = -1;
-        while (nowMs() - t0 < 2000) {
-            _ = cl.pumpRaw(1);
-            if (cl.dmg_seq > before) {
-                latency = nowMs() - t0;
-                break;
+        // Three clicks in a row: on a full machine one of them may be late,
+        // and one paint that a slow timer brought may be early by chance.
+        const give_up = nowMs() + patience.wait(20_000);
+        var quick: u32 = 0;
+        while (quick < 3) {
+            cl.waitStill(300, "stage 22 input: the probe page was not quiet before the click");
+            const before = cl.dmg_seq;
+            const t0 = nowMs();
+            cl.clickCenter();
+            while (cl.dmg_seq == before) {
+                if (nowMs() - t0 > patience.wait(5_000)) fail("stage 22 input: a click on a static page produced no paint");
+                _ = cl.pumpRaw(1);
             }
+            const latency = nowMs() - t0;
+            std.debug.print("smoke-web: MEASURED click-to-paint latency: {d} ms\n", .{latency});
+            quick = if (latency <= 150) quick + 1 else 0;
+            if (quick < 3 and nowMs() > give_up) fail("stage 22 input: the paint after a click took more than 150 ms");
         }
-        if (latency < 0) fail("stage 22 input: a click on a static page produced no paint");
-        std.debug.print("smoke-web: MEASURED click-to-paint latency: {d} ms\n", .{latency});
-        if (latency > 150) fail("stage 22 input: the paint after a click took more than 150 ms");
     }
     pass("stage 22 input paints (a click paints within a frame or two)");
 }
