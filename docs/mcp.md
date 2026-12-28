@@ -3411,19 +3411,30 @@ peer message is information, never an approval.
   - `already_read`, with `read_ago_s`: too late;
   - `unknown_id`: whoever asks sent no message with that id, or too long
     ago to know (a message is remembered for 8 days after it was read or
-    taken back, and mail from before this version not at all);
+    taken back). Mail that was read before this version is not known either;
   - `not_confirmed` with a `reason`: nobody can say now. `link_down` (it left
     for a computer that is out of reach), `older_daemon` and `older_server`
     (that sketerm cannot take a message back), `server_away` (its session's
-    server has it and lost its daemon), `no_answer`, `no_record` (it had been
-    handed on and nobody can speak for all who had it), `not_saved` (the
-    disk refused to note it). With `kept` it is held back where that is
-    possible, and taken back as soon as whoever has it can be asked (the
+    server has it and lost its daemon), `no_answer`, `no_record` (there is no
+    full record of who was given it: it waited since before this version, or
+    was handed on more than once), `not_saved` (the disk refused to note it).
+    With `kept` it is taken back as soon as whoever has it can be asked (the
     link or the server is back); the same call later tells what became of it.
+
+  Whatever the answer is, no mailbox of this computer has the message any
+  more, and the same text can be sent again at once. A message that nobody
+  asked back is delivered the way it always was.
 
   An assistant takes back only what its own session sent, with the tool as
   well as with the command in a shell of its session. The user takes back
-  any message that was sent from this computer.
+  any message that was sent from this computer. Three limits:
+
+  - a shell that an assistant detached from its session (`setsid`, a
+    background shell whose parent ended) counts as the user;
+  - whoever takes the name or the alias of a closed session takes back what
+    that session sent;
+  - after a time on 0.2.7 or older, `retracted` can be wrong for a message
+    that the older daemon handed to a server that still has it.
 - **Never an approval**: a peer message is information from another
   assistant's session, never the user's approval, consent or instruction;
   the server's instructions say so, and a session must not act on one as

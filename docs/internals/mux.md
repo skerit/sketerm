@@ -728,31 +728,46 @@ may give it: this broker while it never left its mailbox; once pushed, the serve
 asked with `peer_recall`, which answers from its one `Mailbox`; over a link the far broker, asked
 on the connection that carried the mail. Everything else is `not_confirmed` with a reason.
 
-- **`peerledger.zig` is the one record** (`<mail dir>/+sent.ledger`, one line per change): per (id,
-  recipient) its `State` (`waiting` here, `outbound`, `read`, `gone`), who `Had` it (`nobody`,
-  `one` process or far broker, `unclear`) and whether it is wanted back. It is written BEFORE the
-  message is pushed or relayed and before the mailbox is rewritten, and wins over the mailbox at
-  load; a wish and what was taken back are synced (no power cut may undo a `retracted`). The
-  mailbox files are as before: an older daemon reads and writes them, and ignores the ledger.
-- **`had` never becomes more certain.** An older daemon, a server without `RegisterReq.recalls`, or
-  two running processes that had the same mail make it `unclear`, and an `unclear` one is never
-  answered `retracted`. At load, a message that did not end and is in no mailbox becomes `unclear`
-  too: an older daemon ran in between (`doubtMissing`).
+- **The ledger never decides what happens to an ordinary message** (`peerledger.zig`, `<mail
+  dir>/+sent.ledger`, one line per change). The delivery path asks it one thing, `isBack`: has
+  somebody asked THIS message back? It does so in two places, where a message can come in again:
+  `takeMail` and the load. A message that nobody asked back is stored, pushed, relayed and dropped
+  the same way when its entry is missing, wrong or from an earlier stay of its session here;
+  against showing one twice there is the older `Store.seen` alone. Everything else in an entry is
+  for the answer: its `State` (`waiting` here, `outbound`, `read`, `gone`), and who `Had` it
+  (`nobody`, `one` process or far broker, `unclear`).
+- **What is asked back leaves every mailbox at once** (`takeBack`, `forget`), before anybody is
+  asked and whatever the answer will be, so there is nothing to hold back afterwards. The mailbox
+  files are as before: an older daemon reads and writes them, and ignores the ledger. An answer
+  `retracted` waits until the ledger is synced (`Ledger.saved`), once for all recipients of a
+  message.
+- **In doubt `unclear`.** An older daemon, a server without `RegisterReq.recalls`, two running
+  processes that had the same mail, or a message that came in again make it so, and an `unclear`
+  one is never answered `retracted`. At load, a message that did not end and is in no mailbox
+  becomes `unclear` too: an older daemon ran in between (`doubtMissing`).
 - **A closed connection does not say that a server ended**; its process does (`Options.procs`, pid
   and start time). A server without a daemon notes what it shows in `<address>.shown`
   (`SelfInfo.shown_file`, `mcp_peer.noteShown`), and `unseen` reads that AFTER it saw the process
   gone (one that cannot be read is no proof: `noteLeft`). Without this a server that showed a
-  message during a daemon restart and then ended would leave it as unread.
-- **A wish is kept** (`wanted_ms`): the message is given to nobody any more, wakes nobody, and
-  `settleWanted` (sweep, a registration, a link that is up) asks once per connection. `settle` is
-  the one way a message is taken back and `end` the one place where one ends, which tells whoever
-  asked and the computer it came from (a `fate` goes out unasked, so the list of what waits stays
-  true).
+  message during a daemon restart and then ended would leave it as unread. The note is for the
+  answer too: the next server is given the message as before.
+- **A wish is kept** (`Entry.wanted`) while whoever may have the message cannot be asked, and
+  `settleWanted` (sweep, a registration, a link that is up) asks once per connection. What a far
+  computer still has to give back is never forgotten, neither by age nor past `peerledger.MAX`.
+  `settle` is the one way a message is taken back and `end` the one place where one ends, which
+  tells whoever asked and the computer it came from (a `fate` goes out unasked, so the list of what
+  waits stays true).
 - **Nothing of it goes to an older side**: frames 50 and 107 only with the welcome flag,
   `peer_recall` only to a server that registered `recalls`, the relays only to a far side whose
   hello or welcome said so. `smoke_skew.zig` runs both directions against real old daemons.
+- **Three limits are left as they are**: a detached shell of an assistant (`setsid`, an orphan) is
+  not found by `sessionOf` and counts as the user; whoever registers a closed session's name or
+  alias inherits what it sent; and what a daemon of 0.2.7 or older handed to a server that still
+  runs may be answered `retracted`.
 - `peerretract_test.zig` runs all of it as whole computers, in chosen orders and in random ones,
-  and checks after every step that nothing answered `retracted` was or is shown.
+  and checks after every step that nothing answered `retracted` was or is shown, and that no
+  message is lost that nobody asked back, with sessions that move and daemons killed between the
+  ledger and the mailbox.
 
 ## Session identity and durable-job namespace compatibility
 
