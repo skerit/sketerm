@@ -3775,7 +3775,8 @@ pub const AppStop = struct {
 /// Join process exit and GUI disappearance into one interaction-stop verdict.
 pub fn probeAppStop(app: *appdrive.App, settle_ms: i64) ?AppStop {
     if (!app.exited and !app.presentationGone()) return null;
-    if (!app.exited and settle_ms > 0) _ = app.settleExit(settle_ms);
+    // What a test's app has to say is there already.
+    if (!app.exited and settle_ms > 0) _ = app.settleExit(if (@import("builtin").is_test) @min(settle_ms, 50) else settle_ms);
 
     // A live debugger wrapper still has an indexed daemon-side log.
     // Fetch it now so the inferior's signal wins over the wrapper's

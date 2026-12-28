@@ -1157,6 +1157,10 @@ test "every agent tool answers in its declared shape: a scripted Claude Code on 
     defer rig.deinit();
     state.hosts.items[0].stats = null; // this test reads the machine
     const a = rig.arena.allocator();
+    // The fake app draws at once and changes nothing after it.
+    for ((try adapters()).items.items) |l| if (std.mem.eql(u8, l.spec.id, "claude")) {
+        l.spec.screen.?.ready_settle_ms = 100;
+    };
 
     var app: FakeApp = undefined;
     const term = try app.init();
@@ -1264,7 +1268,7 @@ test "every agent tool answers in its declared shape: a scripted Claude Code on 
     try expectError(a, "agent_read", try rig.call(.agent_read, "{\"detail\":\"activity\",\"since\":0}"), "invalid_args");
 
     // The model picker: agent_set returns only once the app confirmed the
-    // change (it does so 400 ms after `s`), so the next call finds it idle.
+    // change (it does so 100 ms after `s`), so the next call finds it idle.
     const before_set = (try shaped(a, "agent_read", try rig.call(.agent_read, "{}"))).get("next_since").?.integer;
     const set = try shaped(a, "agent_set", try rig.call(.agent_set, "{\"model\":\"haiku\",\"timeout_ms\":10000}"));
     try mcp.expectFacts(set, .{ .model = "haiku", .confirmation = "Set model to Haiku 4.5 for this session only" });

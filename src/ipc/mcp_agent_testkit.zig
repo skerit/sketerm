@@ -235,7 +235,7 @@ pub const FakeApp = struct {
                         // Session only: applied a moment later, as Claude Code does.
                         's' => {
                             picker = false;
-                            _ = c.usleep(400_000);
+                            _ = c.usleep(100_000);
                             self.draw(if (choice == 1) MODEL_SET_SONNET else MODEL_SET_HAIKU) catch self.failed.store(true, .release);
                         },
                         else => {},
@@ -295,7 +295,7 @@ pub const FakeApp = struct {
             // draws it.
             self.slow = false;
             try self.draw(try std.fmt.bufPrint(&buf, erase ++ "you: {s}\r\nctrl+enter to send now\r\n" ++ live, .{line}));
-            _ = c.usleep(300_000);
+            _ = c.usleep(100_000);
             try self.draw("\x1b]133;C\x07\x1b]133;D\x07\x07" ++ APP_IDLE);
             try self.draw(try std.fmt.bufPrint(&buf, repeat("\x1b[2K\x1b[1A", 5) ++ "\x1b[2K\x1b[G" ++ "Churned for 2s \xc2\xb7 done\r\nyou: {s}\r\n" ++ live ++ "\x1b]133;A\x07" ++ APP_BUSY, .{line}));
             try self.draw(try std.fmt.bufPrint(&buf, erase ++ "claude: echo: {s}\r\n" ++ live, .{line}));

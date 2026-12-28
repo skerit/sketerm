@@ -478,7 +478,7 @@ pub const ProbeOpts = struct {
     /// Resolve in the login shell's environment (falls back to the plain one).
     login: bool = true,
     path_prepend: []const []const u8 = &.{},
-    login_secs: u32 = LOGIN_PROBE_SECS,
+    login_secs: f32 = LOGIN_PROBE_SECS,
     /// POSIX sh snippets that each set `f` to a file whose content (line
     /// breaks dropped) comes back in `ProbeResult.files`.
     files: []const []const u8 = &.{},
@@ -1143,7 +1143,7 @@ test "the probe resolves in the login shell's environment, profile noise and all
     // A profile that never returns costs the bound, then the plain run answers.
     const hang = try fakeLoginShell(a, root, login_dir, true);
     const started = @import("../util/clock.zig").nowMs();
-    const hung = try parseProbe(a, try runSh(a, try std.fmt.allocPrint(a, "SHELL='{s}' PATH=/usr/bin:/bin", .{hang}), try probeScript(a, &lookups, .{ .login_secs = 1 })), 1, 0);
+    const hung = try parseProbe(a, try runSh(a, try std.fmt.allocPrint(a, "SHELL='{s}' PATH=/usr/bin:/bin", .{hang}), try probeScript(a, &lookups, .{ .login_secs = 0.2 })), 1, 0);
     try t.expect(hung.complete);
     try t.expectEqual(@as(?bool, false), hung.login);
     try t.expect(@import("../util/clock.zig").nowMs() - started < 8_000);

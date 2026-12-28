@@ -3087,6 +3087,17 @@ pub fn rpcToolResult(arena: std.mem.Allocator, rpc: []const u8) ![]const u8 {
 }
 
 pub fn expectToolResultShape(arena: std.mem.Allocator, tool: []const u8, result: []const u8) !std.json.Value {
+    return expectResultShape(arena, tool, try advertisedTool(arena, tool), result);
+}
+
+/// `tool` as `tools/list` shows it.
+fn advertisedTool(arena: std.mem.Allocator, tool: []const u8) !std.json.Value {
+    for (mcp_tools.TOOLS, mcp_tools.TOOL_JSON) |def, json| {
+        if (std.mem.eql(u8, def.name, tool)) return std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{});
+    } else return error.UnknownTool;
+}
+
+fn expectResultShape(arena: std.mem.Allocator, tool: []const u8, advertised: std.json.Value, result: []const u8) !std.json.Value {
     const t = std.testing;
     try t.expect(std.mem.indexOfScalar(u8, result, '\n') == null);
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, result, .{});
@@ -3102,9 +3113,6 @@ pub fn expectToolResultShape(arena: std.mem.Allocator, tool: []const u8, result:
     const sc = (obj.get("structuredContent") orelse return error.NoStructuredContent).object;
 
     // Validate the advertised contract, not the success-only table fragment.
-    const advertised = for (mcp_tools.TOOLS, mcp_tools.TOOL_JSON) |def, json| {
-        if (std.mem.eql(u8, def.name, tool)) break try std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{});
-    } else return error.UnknownTool;
     const output_schema = advertised.object.get("outputSchema") orelse return error.NoOutputSchema;
     const branches = output_schema.object.get("oneOf").?.array.items;
     const is_error = if (obj.get("isError")) |flag| blk: {
@@ -3176,10 +3184,11 @@ test "advertised tool results accept shared errors and evidence without weakenin
     const arena = arena_state.allocator();
 
     // 1. Every tool can fail before it has any success facts, not just web_open.
-    for (std.enums.values(ErrCode)) |code| {
-        const result = try errRes(arena, code, "operation could not start");
-        for (mcp_tools.TOOLS) |def| {
-            const parsed = try expectToolResultShape(arena, def.name, result);
+    for (mcp_tools.TOOLS) |def| {
+        const advertised = try advertisedTool(arena, def.name);
+        for (std.enums.values(ErrCode)) |code| {
+            const result = try errRes(arena, code, "operation could not start");
+            const parsed = try expectResultShape(arena, def.name, advertised, result);
             try t.expectEqual(@as(usize, 1), parsed.object.get("structuredContent").?.object.count());
         }
     }

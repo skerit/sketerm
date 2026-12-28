@@ -45,7 +45,7 @@ const askWhyGone = mcp_agent_index.askWhyGone;
 const submitPrompt = mcp_agent_act.submitPrompt;
 
 /// A screen engine's settle rules need ticks while something is pending.
-const TICK_MS: i64 = 250;
+const TICK_MS: i64 = if (@import("builtin").is_test) 25 else 250;
 /// How often a dead forward is respawned / a lost link retried.
 const FORWARD_RETRY_MS: i64 = 3_000;
 /// How often `sweep` checks that this server still owns its agents.
