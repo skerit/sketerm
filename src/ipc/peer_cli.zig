@@ -1007,7 +1007,8 @@ fn itemOf(push: peerclient.Push) ?agentpush.PeerItem {
     return switch (push) {
         .deliver => |d| .{ .message = d.value },
         .event => |e| .{ .event = e.value },
-        .registered => null,
+        // It registers without `recalls`: what it gets is printed at once.
+        .registered, .recall => null,
     };
 }
 

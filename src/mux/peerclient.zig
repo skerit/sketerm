@@ -19,6 +19,8 @@ pub const Push = union(enum) {
     event: std.json.Parsed(peermail.Event),
     /// The answer to a `peer_register` (`self` set).
     registered: std.json.Parsed(peermail.ListReply),
+    /// The broker asks for a message back (only after `RegisterReq.recalls`).
+    recall: std.json.Parsed(peermail.Recall),
 
     pub fn deinit(self: Push) void {
         switch (self) {
@@ -83,6 +85,24 @@ pub const Peer = struct {
     pub fn ack(self: *Peer, ids: []const []const u8) !void {
         if (!self.available()) return error.Unsupported;
         try self.conn.sendJson(.peer_ack, peermail.AckReq{ .ids = ids });
+    }
+
+    /// Whether the broker takes messages back (welcome flag `peer_retract`).
+    pub fn retracts(self: *const Peer) bool {
+        return self.conn.caps.peer_retract;
+    }
+
+    /// Take message `id` back, or ("") list what still waits.
+    pub fn retract(self: *Peer, allocator: std.mem.Allocator, id: []const u8, timeout_ms: i64) !std.json.Parsed(peermail.RetractReply) {
+        if (!self.retracts()) return error.Unsupported;
+        const req = self.nextReq();
+        try self.conn.sendJson(.peer_retract, peermail.RetractReq{ .req = req, .id = id });
+        return self.awaitReply(peermail.RetractReply, allocator, .peer_retract_reply, req, timeout_ms);
+    }
+
+    /// Answer a `recall`.
+    pub fn recalled(self: *Peer, r: peermail.Recalled) !void {
+        try self.conn.sendJson(.peer_recalled, r);
     }
 
     /// Whether the broker keeps user-set subjects (welcome flag `peer_subject`).
@@ -192,7 +212,7 @@ pub const Peer = struct {
 };
 
 fn isPush(ftype: wire.FrameType) bool {
-    return ftype == .peer_deliver or ftype == .peer_event or ftype == .peer_list;
+    return ftype == .peer_deliver or ftype == .peer_event or ftype == .peer_list or ftype == .peer_recall;
 }
 
 /// Decode a pushed frame; null for any frame that is not a peer push
@@ -202,6 +222,7 @@ pub fn decode(allocator: std.mem.Allocator, f: OwnedFrame) !?Push {
     switch (f.ftype) {
         .peer_deliver => return .{ .deliver = try std.json.parseFromSlice(peermail.Deliver, allocator, f.payload, opts) },
         .peer_event => return .{ .event = try std.json.parseFromSlice(peermail.Event, allocator, f.payload, opts) },
+        .peer_recall => return .{ .recall = try std.json.parseFromSlice(peermail.Recall, allocator, f.payload, opts) },
         .peer_list => {
             const p = try std.json.parseFromSlice(peermail.ListReply, allocator, f.payload, opts);
             if (p.value.req == 0 and p.value.self != null) return .{ .registered = p };

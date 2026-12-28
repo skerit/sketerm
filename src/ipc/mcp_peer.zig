@@ -34,6 +34,7 @@ const vocab = @import("../agent/vocab.zig");
 const clock = @import("../util/clock.zig");
 const Backoff = @import("../util/backoff.zig").Backoff;
 const agentwait = @import("agentwait.zig");
+const atomicwrite = @import("../util/atomicwrite.zig");
 const mcp_hook = @import("mcp_hook.zig");
 const peer_cli = @import("peer_cli.zig");
 const Res = mcp.Res;
@@ -48,6 +49,8 @@ pub const ENV_NAME = "SKETERM_PEER_NAME";
 /// Handed-out items `peer_read since` can re-read, and against which a
 /// redelivered id is recognised.
 pub const HISTORY_MAX = 64;
+/// Taken back messages against which a redelivered id is recognised.
+const WITHDRAWN_MAX = 64;
 const LIST_TIMEOUT_MS: i64 = 5_000;
 const SEND_TIMEOUT_MS: i64 = 10_000;
 const RECONNECT = Backoff{ .min_ms = 1_000, .max_ms = 60_000 };
@@ -114,6 +117,8 @@ pub const Held = struct {
     seq: u64,
     /// Monotonic ms it arrived (`PUSH_DELAY_MS` counts from here).
     arrived_ms: i64,
+    /// Monotonic ms it was handed out; 0 = not yet.
+    handed_ms: i64 = 0,
     item: PeerItem,
 
     fn create(gpa: std.mem.Allocator, seq: u64, item: PeerItem) !*Held {
@@ -234,8 +239,13 @@ pub const Mailbox = struct {
     push_delay_ms: i64 = PUSH_DELAY_MS,
     pending: std.ArrayList(*Held) = .empty,
     history: std.ArrayList(*Held) = .empty,
+    /// Owned ids of messages their sender took back while they waited here,
+    /// the newest `WITHDRAWN_MAX`: never shown, however often they come.
+    withdrawn: std.ArrayList([]u8) = .empty,
+    /// The history let something go (`trim`): it does not hold all that was handed.
+    forgot: bool = false,
 
-    pub const Added = enum { added, pending_already, handed_already };
+    pub const Added = enum { added, pending_already, handed_already, withdrawn_already };
 
     pub const Read = struct { held: *Held, earlier: bool };
 
@@ -248,6 +258,50 @@ pub const Mailbox = struct {
         for (self.history.items) |h| h.destroy(self.allocator);
         self.pending.deinit(self.allocator);
         self.history.deinit(self.allocator);
+        for (self.withdrawn.items) |id| self.allocator.free(id);
+        self.withdrawn.deinit(self.allocator);
+    }
+
+    /// The sender of message `id` wants it back: one that waits here goes for
+    /// good, one that was handed out says when. One that is not known here
+    /// was not shown either, unless what was handed first is forgotten by
+    /// now. This is the only place that knows which it is, and nothing here
+    /// runs beside it.
+    pub fn recall(self: *Mailbox, id: []const u8) peermail.Recalled {
+        if (self.handedAt(id)) |ms| return .{ .id = id, .outcome = .already_read, .ago_ms = @max(0, clock.nowMs() - ms) };
+        for (self.pending.items, 0..) |h, i| if (h.matches(.message, id, "")) {
+            self.pending.orderedRemove(i).destroy(self.allocator);
+            self.withdraw(id);
+            return .{ .id = id, .outcome = .retracted };
+        };
+        if (self.isWithdrawn(id)) return .{ .id = id, .outcome = .retracted };
+        if (self.forgot) return .{ .id = id, .outcome = .unknown_id };
+        self.withdraw(id);
+        return .{ .id = id, .outcome = .retracted };
+    }
+
+    /// When message `id` was handed out (monotonic ms), as far as the history
+    /// goes back; null = not.
+    fn handedAt(self: *const Mailbox, id: []const u8) ?i64 {
+        for (self.history.items) |h| if (h.matches(.message, id, "")) return h.handed_ms;
+        return null;
+    }
+
+    /// One line per message this session was given: its id and when (wall ms).
+    pub fn writeShown(self: *const Mailbox, w: *std.Io.Writer) !void {
+        const past = clock.wallMs() - clock.nowMs();
+        for (self.history.items) |h| if (h.kind() == .message) try w.print("{s} {d}\n", .{ h.id(), past + h.handed_ms });
+    }
+
+    fn isWithdrawn(self: *const Mailbox, id: []const u8) bool {
+        for (self.withdrawn.items) |x| if (std.mem.eql(u8, x, id)) return true;
+        return false;
+    }
+
+    fn withdraw(self: *Mailbox, id: []const u8) void {
+        const owned = self.allocator.dupe(u8, id) catch return;
+        if (self.withdrawn.items.len >= WITHDRAWN_MAX) self.allocator.free(self.withdrawn.orderedRemove(0));
+        self.withdrawn.append(self.allocator, owned) catch self.allocator.free(owned);
     }
 
     /// Take one received item; a known id is not taken again, but one that
@@ -262,6 +316,7 @@ pub const Mailbox = struct {
             return .pending_already;
         };
         for (self.history.items) |h| if (h.matches(k, item_id, to)) return .handed_already;
+        if (k == .message and self.isWithdrawn(item_id)) return .withdrawn_already;
         const h = try Held.create(self.allocator, self.next_seq, item);
         errdefer h.destroy(self.allocator);
         try self.pending.append(self.allocator, h);
@@ -300,6 +355,7 @@ pub const Mailbox = struct {
     pub fn handAt(self: *Mailbox, i: usize) !*Held {
         try self.history.ensureUnusedCapacity(self.allocator, 1);
         const h = self.pending.orderedRemove(i);
+        h.handed_ms = clock.nowMs();
         self.history.appendAssumeCapacity(h);
         return h;
     }
@@ -340,9 +396,13 @@ pub const Mailbox = struct {
                 continue;
             }
             _ = self.pending.orderedRemove(i);
+            h.handed_ms = clock.nowMs();
             // Out of room only if the reservation was spent since: the item
             // is forgotten rather than shown again (its ack still goes out).
-            self.history.append(self.allocator, h) catch h.destroy(self.allocator);
+            self.history.append(self.allocator, h) catch {
+                h.destroy(self.allocator);
+                self.forgot = true;
+            };
         }
     }
 
@@ -358,6 +418,7 @@ pub const Mailbox = struct {
         try out.ensureUnusedCapacity(arena, self.pending.items.len);
         try self.history.ensureUnusedCapacity(self.allocator, self.pending.items.len);
         for (self.pending.items) |h| {
+            h.handed_ms = clock.nowMs();
             out.appendAssumeCapacity(.{ .held = h, .earlier = false });
             self.history.appendAssumeCapacity(h);
         }
@@ -366,7 +427,10 @@ pub const Mailbox = struct {
     }
 
     fn trim(self: *Mailbox) void {
-        while (self.history.items.len > HISTORY_MAX) self.history.orderedRemove(0).destroy(self.allocator);
+        while (self.history.items.len > HISTORY_MAX) {
+            self.history.orderedRemove(0).destroy(self.allocator);
+            self.forgot = true;
+        }
     }
 };
 
@@ -411,6 +475,8 @@ pub const Link = struct {
     /// send failed), oldest first, at most `ACK_UNSENT_MAX`: sent with the
     /// next registration answer that holds the address (`sendUnsent`).
     acks_unsent: std.ArrayList([]const u8) = .empty,
+    /// Owned; `peermail.SelfInfo.shown_file`, "" = none.
+    shown_file: []u8 = &.{},
     ttl_hours: u32 = 0,
     /// The daemon's part in federation, as its latest list answer said.
     federation: vocab.PeerFederation = .off,
@@ -553,6 +619,7 @@ pub fn shutdown() void {
     a.free(link.app);
     a.free(link.cwd);
     a.free(link.address);
+    a.free(link.shown_file);
     a.free(link.facts_json);
     a.free(link.model);
     a.free(link.last_notification);
@@ -615,6 +682,7 @@ fn register() void {
         // This server holds quiet items for the next turn (`takeSlowText`).
         .slow_mail = true,
         .wakes_held = true,
+        .recalls = true,
         .alias = ask,
         .alias_explicit = link.alias_explicit and ask != null,
         .armed = arm,
@@ -720,6 +788,8 @@ fn drop() i64 {
 /// daemon within seconds; a peer tool call also starts one. Either way it
 /// registers again and the broker redelivers unacked mail.
 fn lost(what: []const u8, err: anyerror) void {
+    // The last acks may not have been read.
+    noteShown();
     const wait = drop();
     mcp.warn("peer link lost at {s} ({s}); reconnecting to a running daemon in {d} ms, or with the next peer tool call after that", .{ what, @errorName(err), wait });
 }
@@ -831,6 +901,7 @@ fn take(push: peerclient.Push) void {
             link.federation = r.value.federation;
             replaceOwned(&link.alias, s.alias);
             replaceOwned(&link.alias_refused, s.alias_refused);
+            replaceOwned(&link.shown_file, s.shown_file);
             // A refused alias is not asked for again on a reconnect.
             if (s.alias_refused.len > 0) if (link.user_alias) |ua| {
                 link.allocator.free(ua);
@@ -842,6 +913,7 @@ fn take(push: peerclient.Push) void {
             for (s.expired_while_away) |x| receive(m, .{ .expired_away = x });
             publish();
         },
+        .recall => |r| answerRecall(m.recall(r.value.id)),
     }
 }
 
@@ -850,7 +922,22 @@ fn take(push: peerclient.Push) void {
 fn receive(m: *Mailbox, item: PeerItem) void {
     if (item == .expired_away and m.holds(item.expired_away.id)) return ack(&.{item.expired_away.id});
     const added = m.add(item) catch return;
-    if (added == .handed_already) ack(&.{idOf(item)});
+    switch (added) {
+        .added, .pending_already => {},
+        .handed_already => ack(&.{idOf(item)}),
+        // A daemon that lost its record of that hands it out again; one that
+        // predates recalls only knows an ack.
+        .withdrawn_already => if (link.peer) |*p| {
+            if (p.retracts()) answerRecall(.{ .id = idOf(item), .outcome = .retracted }) else ack(&.{idOf(item)});
+        },
+    }
+}
+
+/// Tell the broker what a recall found. An answer that does not go out is
+/// asked for again: the broker keeps the wish until it has one.
+fn answerRecall(r: peermail.Recalled) void {
+    const p = if (link.peer) |*pp| pp else return;
+    p.recalled(r) catch |e| return lost("recall", e);
 }
 
 /// Most kept acks; the oldest go first past it.
@@ -868,6 +955,22 @@ fn ack(ids: []const []const u8) void {
         return;
     };
     keepAcks(ids);
+    noteShown();
+}
+
+/// Write down which messages this session was given, and when, where the
+/// daemon looks before it says that one was not shown
+/// (`peermail.SelfInfo.shown_file`): without a link to ack them over, this
+/// server could end as the only one that knew. The newest `HISTORY_MAX`.
+fn noteShown() void {
+    const m = if (link.mailbox) |*mm| mm else return;
+    if (link.shown_file.len == 0) return;
+    var aw: std.Io.Writer.Allocating = .init(link.allocator);
+    defer aw.deinit();
+    m.writeShown(&aw.writer) catch return;
+    if (aw.written().len == 0) return;
+    atomicwrite.writeFileExact(link.shown_file, aw.written(), 0o600) catch |e|
+        mcp.warn("peer link: cannot note in {s} what was shown ({s})", .{ link.shown_file, @errorName(e) });
 }
 
 fn keepAcks(ids: []const []const u8) void {
@@ -1930,4 +2033,87 @@ test "a broker hand-over: the anon stand-in's server takes the address from an u
     const acked = try std.json.parseFromSliceLeaky(peermail.AckReq, a, f.payload, .{});
     try t.expectEqualStrings("m-1", acked.ids[0]);
     try t.expectEqual(@as(usize, 0), link.acks_unsent.items.len);
+}
+
+/// A message as the daemon pushes it.
+fn testMail(id: []const u8) PeerItem {
+    return .{ .message = .{ .id = id, .from = .{ .address = "p-3fa9c2e1" }, .text = "hello", .quiet = true } };
+}
+
+test "a message asked back: gone for good while it waits here, else when it was read" {
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var m = Mailbox.init(t.allocator);
+    defer m.deinit();
+    _ = try m.add(testMail("m-1"));
+    _ = try m.add(testMail("m-2"));
+    try t.expectEqual(vocab.RetractOutcome.retracted, m.recall("m-1").outcome);
+    try t.expectEqual(@as(usize, 1), (try m.turnPending(a, true)).len);
+    // Asked again, or pushed again by a daemon that forgot: it stays gone.
+    try t.expectEqual(vocab.RetractOutcome.retracted, m.recall("m-1").outcome);
+    try t.expectEqual(Mailbox.Added.withdrawn_already, try m.add(testMail("m-1")));
+    const read = try m.read(a, null);
+    try t.expectEqual(@as(usize, 1), read.len);
+    const r = m.recall("m-2");
+    try t.expectEqual(vocab.RetractOutcome.already_read, r.outcome);
+    try t.expect(r.ago_ms >= 0 and r.ago_ms < 60_000);
+    // One that never arrived was not shown, and is not when it does.
+    try t.expectEqual(vocab.RetractOutcome.retracted, m.recall("m-3").outcome);
+    try t.expectEqual(Mailbox.Added.withdrawn_already, try m.add(testMail("m-3")));
+    // What the daemon looks for: one line per message, with when.
+    var aw: std.Io.Writer.Allocating = .init(a);
+    try m.writeShown(&aw.writer);
+    var words = std.mem.tokenizeAny(u8, aw.written(), " \n");
+    try t.expectEqualStrings("m-2", words.next().?);
+    try t.expect(@abs(clock.wallMs() - try std.fmt.parseInt(i64, words.next().?, 10)) < 60_000);
+    try t.expect(words.next() == null);
+    // Once something handed was forgotten, an unknown one may have been it.
+    for (0..HISTORY_MAX + 1) |i| _ = try m.add(testMail(try std.fmt.allocPrint(a, "n-{d}", .{i})));
+    _ = try m.read(a, null);
+    _ = try m.add(testMail("n-last"));
+    try t.expectEqual(vocab.RetractOutcome.unknown_id, m.recall("m-4").outcome);
+}
+
+test "a recall is answered on the link; without one, what is shown is noted where the daemon looks" {
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const wire = @import("../mux/wire.zig");
+    const dir = @import("../util/pathz.zig").TempDir.make("sk-shown") orelse return error.SkipZigTest;
+    defer dir.remove();
+    const note = try std.fmt.allocPrint(a, "{s}/p-1.shown", .{dir.path()});
+    var pair: [2]c_int = undefined;
+    try t.expectEqual(@as(c_int, 0), @import("../util/platform.zig").socketpairCloexec(&pair));
+    var broker = muxclient.Conn{ .allocator = t.allocator, .fd = pair[1], .proto = wire.PROTO_VERSION };
+    defer broker.deinit();
+    const conn = try t.allocator.create(muxclient.Conn);
+    conn.* = .{ .allocator = t.allocator, .fd = pair[0], .proto = wire.PROTO_VERSION, .caps = .{ .peers = true, .peer_slow_mail = true, .peer_retract = true } };
+    const saved = link;
+    defer link = saved;
+    link = .{ .allocator = t.allocator, .configured = true, .status = .up, .conn = conn, .peer = peerclient.Peer.init(conn), .mailbox = Mailbox.init(t.allocator) };
+    defer shutdown();
+    try broker.sendJson(.peer_list, peermail.ListReply{ .self = .{ .address = "p-1", .durable = true, .shown_file = note } });
+    try broker.sendJson(.peer_deliver, testMail("m-1").message);
+    try broker.sendJson(.peer_recall, peermail.Recall{ .id = "m-1" });
+    try broker.sendJson(.peer_deliver, testMail("m-2").message);
+    drain();
+    const f = try broker.recvFrameFor(2_000);
+    defer f.deinit(t.allocator);
+    try t.expectEqual(wire.FrameType.peer_recalled, f.ftype);
+    try t.expectEqual(vocab.RetractOutcome.retracted, (try std.json.parseFromSliceLeaky(peermail.Recalled, a, f.payload, .{})).outcome);
+    // An older daemon that took over pushes it again: it is acked, since
+    // that one knows no other answer, and never shown.
+    link.conn.?.caps.peer_retract = false;
+    try broker.sendJson(.peer_deliver, testMail("m-1").message);
+    drain();
+    const g = try broker.recvFrameFor(2_000);
+    defer g.deinit(t.allocator);
+    try t.expectEqual(wire.FrameType.peer_ack, g.ftype);
+    try t.expectEqual(@as(usize, 1), link.mailbox.?.pending.items.len);
+    // The daemon goes; the session reads the other one meanwhile.
+    lost("test", error.TestGone);
+    slowHanded((slowText(a) orelse return error.TestUnexpectedResult).hand);
+    const noted = try @import("../util/readfile.zig").cappedAlloc(a, note, 4096);
+    try t.expect(std.mem.startsWith(u8, noted, "m-2 ") and std.mem.count(u8, noted, "\n") == 1);
 }
