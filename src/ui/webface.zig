@@ -4621,6 +4621,33 @@ test "an auto-accepted delivery takes the next free name instead of a file the u
     try t.expect(svc.submitted > 1 and svc.submitted == svc.dismissed);
 }
 
+test "Retry sends a download again whose delivery was taken off the list of transfers" {
+    const t = std.testing;
+    var cl: Client = .{};
+    var face: WebFace = .{ .allocator = t.allocator, .cl = &cl, .widgets_dead = true };
+    defer face.downloads.deinit(t.allocator);
+    defer for (face.downloads.items) |d| d.free(t.allocator);
+    const Fake = struct {
+        known: ?@import("../filebrowser/transfer.zig").Liveness,
+
+        pub fn liveness(self: @This(), _: []const u8) ?@import("../filebrowser/transfer.zig").Liveness {
+            return self.known;
+        }
+    };
+    face.recordFailedRequest(1, "/tmp/a.bin", "about:blank", "");
+    const d = face.downloads.items[0];
+    for ([_]Fake{
+        .{ .known = .{ .state = .failed, .claimed = false, .retired = false } },
+        // Its daemon has yet to hear that the end was seen.
+        .{ .known = .{ .state = .canceled, .claimed = false, .retired = true } },
+        .{ .known = null },
+    }, [_]bool{ true, false, false }) |svc, stays| {
+        if (d.upload_token == null) d.upload_token = try t.allocator.dupe(u8, "first");
+        wf_dl.forgetDelivery(&face, svc, d);
+        try t.expectEqual(stays, d.upload_token != null);
+    }
+}
+
 test "a file a helper staged is ours to delete until its delivery is recorded" {
     const t = std.testing;
     var cl: Client = .{};

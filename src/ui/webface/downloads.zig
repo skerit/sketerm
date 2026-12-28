@@ -856,6 +856,7 @@ pub fn beginHandoff(self: *WebFace, d: *Download) void {
         self.failDownload(d, "The download is complete. Retry delivery when the transfer service is available.");
         return;
     };
+    forgetDelivery(self, svc, d);
     if (d.upload_token) |token| {
         svc.retryMediated(token);
     } else {
@@ -872,6 +873,16 @@ pub fn beginHandoff(self: *WebFace, d: *Download) void {
     d.received = 0;
     self.updateDlRow(d);
     self.ensureDlTimer();
+}
+
+/// Let go of a delivery whose entry the user took off the list of transfers.
+/// One that is not in the ledger any more counts as delivered (`onDlTick`), and
+/// the only copy of the download is deleted then.
+pub fn forgetDelivery(self: *WebFace, svc: anytype, d: *Download) void {
+    const token = d.upload_token orelse return;
+    if (svc.liveness(token)) |known| if (!known.retired) return;
+    self.allocator.free(token);
+    d.upload_token = null;
 }
 
 /// New names an auto-accepted delivery may ask for before it is reported failed.
