@@ -8,6 +8,7 @@
 #   unlist  whoever opens or asks for a name made since then finds it, but no listing of its folder shows it
 #   once    the next listing of each folder does not show the name 3
 #   unread  no folder in it can be opened to list it
+#   case    names are looked for without a look at the case
 #   wait    whoever reads a file of more than one page waits until this is over, and argv[2].waits is there
 #   names   only the sync of a folder is refused, with `sync` only that of a file
 # It refuses some names, as FAT or a folder that may not be changed does: see `unwanted`.
@@ -57,10 +58,18 @@ def attr(n):
 
 
 def entry(n):
-    return struct.pack("<QQQQII", n.ino, 0, 3600, 3600, 0, 0) + attr(n)
+    # The kernel has to ask each time for a name that may lead to another file later.
+    keep = 0 if how() == "case" else 3600
+    return struct.pack("<QQQQII", n.ino, 0, keep, 3600, 0, 0) + attr(n)
+
+
+def spelled(folder, name):
+    alike = [b for b in folder.below if b.lower() == name.lower()] if how() == "case" else []
+    return alike[0] if alike else name
 
 
 def child(n, name):
+    name = spelled(n, name)
     if name not in n.below:
         raise OSError(errno.ENOENT, "")
     return n.below[name]
@@ -77,6 +86,7 @@ def make(parent, name, mode, target=b""):
     for letter, why in unwanted.items():
         if letter in name:
             raise OSError(why, "")
+    name = spelled(parent, name)
     named(parent, name)
     if name in parent.below:
         raise OSError(errno.EEXIST, "")
@@ -94,6 +104,7 @@ def move(source, folder, body, flags):
         return b""
     if new in folder.below and folder.below[new].below:
         raise OSError(errno.ENOTEMPTY, "")
+    new = spelled(folder, new)
     named(folder, new)
     folder.below[new] = n
     del source.below[old]

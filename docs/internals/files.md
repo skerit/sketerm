@@ -25,8 +25,9 @@ restart of the daemon. It does not go by a rename or by moving names either.
   on a disk without a journal every folder of the copy is listed once after the last sync
   (`CrossCopy.listed`), before anything is deleted. A name that is missing twice counts if
   it still opens. One that does not was renamed or deleted by somebody: its source stays, and the
-  rest moves. Not on a network mount: there the listing of the folder that a single file goes to
-  can take longer than the cut.
+  rest moves. A name that is there in other letters only is the same if it is the same file. Not
+  on a network mount: there the listing of the folder that a single file goes to can take longer
+  than the cut.
 - **Retry** finishes the copying by the same rules as for any other cut, also for names that are
   taken: a merge replaces files of the names it has. Then the job fails, each time it is tried,
   with words that say so, how many files had been moved before that, and that the disk has to be
@@ -56,5 +57,6 @@ Still open:
 - Of more than 1024 jobs that ended and were seen the oldest records are dropped, those with a
   refused write last. A Retry after that is a new cut.
 - More than 1024 refused cuts in one paste that merges: the first ones lose their mark like that.
-- A lost name with letters outside ASCII is missed when its folder has another such name.
+- NTFS can have two names that differ only in case. They are told apart by their file numbers, but
+  no cut was ever tried on a real one whose writes are refused.
 - A target that is a mount point itself is not listed.

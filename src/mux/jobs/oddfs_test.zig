@@ -372,7 +372,11 @@ const late_disk =
     \\}
     \\serve run; serve away
     \\cross='"delete_src":true,"resume":true'; k=0; files=24; at=PRE_SYNC
-    \\late_cut() { many s/p; for i in $(seq $((files+1)) 24); do rm s/p/$i; done; held SKETERM_FSJOB_${at}_DELAY_MS cross_copy s/p late/$k "$cross,$how"; }
+    \\late_cut() { many s/p; for i in $(seq $((files+1)) 24); do rm s/p/$i; done; late_go; }
+    \\late_go() { held SKETERM_FSJOB_${at}_DELAY_MS cross_copy s/p late/$k "$cross,$how"; }
+    \\# lose NAME: no listing shows it any more. ended: what the job said, and how many files are left.
+    \\lose() { echo unlist > bad; mv "late/$k/$1" late/$k/x; mv late/$k/x "late/$k/$1"; rm bad; }
+    \\ended() { rm hold; wait; words < said; find s -type f 2>/dev/null | wc -l; rm -rf s jobs; k=$((k+1)); }
     \\words() { sed "s,$PWD/,,;s/\(error: \)\?The disk refused a write, so the originals were kept\..*/kept/"; }
     \\whole() { [ "$(cat $(seq -f s/p/%g $files))" = "$(seq -f s/p%g $files)" ] || echo not whole; ls -A s; }
     \\# told: what the job said, and whether the source is whole and under its own name.
@@ -658,6 +662,64 @@ test "a cut leaves the source of a copy that somebody renamed or deleted, and mo
         \\s: p s/p: sub s/p/sub: 1 10 11 12 13 14 15 16 17 18 19 2 20 21 22 23 24 3 4 5 6 7 8 9
         \\done
         \\s:
+        \\
+    );
+}
+
+test "a cut finds one lost name among hundreds, and among others like it" {
+    try expect(as_exfat ++ other_box ++ late_disk ++
+        \\at=QUARANTINE; for how in '"dst_host":"ssh:box"' '"dst_host":""'; do
+        \\  mkdir -p s/p; for i in $(seq 100 399); do echo $i > s/p/$i; done; late_cut; lose 3; ended
+        \\  for names in файл%d 'Café %d.pdf'; do
+        \\    mkdir -p s/p late/$k; echo his > late/$k/его; echo his > late/$k/Noël.pdf
+        \\    for i in $(seq 24); do echo $i > "s/p/$(printf "$names" $i)"; done; echo unlist > bad; late_go; rm bad; ended
+        \\  done
+        \\  for name in Café.pdf readme; do
+        \\    mkdir -p s/p late/$k; echo his > late/$k/René.pdf; echo his > late/$k/README; echo 1 > s/p/$name; late_go; lose $name; ended
+        \\  done
+        \\done
+        \\
+    ,
+        \\kept
+        \\324
+        \\kept
+        \\24
+        \\kept
+        \\24
+        \\kept
+        \\1
+        \\kept
+        \\1
+        \\kept
+        \\324
+        \\kept
+        \\24
+        \\kept
+        \\24
+        \\kept
+        \\1
+        \\kept
+        \\1
+        \\
+    );
+}
+
+test "a cut onto a disk that knows no case replaces a file with the same name in other letters" {
+    try expect(as_exfat ++ other_box ++ late_disk ++
+        \\at=QUARANTINE; echo case > bad; for how in '"dst_host":"ssh:box"' '"dst_host":""'; do
+        \\  many s/p; mkdir late/$k; for name in README Café.PDF; do echo his > late/$k/$name; done; for name in readme café.pdf; do echo 1 > s/p/$name; done
+        \\  to=late/$k; late_go; ended; ls $to | wc -l; cat $to/README
+        \\done
+        \\
+    ,
+        \\done
+        \\0
+        \\26
+        \\1
+        \\done
+        \\0
+        \\26
+        \\1
         \\
     );
 }

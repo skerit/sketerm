@@ -2526,40 +2526,33 @@ const CrossCopy = struct {
     /// Whether `folder` lists what of `names` can be opened there. What cannot was renamed or deleted by somebody, and
     /// its source stays when it comes to that.
     fn lists(self: *CrossCopy, a: std.mem.Allocator, folder: []const u8, names: []const []const u8) bool {
-        var missing: fsserve.NameSet = .empty;
-        var loose: [1024]u8 = undefined;
-        for (names) |name| missing.put(a, a.dupe(u8, fsserve.looseName(&loose, name)) catch return false, {}) catch return false;
         // Twice, as a listing may miss a name that goes to another file just then.
         for (0..2) |_| {
-            while (true) {
-                self.strike(folder, &missing) catch |err| {
-                    // Gone like a name, or nobody may look: what is in it is asked for one by one.
-                    if (err == fsdrive.Error.FsOpFailed) switch (std.meta.stringToEnum(std.posix.E, self.dst.lastErr()) orelse .IO) {
-                        .NOENT, .NOTDIR, .ACCES => return true,
-                        else => {},
-                    };
-                    if (!self.recoverOrFail(.dst, "list", folder, err)) return false;
-                    continue;
+            var found = while (true) break self.dst.listRaw(folder) catch |err| {
+                // Gone like a name, or nobody may look: what is in it is asked for one by one.
+                if (err == fsdrive.Error.FsOpFailed) switch (std.meta.stringToEnum(std.posix.E, self.dst.lastErr()) orelse .IO) {
+                    .NOENT, .NOTDIR, .ACCES => return true,
+                    else => {},
                 };
-                break;
-            }
+                if (!self.recoverOrFail(.dst, "list", folder, err)) return false;
+                continue;
+            };
+            defer found.deinit();
+            // Then nobody can tell which are missing.
+            if (found.truncated or found.skipped_names > 0) return true;
+            var listing: std.StringHashMapUnmanaged(void) = .empty;
+            for (found.entries) |e| listing.put(a, e.name, {}) catch return false;
             var buf: [4096]u8 = undefined;
             for (names) |name| {
-                if (!missing.contains(fsserve.looseName(&loose, name))) continue;
-                if (self.present(.dst, treePath(&buf, folder, name) orelse return false) orelse false) break;
+                if (listing.contains(name)) continue;
+                const there = self.statProbe(.dst, a, treePath(&buf, folder, name) orelse return false) orelse continue;
+                for (found.entries) |e| {
+                    if (e.ino == there.ino and alike(e.name, name)) break;
+                } else break;
             } else return !self.retryable_transport;
         }
         self.refuse();
         return false;
-    }
-
-    /// Take from `missing` what `folder` lists; all, if there is more than a listing can hold.
-    fn strike(self: *CrossCopy, folder: []const u8, missing: *fsserve.NameSet) fsdrive.Error!void {
-        var loose: [1024]u8 = undefined;
-        var found = try self.dst.listRaw(folder);
-        defer found.deinit();
-        for (found.entries) |e| _ = missing.remove(fsserve.looseName(&loose, e.name));
-        if (found.truncated or found.skipped_names > 0) missing.clearRetainingCapacity();
     }
 
     fn syncNew(self: *CrossCopy, folder: []const u8) bool {
@@ -2927,6 +2920,26 @@ const CrossCopy = struct {
         return !std.mem.eql(u8, root.kind, "dir") or self.deleteFolder(manifest, manifest.items.items.len, src_root, root.dev, root.ino);
     }
 };
+
+/// Whether a disk without rights can have one of these names for the other: it knows no case, and no dots at the end.
+/// What it makes of other letters than ASCII is its own matter, so only what comes after them counts.
+fn alike(one: []const u8, two: []const u8) bool {
+    var ends = [2][]const u8{ one, two };
+    for (&ends) |*end| {
+        for (0..end.len) |back| if (end.*[end.len - 1 - back] >= 0x80) {
+            end.* = end.*[end.len - back ..];
+            break;
+        };
+    }
+    return (ends[0].len == one.len) == (ends[1].len == two.len) and
+        std.ascii.eqlIgnoreCase(std.mem.trimEnd(u8, ends[0], ". "), std.mem.trimEnd(u8, ends[1], ". "));
+}
+
+test "a name is looked for as a disk that has no case has it" {
+    const t = std.testing;
+    for ([_][2][]const u8{ .{ "readme", "README" }, .{ "End..", "end" }, .{ "\u{e9}T\u{e9}", "\u{c9}t\u{c9}" }, .{ "caf\u{e9} 7.pdf", "CAF\u{c9} 7.PDF" } }) |n| try t.expect(alike(n[0], n[1]));
+    for ([_][2][]const u8{ .{ "readme2", "readme" }, .{ "e", "\u{e9}" }, .{ "caf\u{e9} 7.pdf", "caf\u{e9} 8.pdf" }, .{ "\u{444}7", "\u{444}7.skpart" }, .{ "", "x" } }) |n| try t.expect(!alike(n[0], n[1]));
+}
 
 /// The entry `rel` of a tree; the root is "".
 fn placeOf(buf: []u8, root: []const u8, rel: []const u8) ?[]const u8 {
