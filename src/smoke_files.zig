@@ -305,7 +305,9 @@ fn shows(pane: u32, what: []const u8, at: []const u8, index: usize, of: usize) !
     var wait = rig.within(10_000);
     while (wait.more()) {
         last = listing(Shown, pane) orelse continue;
-        if (std.mem.eql(u8, last.path, at) and last.folder == index and last.folders == of)
+        // An address keeps the slash at its end.
+        const same = std.mem.eql(u8, last.path, at) or (at.len > 1 and std.mem.eql(u8, std.mem.trimEnd(u8, last.path, "/"), at));
+        if (same and last.folder == index and last.folders == of)
             return rig.say("{s}: {s}, folder {d} of {d}", .{ what, at, index + 1, of });
     }
     return rig.fail("{s}: {s} is shown, folder {d} of {d}; wanted {s}, {d} of {d}", .{ what, last.path, last.folder + 1, last.folders, at, index + 1, of });
