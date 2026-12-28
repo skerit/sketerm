@@ -839,7 +839,8 @@ pub fn onBrowserKey(
 
 /// The tab action a browser-root CAPTURE controller runs for this key,
 /// ahead of the inner widgets whose own bindings would claim it (the
-/// folder tabs' GtkNotebook has Ctrl+Tab move the focus out of itself).
+/// folder tabs' GtkNotebook has Ctrl+Tab move the focus out of itself, and
+/// a file with the keyboard takes Ctrl+Shift+Left and Right for its own row).
 /// @return null for every other key, and for one the browser's own
 /// chords or type-ahead own.
 pub fn treeChordAction(bindings: []const input.Binding, keyval: c_uint, state: c.GdkModifierType) ?input.Action {
@@ -847,7 +848,7 @@ pub fn treeChordAction(bindings: []const input.Binding, keyval: c_uint, state: c
     const a = input.matchWithDefaults(bindings, keyval, state) orelse return null;
     return switch (a) {
         .toggle_tab_sidebar, .tab_collapse, .tab_expand, .tab_tree_next, .tab_tree_prev => a,
-        .next_tab, .prev_tab => a,
+        .next_tab, .prev_tab, .pane_next, .pane_prev => a,
         else => null,
     };
 }
@@ -865,6 +866,10 @@ pub fn onBrowserTreeKey(
     const pane = self.pane orelse return 0;
     const ictx = pane.input_ctx orelse return 0;
     const a = treeChordAction(ictx.bindings, keyval, state) orelse return 0;
+    // In the address or a search they select by the word.
+    if (a == .pane_next or a == .pane_prev) if (c.gtk_root_get_focus(c.gtk_widget_get_root(self.root_box))) |focus| {
+        if (c.g_type_check_instance_is_a(@ptrCast(@alignCast(focus)), c.gtk_editable_get_type()) != 0) return 0;
+    };
     return input.runAction(ictx, a);
 }
 
@@ -1707,6 +1712,7 @@ test "the root capture forwards only tab chords, never browser chords or type-ah
     try std.testing.expectEqual(@as(?input.Action, .tab_tree_next), treeChordAction(&.{}, c.GDK_KEY_Page_Down, tree_mods));
     try std.testing.expectEqual(@as(?input.Action, .next_tab), treeChordAction(&.{}, c.GDK_KEY_Tab, c.GDK_CONTROL_MASK));
     try std.testing.expectEqual(@as(?input.Action, .prev_tab), treeChordAction(&.{}, c.GDK_KEY_ISO_Left_Tab, c.GDK_CONTROL_MASK | c.GDK_SHIFT_MASK));
+    try std.testing.expectEqual(@as(?input.Action, .pane_next), treeChordAction(&.{}, c.GDK_KEY_Right, c.GDK_CONTROL_MASK | c.GDK_SHIFT_MASK));
     // A pane binding that is not a tree action still bubbles.
     try std.testing.expectEqual(@as(?input.Action, null), treeChordAction(&.{}, c.GDK_KEY_Page_Up, c.GDK_CONTROL_MASK));
     // A tree action rebound onto a browser chord leaves it to the browser.

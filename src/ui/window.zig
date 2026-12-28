@@ -2859,8 +2859,8 @@ pub const Window = struct {
     const PaneDir = enum { prev, next };
 
     /// Cycle keyboard focus through panes inside the current tab.
-    /// Wraps at either end. If the focused widget isn't a known pane
-    /// we just pick the first pane in the current tab.
+    /// Wraps at either end. With the keyboard in no pane, the menu bar's
+    /// say, it goes on from the one used last.
     fn cyclePane(self: *Window, dir: PaneDir) void {
         const page = c.adw_tab_view_get_selected_page(self.tab_view) orelse return;
         const root = c.adw_tab_page_get_child(page) orelse return;
@@ -2872,7 +2872,7 @@ pub const Window = struct {
             }
         }
         if (in_tab.items.len <= 1) return;
-        const focused = self.focusedPane();
+        const focused = self.focusedPane() orelse self.selectedTabPane();
         const idx = for (in_tab.items, 0..) |p, i| {
             if (p == focused) break i;
         } else 0;
