@@ -251,8 +251,8 @@ pub const RetractReason = enum {
     server_away,
     /// Who holds it did not answer in time.
     no_answer,
-    /// Nobody can speak for all who had it (`peerledger.Had.unclear`), or
-    /// whoever has it does not know it.
+    /// Nobody can speak for all who had it (`peerledger.Had.unclear`): it was
+    /// taken by an older daemon, or handed on more than once.
     no_record,
     /// It was taken away but the disk refused to keep that.
     not_saved,
@@ -265,7 +265,7 @@ pub const RetractReason = enum {
             .older_server => "its session's sketerm server has it and is too old to give a message back",
             .server_away => "its session's sketerm server has it and is not connected to its daemon now",
             .no_answer => "whoever has it did not answer in time",
-            .no_record => "it had been handed on, and nobody can say for certain that it was not shown",
+            .no_record => "there is no full record of who was given it",
             .not_saved => "it was taken away, but the disk refused to note that, so it may come back when the daemon restarts",
         };
     }
@@ -285,7 +285,7 @@ pub const WaitsAt = enum {
     pub fn describe(self: WaitsAt) []const u8 {
         return switch (self) {
             .mailbox => "waits in its mailbox",
-            .server => "with its session's server, not shown yet",
+            .server => "with its session's server",
             .outbox => "waits here until that computer is reachable",
             .away => "on that computer; not known to have been read",
         };

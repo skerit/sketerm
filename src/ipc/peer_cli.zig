@@ -411,7 +411,7 @@ pub const RetractLine = struct {
     reason_text: ?[]const u8 = null,
     /// `already_read`: how long ago; absent when not known.
     read_ago_s: ?i64 = null,
-    /// It is held back, and taken back once whoever has it can be asked.
+    /// It is taken back once whoever has it can be asked.
     kept: ?bool = null,
 };
 
@@ -461,7 +461,7 @@ pub fn retractText(arena: std.mem.Allocator, id: []const u8, x: peermail.Retract
             try w.writeAll(": NOT CONFIRMED");
             if (x.reason) |r| try w.print(": {s}", .{r.describe()});
             try w.writeAll(if (x.reason == .not_saved) ". Ask again with the same id once the disk has room." else ". It may have been read, or may still be.");
-            if (x.kept) try w.writeAll(" It is held back where that is possible, and taken back as soon as whoever has it can be asked: ask again with the same id to learn what became of it.");
+            if (x.kept) try w.writeAll(" It is deleted here, and whoever may still have it is asked for it as soon as that is possible: ask again with the same id to learn what became of it.");
         },
     }
     // The one advice that is not the reader's to weigh.

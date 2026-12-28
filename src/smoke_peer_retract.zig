@@ -174,7 +174,7 @@ pub fn run(allocator: std.mem.Allocator, exe: [*:0]const u8) void {
         if (std.mem.eql(u8, shell.rc, "0")) fail("3. a retraction that took nothing back exits 0");
         const list = h.user("", "3. the list");
         rig.contains(list, id, "3. the list names the message");
-        rig.contains(list, "with its session's server, not shown yet: \"mind your step\"", "3. the list says where it is");
+        rig.contains(list, "with its session's server: \"mind your step\"", "3. the list says where it is");
         rig.contains(list, "1 sent from this computer", "3. nothing else waits");
         rig.contains(h.user(id, "3. the user retracts"), "to bob: retracted. Its session was not given it and never will be.", "3. the user retracts");
         rig.contains(h.user("", "3. the empty list"), "nothing that this computer sent is waiting", "3. the empty list");
