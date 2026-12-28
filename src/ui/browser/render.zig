@@ -135,6 +135,7 @@ pub fn renderTab(self: *BrowserView, tab: *BTab) void {
         usage.renderExternal();
         return;
     }
+    if (@import("ops.zig").renameHoldsRender(self, tab)) return;
     // Every full render restamps the throttle window, whoever asked
     // for it — a socket render right after a click render is still a
     // back-to-back rebuild.

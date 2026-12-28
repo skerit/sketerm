@@ -309,6 +309,8 @@ pub const BrowserView = struct {
     zebra: bool = false,
     /// The live inline-rename editor, if any (see ops.InlineRename).
     inline_rename: ?*@import("ops.zig").InlineRename = null,
+    /// A render of its tab waits for it (`ops.renameHoldsRender`).
+    render_after_rename: bool = false,
     /// False until the persisted chrome state has been applied, so the
     /// programmatic initial toggle does not write places.json back.
     chrome_ready: bool = false,

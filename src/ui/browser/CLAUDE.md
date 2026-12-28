@@ -319,6 +319,8 @@ Gotchas that bite:
   second one on (`refreshStrip`); the window's own row shows only while a terminal is open beside
   them (`Window.refreshTabRow`). There is no ☰ there: the menu bar has everything. The last folder
   closes the window. `zig build smoke-files` drives it.
+- **No row is drawn anew while a name is typed in one**: `renderTab` asks `ops.renameHoldsRender`,
+  and the render comes when the rename ends. A new way to draw rows has to ask it too.
 - **A folder tab moves to another window alive** (`tabmove.zig`: the `BTab` itself goes, on another
   pane's lease of the same process-wide link, so nothing is dialled or read again). Two rules keep
   that possible. A callback, dialog or timer that belongs to a tab has the TAB as its user data and

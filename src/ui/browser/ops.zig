@@ -2431,6 +2431,16 @@ pub fn unfinishedRename(self: *BrowserView, tab: *BTab) ?[]const u8 {
     return if (std.mem.eql(u8, typed, base)) null else base;
 }
 
+/// Whether `tab` is drawn again only after the name that is typed in one of its
+/// rows. A drawn row is a new one, so that news of the folder, or of a folder
+/// made a second ago, took the name away in the middle, and Enter opened it.
+pub fn renameHoldsRender(self: *BrowserView, tab: *BTab) bool {
+    const ctx = self.inline_rename orelse return false;
+    if (ctx.done or ctx.tab != tab) return false;
+    self.render_after_rename = true;
+    return true;
+}
+
 /// Cancel and synchronously dispose the active edit, optionally only for `tab`.
 pub fn cancelInlineRename(self: *BrowserView, tab: ?*BTab) void {
     const ctx = self.inline_rename orelse return;
@@ -2525,6 +2535,8 @@ fn disposeInlineRename(ctx: *InlineRename, refocus: bool) void {
             c.gtk_box_remove(@ptrCast(@alignCast(parent)), ctx.text);
     }
     if (self.inline_rename == ctx) self.inline_rename = null;
+    if (self.render_after_rename and !self.widgets_dead) self.scheduleCoalescedRender();
+    self.render_after_rename = false;
 
     c.g_object_unref(@as(?*anyopaque, @ptrCast(ctx.text)));
     c.g_object_unref(@as(?*anyopaque, @ptrCast(ctx.label)));
