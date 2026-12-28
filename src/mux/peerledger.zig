@@ -293,6 +293,8 @@ pub const Ledger = struct {
         const bytes = readfile.capped(self.allocator, self.path, FILE_MAX) orelse return 0;
         defer self.allocator.free(bytes);
         var bad: usize = 0;
+        var places: Places = .empty;
+        defer places.deinit(self.allocator);
         var it = std.mem.splitScalar(u8, bytes, '\n');
         while (it.next()) |line| {
             if (line.len == 0) continue;
@@ -306,7 +308,7 @@ pub const Ledger = struct {
                 bad += 1;
                 continue;
             }
-            self.replace(p.value) catch {
+            self.replace(&places, p.value) catch {
                 bad += 1;
             };
         }
@@ -316,17 +318,32 @@ pub const Ledger = struct {
         return bad;
     }
 
-    fn replace(self: *Ledger, entry: Entry) error{OutOfMemory}!void {
-        // From the end: a change mostly follows its message closely.
-        const n = self.kept.items.len;
-        const old = for (0..n) |k| {
-            if (self.kept.items[n - 1 - k].entry.is(entry.id, entry.asked)) break n - 1 - k;
-        } else null;
-        _ = try self.put(entry);
-        const i = old orelse return;
+    /// Where in `kept` the entry of each key is, while a file is read.
+    const Places = std.HashMapUnmanaged(*const Entry, usize, struct {
+        pub fn hash(_: @This(), e: *const Entry) u64 {
+            var h = std.hash.Wyhash.init(0);
+            h.update(e.id);
+            h.update(&.{0});
+            h.update(e.asked);
+            return h.final();
+        }
+        pub fn eql(_: @This(), a: *const Entry, b: *const Entry) bool {
+            return a.is(b.id, b.asked);
+        }
+    }, 80);
+
+    fn replace(self: *Ledger, places: *Places, entry: Entry) error{OutOfMemory}!void {
+        try places.ensureUnusedCapacity(self.allocator, 1);
+        const new = try self.put(entry);
+        const at_key = places.getOrPutAssumeCapacity(new);
+        at_key.key_ptr.* = new;
+        if (!at_key.found_existing) {
+            at_key.value_ptr.* = self.kept.items.len - 1;
+            return;
+        }
         // The newer line takes the older one's place, so the list stays by age.
-        const was = self.kept.items[i];
-        self.kept.items[i] = self.kept.pop().?;
+        const was = self.kept.items[at_key.value_ptr.*];
+        self.kept.items[at_key.value_ptr.*] = self.kept.pop().?;
         self.unwant(&was.entry);
         self.free(was);
     }
