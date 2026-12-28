@@ -118,9 +118,9 @@ pub const Rig = struct {
         if (self.app.winById(win) == null) return self.fail("{s} was closed too", .{what});
     }
 
-    /// No window came besides the ones told of.
-    pub fn noneMore(self: *Rig, what: []const u8) !void {
-        self.pump(700);
+    /// No window came besides the ones told of, at least 700 ms after `since`.
+    pub fn noneMore(self: *Rig, since: i64, what: []const u8) !void {
+        self.pump(since + 700 - clock.nowMs());
         for (self.app.windows.items) |w| if (!w.popup and std.mem.indexOfScalar(u32, self.seen.items, w.id) == null)
             return self.fail("{s} opened a window", .{what});
     }
@@ -149,7 +149,7 @@ pub const Rig = struct {
     /// Wait until the program lists `want` panes.
     pub fn panes(self: *Rig, want: usize) ![]const Tab {
         const by = clock.nowMs() + patience.wait(20_000);
-        while (true) : (self.pump(100)) {
+        while (true) : (self.pump(25)) {
             const all = try self.tabs();
             var n: usize = 0;
             for (all) |tab| n += tab.panes.len;
@@ -393,7 +393,7 @@ pub fn restart(rig: *Rig) error{Failed}!void {
     _ = try rig.panes(5);
     // The third pane stands in for the one of the other computer, until that has its session.
     const by = clock.nowMs() + patience.wait(30_000);
-    const far = found: while (clock.nowMs() < by) : (rig.pump(200)) {
+    const far = found: while (clock.nowMs() < by) : (rig.pump(25)) {
         for (try rig.panes(5)) |tab| if (std.mem.eql(u8, tab.title, "far") and tab.panes[0].id != 3) break :found tab.panes[0].id;
     } else return rig.fail("the session of the other computer never came", .{});
 
@@ -451,7 +451,7 @@ pub fn restart(rig: *Rig) error{Failed}!void {
     if (std.mem.indexOf(u8, args, "--version") == null) return rig.fail("the installed program was not tried first", .{});
 
     const until = clock.nowMs() + patience.wait(30_000);
-    const after = back: while (true) : (rig.pump(200)) {
+    const after = back: while (true) : (rig.pump(25)) {
         const now = try note(rig, try rig.panes(6));
         var same = true;
         for (before, now) |was, is| same = same and was.pane == is.pane;

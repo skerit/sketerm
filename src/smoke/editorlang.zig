@@ -35,6 +35,7 @@ const Info = struct {
     pair_open: ?usize = null,
     pair_close: ?usize = null,
     status: []const u8 = "",
+    documents_unsaved: usize = 0,
 };
 
 const Reply = struct { ok: bool = false, lang: Info = .{} };
@@ -57,6 +58,11 @@ pub const Ctx = struct {
         return self.a().dupe(u8, r) catch null;
     }
 
+    /// Every key so far has arrived, and what it changed is painted.
+    pub fn acted(self: *Ctx) void {
+        ctlsock.acted(self.allocator, self.app, self.sock);
+    }
+
     /// `editor-lang` for `pane`, optionally at `offset`; null until the
     /// document has loaded.
     pub fn info(self: *Ctx, pane: u32, offset: ?usize) ?Info {
@@ -72,9 +78,9 @@ pub const Ctx = struct {
 
     pub fn waitInfo(self: *Ctx, pane: u32, offset: ?usize) ?Info {
         var waited: u32 = 0;
-        while (waited < patience.wait(15_000)) : (waited += 100) {
+        while (waited < patience.wait(15_000)) : (waited += 25) {
             if (self.info(pane, offset)) |i| return i;
-            _ = self.app.pumpOnce(100);
+            _ = self.app.pumpOnce(25);
         }
         return null;
     }
@@ -92,12 +98,12 @@ pub const Ctx = struct {
     pub fn waitTextPrefix(self: *Ctx, pane: u32, prefix: []const u8) bool {
         var waited: u32 = 0;
         var last: []const u8 = "";
-        while (waited < patience.wait(10_000)) : (waited += 100) {
+        while (waited < patience.wait(10_000)) : (waited += 25) {
             if (self.text(pane)) |t| {
                 if (std.mem.startsWith(u8, t, prefix)) return true;
                 last = t;
             }
-            _ = self.app.pumpOnce(100);
+            _ = self.app.pumpOnce(25);
         }
         const status = if (self.info(pane, null)) |i| i.status else "?";
         std.debug.print("smoke-e2e editor-lang: document is '{s}', status '{s}'\n", .{ last, status });
@@ -126,13 +132,13 @@ pub const Ctx = struct {
         const req = std.fmt.allocPrint(self.a(), "{{\"cmd\":\"focus\",\"pane\":{d}}}\n", .{pane}) catch return false;
         const reply = self.roundtrip(req) orelse return false;
         if (std.mem.indexOf(u8, reply, "\"ok\":true") == null) return false;
-        _ = self.app.drainLive(1_000);
+        self.acted();
         if (self.app.windows.items.len == 0) return false;
         const w = rigwin.mainWin(self.app);
         self.app.clickEx(w.id, @as(f64, @floatFromInt(w.w)) / 2, @as(f64, @floatFromInt(w.h)) / 2, 1, 100, 1) catch return false;
-        _ = self.app.waitIdle(300, 5_000);
+        self.acted();
         self.app.pressKey(null, "ctrl+home") catch return false;
-        _ = self.app.waitIdle(200, 3_000);
+        self.acted();
         return true;
     }
 
@@ -144,10 +150,15 @@ pub const Ctx = struct {
             // window and swallowed the next stage's keys.
             const save = std.fmt.bufPrint(&buf, "{{\"cmd\":\"send-keys\",\"pane\":{d},\"data\":\"ctrl+s\"}}\n", .{p}) catch continue;
             if (ctlsock.roundtrip(self.allocator, self.app, self.sock, save)) |r| self.allocator.free(r);
-            _ = self.app.waitIdle(200, 3_000);
+            self.acted();
+            const by = clock.nowMs() + patience.wait(5_000);
+            while (clock.nowMs() < by) : (_ = self.app.pumpOnce(25)) {
+                const now = self.info(p, null) orelse break;
+                if (now.documents_unsaved == 0) break;
+            }
             const req = std.fmt.bufPrint(&buf, "{{\"cmd\":\"close-pane\",\"pane\":{d}}}\n", .{p}) catch continue;
             if (ctlsock.roundtrip(self.allocator, self.app, self.sock, req)) |r| self.allocator.free(r);
-            _ = self.app.waitIdle(200, 3_000);
+            self.acted();
         }
         self.panes.clearRetainingCapacity();
     }
@@ -236,7 +247,7 @@ pub fn stage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]const u
             std.debug.print("smoke-e2e editor-lang: after the palette: {s} {d} ({s}), status '{s}'\n", .{ now.indent_style, now.indent_size, now.indent_source, now.status });
             return "the palette's Indent Using Tabs did not override the tab's indentation";
         }
-        _ = app.pumpOnce(100);
+        _ = app.pumpOnce(25);
     }
     if (tabAtStart(&ctx, pane, "\t  # def f(a):")) return "Tab after Indent Using Tabs did not insert a hard tab";
     return null;
@@ -303,6 +314,6 @@ pub fn paletteQuery(app: *appdrive.App, kbd: ?u32, win_id: u32, label: []const u
     } else if (!waitEntry(app, "palette", "", "")) return "palette entry was not ready for keyboard input";
     app.typeText(kbd, label) catch return "typing the palette query failed";
     app.pressKey(kbd, "return") catch return "injecting return into the palette failed";
-    _ = app.waitIdle(300, 5_000);
+    _ = app.waitIdle(60, 5_000);
     return null;
 }

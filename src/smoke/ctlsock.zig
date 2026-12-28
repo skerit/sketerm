@@ -10,6 +10,8 @@
 const std = @import("std");
 const c = @import("../c.zig").c;
 const appdrive = @import("../ipc/appdrive.zig");
+const clock = @import("../util/clock.zig");
+const patience = @import("patience.zig");
 
 /// Connect, write `line`, read one line back. Caller frees. Null on any
 /// failure, which every caller treats as "the GUI did not answer".
@@ -47,4 +49,15 @@ pub fn roundtrip(
     }
     defer c.g_free(resp);
     return allocator.dupe(u8, resp[0..rlen]) catch null;
+}
+
+/// Until the GUI behind `sock_path` has acted on every key and click sent so
+/// far, and has drawn what they changed. What a daemon, a page or a timer
+/// answers later is not in it: that needs a wait of its own.
+pub fn acted(allocator: std.mem.Allocator, app: *appdrive.App, sock_path: [:0]const u8) void {
+    app.awaitIntentsApplied(patience.wait(5_000)) catch {};
+    // The first answer can come from the round of its main loop that reads the input.
+    for (0..2) |_| if (roundtrip(allocator, app, sock_path, "{\"cmd\":\"list\"}\n")) |reply| allocator.free(reply);
+    const drawn = clock.nowMs() + 50;
+    while (clock.nowMs() < drawn) _ = app.pumpOnce(10);
 }

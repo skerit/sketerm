@@ -24,7 +24,7 @@ const Manager = struct {
     fn find(rig: *Rig) error{Failed}!Manager {
         const dir = rig.text("{s}/sketerm", .{rig.rt});
         const by = clock.nowMs() + patience.wait(20_000);
-        while (clock.nowMs() < by) : (rig.pump(100)) {
+        while (clock.nowMs() < by) : (rig.pump(25)) {
             const d = c.opendir(dir) orelse continue;
             defer _ = c.closedir(d);
             while (c.readdir(d)) |entry| {
@@ -59,7 +59,7 @@ const Manager = struct {
     fn window(self: *Manager, what: []const u8, folder: []const u8) error{Failed}!FilesPane {
         const win = try self.rig.newWindow(what);
         const by = clock.nowMs() + patience.wait(20_000);
-        while (clock.nowMs() < by) : (self.rig.pump(100)) for (self.tabs()) |tab| for (tab.panes) |p| {
+        while (clock.nowMs() < by) : (self.rig.pump(25)) for (self.tabs()) |tab| for (tab.panes) |p| {
             if (std.mem.indexOfScalar(u32, self.known.items, p.id) != null) continue;
             self.known.append(self.rig.arena, p.id) catch return self.rig.fail("out of memory", .{});
             const files: FilesPane = .init(self.rig.arena, self.rig.app, win, p.id, self.sock);
@@ -78,7 +78,7 @@ const Manager = struct {
 fn enter(rig: *Rig, pane: u32, dir: []const u8) error{Failed}!void {
     _ = try rig.typed(pane, rig.text("cd {s} && printf '\\033]7;file://%s\\033\\134' \"$PWD\" >/dev/tty; pwd", .{dir}));
     const by = clock.nowMs() + patience.wait(10_000);
-    while (clock.nowMs() < by) : (rig.pump(100))
+    while (clock.nowMs() < by) : (rig.pump(25))
         for (try rig.panes(1)) |tab| if (std.mem.endsWith(u8, tab.panes[0].cwd, dir)) return;
     return rig.fail("the terminal does not know that its shell went to {s}", .{dir});
 }
@@ -98,7 +98,7 @@ fn cursorGoes(rig: *Rig, files: FilesPane, key: []const u8, name: []const u8) er
 /// Wait until a popup is there, or none.
 fn popup(rig: *Rig, wanted: bool, otherwise: []const u8) error{Failed}!void {
     const by = clock.nowMs() + patience.wait(10_000);
-    while (clock.nowMs() < by) : (rig.pump(100)) if ((popupBut(rig, 0) != null) == wanted) return;
+    while (clock.nowMs() < by) : (rig.pump(25)) if ((popupBut(rig, 0) != null) == wanted) return;
     return rig.fail("{s}", .{otherwise});
 }
 
@@ -141,10 +141,9 @@ pub fn folders(rig: *Rig, findWord: anytype) error{Failed}!void {
     try enter(rig, shell, rig.text("{s}/HARBOR", .{top}));
     try rig.action("files_open_app", shell);
     try manager.shows(one, "HARBOR", 1, 2);
-    try rig.noneMore("the second \"Open in Sketerm Files\"");
     // A folder that is open already is shown, not opened again.
     try rig.action("files_open_app", shell);
-    try rig.noneMore("the third \"Open in Sketerm Files\"");
+    try rig.noneMore(clock.nowMs(), "the second or the third \"Open in Sketerm Files\"");
     try manager.shows(one, "HARBOR", 1, 2);
     try rig.action("files_open_window", shell);
     const two = try manager.window("the file manager's second", "HARBOR");
@@ -183,10 +182,11 @@ pub fn folders(rig: *Rig, findWord: anytype) error{Failed}!void {
     // Let go over its own files it stays, and left of the other tab it goes there.
     tab = two.control(.folder_tab, 10_000) orelse return rig.fail("the folder that came has no tab", .{});
     rig.app.dragDnd(two.win, tab.x, tab.y, drop.x, drop.y, 1) catch return rig.fail("the folder tab could not be dragged", .{});
-    try rig.noneMore("a folder tab let go in its own window");
+    const let_go = clock.nowMs();
     try manager.shows(two, "INNER", 1, 2);
     rig.app.pressKey(two.win, "ctrl+Tab") catch return rig.fail("no key reached the second window", .{});
     try manager.shows(two, "HARBOR", 0, 2);
+    try rig.noneMore(let_go, "a folder tab let go in its own window");
     const first = two.control(.folder_tab, 10_000) orelse return rig.fail("the first folder has no tab", .{});
     rig.app.dragDnd(two.win, tab.x, tab.y, first.x - 10, first.y, 1) catch return rig.fail("the folder tab could not be dragged", .{});
     try manager.shows(two, "INNER", 0, 2);
@@ -198,10 +198,9 @@ pub fn folders(rig: *Rig, findWord: anytype) error{Failed}!void {
     for (0..3) |_| {
         rig.app.focusWindow(one.win) catch return rig.fail("the first window could not be activated", .{});
         try manager.action("command_palette", one.pane);
-        rig.pump(500);
-        _ = rig.app.waitVisualSettle(one.win, 600, 8_000, 0.0005, null);
+        one.acted();
+        _ = rig.app.waitVisualSettle(one.win, 200, 8_000, 0.1, null);
         rig.app.typeText(one.win, "move tab to window") catch return rig.fail("nothing could be typed in the palette", .{});
-        rig.pump(500);
         rig.app.pressKey(one.win, "Return") catch return rig.fail("no key reached the palette", .{});
         const by = clock.nowMs() + patience.wait(5_000);
         while (rig.app.winById(one.win) != null and clock.nowMs() < by) rig.pump(50);
@@ -226,7 +225,7 @@ pub fn folders(rig: *Rig, findWord: anytype) error{Failed}!void {
 
     // A folder of another computer takes its connection along: nothing is dialled, and what changes there is seen.
     rig.app.focusWindow(three.win) catch return rig.fail("the third window could not be activated", .{});
-    rig.pump(300);
+    three.acted();
     try rig.again(&.{ "files", rig.text("localhost:{s}/HARBOR/INNER", .{top}) });
     try manager.shows(three, "INNER", 1, 2);
     if (three.row("THIRD.txt", 40_000) == null) return rig.fail("the folder of the other computer was never read", .{});
@@ -268,9 +267,9 @@ pub fn folders(rig: *Rig, findWord: anytype) error{Failed}!void {
     rig.app.typeText(three.win, "ott") catch return rig.fail("no letter reached the third window", .{});
     if (!three.selectedIs("OTTER.txt", 5_000)) return rig.fail("typing its name did not select OTTER.txt", .{});
     rig.app.pressKey(three.win, "ctrl+x") catch return rig.fail("no key reached the third window", .{});
-    rig.pump(500);
+    three.acted();
     rig.app.focusWindow(two.win) catch return rig.fail("the second window could not be activated", .{});
-    rig.pump(300);
+    two.acted();
     rig.app.pressKey(two.win, "ctrl+v") catch return rig.fail("no key reached the second window", .{});
     try popup(rig, true, "nobody was asked about the name that is taken");
     const asked = popupBut(rig, 0) orelse return rig.fail("the question did not stay", .{});
@@ -279,23 +278,24 @@ pub fn folders(rig: *Rig, findWord: anytype) error{Failed}!void {
     rig.app.dragDndBetween(two.win, tab.x, tab.y, three.win, beside.x, beside.y, 1) catch return rig.fail("the folder tab could not be dragged", .{});
     try manager.shows(three, "INNER", 1, 2);
     var by = clock.nowMs() + patience.wait(15_000);
-    while (popupBut(rig, asked) == null and clock.nowMs() < by) rig.pump(100);
+    while (popupBut(rig, asked) == null and clock.nowMs() < by) rig.pump(25);
     const question = popupBut(rig, asked) orelse return rig.fail("the question did not come along", .{});
-    _ = rig.app.waitVisualSettle(question, 800, 8_000, 0.002, null);
+    _ = rig.app.waitVisualSettle(question, 200, 8_000, 0.1, null);
     by = clock.nowMs() + patience.wait(30_000);
     while (c.access(kept, c.F_OK) != 0) {
         if (clock.nowMs() >= by) return rig.fail("Keep Both kept nothing", .{});
         const at = findWord(rig.arena, rig.app, question, "Keep") orelse {
-            rig.pump(300);
+            rig.pump(50);
             continue;
         };
         rig.app.click(question, at.x, at.y, 1) catch {};
-        rig.pump(2_000);
+        const answered = clock.nowMs() + 2_000;
+        while (c.access(kept, c.F_OK) != 0 and clock.nowMs() < answered) rig.pump(25);
     }
     // Its name is too long for an icon to be read there.
     if (!three.selectedIs("OTTER (copy).txt", 15_000)) return rig.fail("the window that was answered in did not select the file", .{});
     by = clock.nowMs() + patience.wait(15_000);
-    while (c.access(rig.text("{s}/MEADOW/OTTER.txt", .{top}), c.F_OK) == 0) : (rig.pump(200))
+    while (c.access(rig.text("{s}/MEADOW/OTTER.txt", .{top}), c.F_OK) == 0) : (rig.pump(25))
         if (clock.nowMs() >= by) return rig.fail("the file that was cut is still there", .{});
     const theirs = readfile.sized(rig.arena, rig.text("{s}/HARBOR/INNER/OTTER.txt", .{top}), 64) catch null orelse "";
     if (!std.mem.eql(u8, theirs, "theirs\n")) return rig.fail("the file that was there already is now \"{s}\"", .{theirs});

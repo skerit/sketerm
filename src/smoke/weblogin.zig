@@ -130,7 +130,7 @@ pub fn run(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, sock: [:0
     if (!title(&rig, &.{"|jo@example.org|geheim-\u{e4} 1/one"})) return "the login did not go into the form as it is";
     rig.press("alt+shift+u");
     const shown_by = clock.nowMs() + patience.wait(10_000);
-    while (!hasPopup(app)) : (rig.pump(100)) {
+    while (!hasPopup(app)) : (rig.pump(25)) {
         if (clock.nowMs() >= shown_by) return "two logins did not come up as a menu";
     }
     rig.pump(300);
@@ -183,12 +183,12 @@ pub fn run(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, sock: [:0
     const now = wordAt(allocator, app, win, "Now", 10_000) orelse return "the strip has no Not Now";
     app.clickEx(win, now.x + 60, now.y, 1, 100, 1) catch return "clicking Save failed";
     const kept_by = clock.nowMs() + patience.wait(10_000);
-    while (!fake.kept.load(.acquire)) : (rig.pump(100)) {
+    while (!fake.kept.load(.acquire)) : (rig.pump(25)) {
         if (clock.nowMs() >= kept_by) return "KeePassXC was not told to keep the login";
     }
     if (!std.mem.eql(u8, fake.login[0..fake.login_len], "ann@example.org n3w-pass ")) return "KeePassXC was told to keep another login than the one typed";
     const told_by = clock.nowMs() + patience.wait(5_000);
-    while (!hasBubble(allocator, app, win)) : (rig.pump(200)) {
+    while (!hasBubble(allocator, app, win)) : (rig.pump(25)) {
         if (clock.nowMs() < told_by) continue;
         rigwin.savePng(app, win, "zig-out/smoke-e2e-web-login-saved.png");
         return "nobody said that the login was saved (zig-out/smoke-e2e-web-login-saved.png)";
@@ -200,7 +200,7 @@ pub fn run(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, sock: [:0
 fn firstOfMenu(rig: *webkeys.Rig) ?[]const u8 {
     rig.clickAt(50, 80, 3);
     const shown_by = clock.nowMs() + patience.wait(10_000);
-    while (!hasPopup(rig.app)) : (rig.pump(100)) {
+    while (!hasPopup(rig.app)) : (rig.pump(25)) {
         if (clock.nowMs() >= shown_by) return "a right click on a field opened no menu";
     }
     rig.pump(300);
@@ -226,8 +226,8 @@ fn hasPopup(app: *appdrive.App) bool {
 
 fn title(rig: *webkeys.Rig, wanted: []const []const u8) bool {
     const deadline = clock.nowMs() + patience.wait(10_000);
-    while (clock.nowMs() < deadline) : (rig.pump(150)) {
-        for (rig.rows()) |row| for (wanted) |want| if (std.mem.eql(u8, row.title, want)) return true;
+    while (clock.nowMs() < deadline) : (rig.pump(25)) {
+        for (rig.rows()) |row| for (wanted) |want| if (!row.loading and std.mem.eql(u8, row.title, want)) return true;
     }
     for (rig.rows()) |row| std.debug.print("smoke-e2e web login: the page has '{s}'\n", .{row.title});
     return false;

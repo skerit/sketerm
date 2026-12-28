@@ -67,26 +67,26 @@ const Rebind = struct {
 fn waitText(ctx: *el.Ctx, pane: u32, want: []const u8, what: []const u8) ?[]const u8 {
     var waited: u32 = 0;
     var last: []const u8 = "";
-    while (waited < patience.wait(10_000)) : (waited += 100) {
+    while (waited < patience.wait(10_000)) : (waited += 25) {
         if (ctx.text(pane)) |t| {
             if (std.mem.eql(u8, t, want)) return null;
             last = t;
         }
-        _ = ctx.app.pumpOnce(100);
+        _ = ctx.app.pumpOnce(25);
     }
     std.debug.print("smoke-e2e editor-ops: {s}: document is '{s}', want '{s}'\n", .{ what, last, want });
     return what;
 }
 
-fn key(app: *appdrive.App, spec: []const u8) ?[]const u8 {
-    app.pressKey(null, spec) catch return "injecting a key failed";
-    _ = app.waitIdle(200, 3_000);
+fn key(ctx: *el.Ctx, spec: []const u8) ?[]const u8 {
+    ctx.app.pressKey(null, spec) catch return "injecting a key failed";
+    ctx.acted();
     return null;
 }
 
-fn typed(app: *appdrive.App, text: []const u8) ?[]const u8 {
-    app.typeText(null, text) catch return "typing failed";
-    _ = app.waitIdle(200, 3_000);
+fn typed(ctx: *el.Ctx, text: []const u8) ?[]const u8 {
+    ctx.app.typeText(null, text) catch return "typing failed";
+    ctx.acted();
     return null;
 }
 
@@ -104,12 +104,12 @@ fn readFile(a: std.mem.Allocator, path: []const u8) ?[]u8 {
 fn waitDisk(ctx: *el.Ctx, path: []const u8, want: []const u8, what: []const u8) ?[]const u8 {
     var waited: u32 = 0;
     var last: []const u8 = "";
-    while (waited < patience.wait(10_000)) : (waited += 100) {
+    while (waited < patience.wait(10_000)) : (waited += 25) {
         if (readFile(ctx.a(), path)) |t| {
             if (std.mem.eql(u8, t, want)) return null;
             last = t;
         }
-        _ = ctx.app.pumpOnce(100);
+        _ = ctx.app.pumpOnce(25);
     }
     std.debug.print("smoke-e2e editor-ops: {s}: disk has '{s}', want '{s}'\n", .{ what, last, want });
     return what;
@@ -139,12 +139,11 @@ pub fn stage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]const u
         const pane = ctx.open(join) orelse return "new-editor-tab for join.txt failed";
         _ = ctx.waitInfo(pane, 0) orelse return "join.txt never finished loading";
         if (!ctx.focus(pane)) return "could not focus join.txt";
-        if (key(app, "ctrl+alt+j")) |e| return e;
+        if (key(&ctx, "ctrl+alt+j")) |e| return e;
         if (waitText(&ctx, pane, "a b\n", "the rebound chord Ctrl+Alt+J did not join the lines")) |e| return e;
         // The override replaced the default: Ctrl+J must not join the
         // remaining newline away.
-        if (key(app, "ctrl+j")) |e| return e;
-        _ = app.waitIdle(300, 2_000);
+        if (key(&ctx, "ctrl+j")) |e| return e;
         if (waitText(&ctx, pane, "a b\n", "the default Ctrl+J still ran join_lines after the override")) |e| return e;
     }
 
@@ -153,14 +152,14 @@ pub fn stage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]const u
         const pane = ctx.open(find) orelse return "new-editor-tab for find.txt failed";
         _ = ctx.waitInfo(pane, 0) orelse return "find.txt never finished loading";
         if (!ctx.focus(pane)) return "could not focus find.txt";
-        if (key(app, "ctrl+h")) |e| return e;
-        if (typed(app, "foo")) |e| return e;
-        if (key(app, "tab")) |e| return e;
-        if (typed(app, "bar")) |e| return e;
-        if (key(app, "ctrl+alt+return")) |e| return e;
+        if (key(&ctx, "ctrl+h")) |e| return e;
+        if (typed(&ctx, "foo")) |e| return e;
+        if (key(&ctx, "tab")) |e| return e;
+        if (typed(&ctx, "bar")) |e| return e;
+        if (key(&ctx, "ctrl+alt+return")) |e| return e;
         if (waitText(&ctx, pane, "bar x bar y bar\n", "Ctrl+Alt+Enter in the find bar did not replace every match")) |e| return e;
-        if (key(app, "escape")) |e| return e;
-        if (key(app, "ctrl+z")) |e| return e;
+        if (key(&ctx, "escape")) |e| return e;
+        if (key(&ctx, "ctrl+z")) |e| return e;
         if (waitText(&ctx, pane, "foo x foo y foo\n", "one Ctrl+Z did not undo the whole Replace All")) |e| return e;
     }
 
@@ -183,9 +182,9 @@ pub fn stage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]const u
         const pane = ctx.open(fold) orelse return "new-editor-tab for fold.py failed";
         _ = ctx.waitInfo(pane, 0) orelse return "fold.py never finished loading";
         if (!ctx.focus(pane)) return "could not focus fold.py";
-        if (key(app, "ctrl+shift+[")) |e| return e;
-        if (key(app, "down")) |e| return e;
-        if (typed(app, "X")) |e| return e;
+        if (key(&ctx, "ctrl+shift+[")) |e| return e;
+        if (key(&ctx, "down")) |e| return e;
+        if (typed(&ctx, "X")) |e| return e;
         if (waitText(&ctx, pane, "def f():\n    a = 1\n    b = 2\nXc = 3\n", "Down after Ctrl+Shift+[ did not step over the folded body")) |e| return e;
     }
 
@@ -223,12 +222,12 @@ pub fn stage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]const u
         const pane = ctx.open(pa) orelse return "new-editor-tab for a.txt failed";
         _ = ctx.waitInfo(pane, 0) orelse return "a.txt never finished loading";
         if (!ctx.focus(pane)) return "could not focus a.txt";
-        if (key(app, "ctrl+shift+h")) |e| return e;
-        if (typed(app, "NEEDLE")) |e| return e;
+        if (key(&ctx, "ctrl+shift+h")) |e| return e;
+        if (typed(&ctx, "NEEDLE")) |e| return e;
         // Again, with a needle typed: focus moves to the replacement.
-        if (key(app, "ctrl+shift+h")) |e| return e;
-        if (typed(app, "PIN")) |e| return e;
-        if (key(app, "return")) |e| return e; // preview
+        if (key(&ctx, "ctrl+shift+h")) |e| return e;
+        if (typed(&ctx, "PIN")) |e| return e;
+        if (key(&ctx, "return")) |e| return e; // preview
         // The preview is a daemon search job, and until it is there
         // Ctrl+Enter has nothing to apply. Then b.txt opens in front.
         const by = clock.nowMs() + patience.wait(10_000);
@@ -238,13 +237,13 @@ pub fn stage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]const u
             if (clock.nowMs() > by) return "Ctrl+Enter in the project search replaced nothing";
             if (!std.mem.eql(u8, front, "NEEDLE one\n")) {
                 _ = app.pumpOnce(50);
-            } else if (key(app, "ctrl+return")) |e| return e; // apply
+            } else if (key(&ctx, "ctrl+return")) |e| return e; // apply
         }
         // Nothing reached the disk: the change is in buffers.
         if (waitDisk(&ctx, pa, "NEEDLE one\n", "project replace wrote the open file behind the user's back")) |e| return e;
         if (waitDisk(&ctx, pb, "NEEDLE two\n", "project replace wrote the unopened file behind the user's back")) |e| return e;
-        if (key(app, "escape")) |e| return e;
-        if (key(app, "ctrl+alt+s")) |e| return e; // Save All
+        if (key(&ctx, "escape")) |e| return e;
+        if (key(&ctx, "ctrl+alt+s")) |e| return e; // Save All
         if (waitDisk(&ctx, pa, "PIN one\n", "Save All after a project replace did not write the open file")) |e| return e;
         if (waitDisk(&ctx, pb, "PIN two\n", "Save All after a project replace did not write the file it opened")) |e| return e;
     }
@@ -275,9 +274,9 @@ pub fn stage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]const u
         app.typeText(null, "secfile:2") catch return "typing failed";
         app.pressKey(null, "enter") catch return "injecting a key failed";
         if (waitText(&ctx, pane, "one\ntwo\n", "Ctrl+P, part of a name and Enter did not open that file")) |e| return e;
-        if (typed(app, "X")) |e| return e;
+        if (typed(&ctx, "X")) |e| return e;
         if (waitText(&ctx, pane, "one\nXtwo\n", "a line typed after the name was not gone to")) |e| return e;
-        if (key(app, "ctrl+z")) |e| return e;
+        if (key(&ctx, "ctrl+z")) |e| return e;
         app.pressKey(null, "ctrl+p") catch return "injecting a key failed";
         app.pressKey(null, "enter") catch return "injecting a key failed";
         if (waitText(&ctx, pane, "first\n", "Ctrl+P and Enter did not go back to the document before")) |e| return e;
@@ -295,24 +294,25 @@ pub fn stage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]const u
         const pane = ctx.open(list) orelse return "new-editor-tab for list.md failed";
         if (waitText(&ctx, pane, "1. a\n2. b\n", "list.md did not load")) |e| return e;
         if (!ctx.focus(pane)) return "could not focus list.md";
-        if (key(app, "end")) |e| return e;
-        if (key(app, "return")) |e| return e;
-        if (typed(app, "x")) |e| return e;
-        if (key(app, "return")) |e| return e;
-        if (key(app, "tab")) |e| return e;
-        if (key(app, "ctrl+b")) |e| return e;
-        if (typed(app, "in")) |e| return e;
-        if (key(app, "ctrl+b")) |e| return e;
-        if (typed(app, " it")) |e| return e;
+        if (key(&ctx, "end")) |e| return e;
+        if (key(&ctx, "return")) |e| return e;
+        if (typed(&ctx, "x")) |e| return e;
+        if (key(&ctx, "return")) |e| return e;
+        if (key(&ctx, "tab")) |e| return e;
+        if (key(&ctx, "ctrl+b")) |e| return e;
+        if (typed(&ctx, "in")) |e| return e;
+        if (key(&ctx, "ctrl+b")) |e| return e;
+        if (typed(&ctx, " it")) |e| return e;
         if (waitText(&ctx, pane, "1. a\n2. x\n   1. **in** it\n3. b\n", "Enter, Tab and Ctrl+B did not write the list")) |e| return e;
 
         const from = ctx.open(linked) orelse return "new-editor-tab for linked.md failed";
         if (waitText(&ctx, from, link, "linked.md did not load")) |e| return e;
         if (!ctx.focus(from)) return "could not focus linked.md";
         const win = rigwin.mainWindow(app) orelse return "the window is gone";
-        app.clickHolding(win.id, @floatFromInt(@divTrunc(win.w, 2)), @floatFromInt(@divTrunc(win.h, 2)), 1, "ctrl+a") catch return "clicking failed";
+        // Not where `focus` just clicked: this one is no double click.
+        app.clickHolding(win.id, @floatFromInt(@divTrunc(win.w, 2)), @floatFromInt(@divTrunc(win.h * 2, 5)), 1, "ctrl+a") catch return "clicking failed";
         if (waitText(&ctx, from, "one\ntwo\n", "Ctrl and a click did not follow the link")) |e| return e;
-        if (typed(app, "X")) |e| return e;
+        if (typed(&ctx, "X")) |e| return e;
         if (waitText(&ctx, from, "one\nXtwo\n", "the line in the link was not gone to")) |e| return e;
     }
     return null;

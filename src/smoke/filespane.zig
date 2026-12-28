@@ -66,7 +66,7 @@ const Listing = struct {
 };
 
 const Rows = struct { ok: bool = false, listing: Listing = .{} };
-const Said = struct { ok: bool = false, places: struct { status: []const u8 = "", toast: []const u8 = "" } = .{} };
+const Said = struct { ok: bool = false, places: struct { status: []const u8 = "", toast: []const u8 = "", undos: usize = 0 } = .{} };
 
 pub const FilesPane = struct {
     allocator: std.mem.Allocator,
@@ -82,6 +82,11 @@ pub const FilesPane = struct {
         const n = @min(sock_path.len, self.sock.len);
         @memcpy(self.sock[0..n], sock_path[0..n]);
         return self;
+    }
+
+    /// `ctlsock.acted` for this window.
+    pub fn acted(self: *const FilesPane) void {
+        ctlsock.acted(self.allocator, self.app, std.mem.sliceTo(&self.sock, 0));
     }
 
     /// Wait until the row called `name` is on screen and reads so there.
@@ -109,10 +114,20 @@ pub const FilesPane = struct {
                 } else before = null;
             }
             if (clock.nowMs() >= deadline) break;
-            self.pump(200);
+            self.pump(30);
         }
         self.explain(name);
         return null;
+    }
+
+    /// Wait until a row on screen is called `name`, whether or not its
+    /// column is wide enough to read that.
+    pub fn listed(self: *const FilesPane, name: []const u8, timeout_ms: i64) bool {
+        return self.reaches(name, timeout_ms, struct {
+            fn done(listing: Listing, wanted: []const u8) bool {
+                return listing.find(wanted) != null;
+            }
+        }.done);
     }
 
     /// Wait until no row on screen is called `name`.
@@ -161,7 +176,7 @@ pub const FilesPane = struct {
     /// Wait until the pane shows a folder called `name`, as tab `at` of `of`.
     pub fn folderTabIs(self: *const FilesPane, name: []const u8, at: usize, of: usize, timeout_ms: i64) bool {
         const deadline = clock.nowMs() + patience.wait(timeout_ms);
-        while (true) : (self.pump(200)) {
+        while (true) : (self.pump(25)) {
             const rep = self.report() orelse {
                 if (clock.nowMs() >= deadline) return false;
                 continue;
@@ -187,7 +202,7 @@ pub const FilesPane = struct {
             if (now) |n| if (last) |l| if (n.x == l.x and n.y == l.y) return n;
             last = now;
             if (clock.nowMs() >= deadline) break;
-            self.pump(150);
+            self.pump(30);
         }
         std.debug.print("smoke: the file browser shows no {s} control\n", .{@tagName(which)});
         return null;
@@ -213,7 +228,24 @@ pub const FilesPane = struct {
                 if (std.mem.indexOf(u8, said.status, text) != null or std.mem.indexOf(u8, said.toast, text) != null) return true;
             }
             if (clock.nowMs() >= deadline) return false;
-            self.pump(100);
+            self.pump(30);
+        }
+    }
+
+    /// How many operations the window can take back; null when it does not say.
+    pub fn undos(self: *const FilesPane) ?usize {
+        const rep = self.ask(Said, "browser-places") orelse return null;
+        defer rep.deinit();
+        return rep.value.places.undos;
+    }
+
+    /// Wait until an operation is finished for the window, not only on the
+    /// disk: it can be taken back, which `before` of them could be already.
+    pub fn undoable(self: *const FilesPane, before: ?usize, timeout_ms: i64) bool {
+        const deadline = clock.nowMs() + patience.wait(timeout_ms);
+        while (true) : (self.pump(30)) {
+            if (self.undos()) |now| if (now > before orelse return false) return true;
+            if (clock.nowMs() >= deadline) return false;
         }
     }
 
@@ -225,7 +257,7 @@ pub const FilesPane = struct {
                 if (done(rep.value.listing, wanted)) return true;
             }
             if (clock.nowMs() >= deadline) return false;
-            self.pump(200);
+            self.pump(30);
         }
     }
 

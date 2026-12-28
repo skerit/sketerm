@@ -42,8 +42,12 @@ const Row = struct {
     focused: bool = false,
     private: bool = false,
     load_seq: u32 = 0,
+    loading: bool = false,
 
+    /// Whether it shows `path`, and is done loading it: a page has its title
+    /// before it hears its first key.
     fn at(self: Row, path: []const u8) bool {
+        if (self.loading) return false;
         if (path.len == 0) return self.url.len == 0 or std.mem.eql(u8, self.url, "about:blank");
         return std.mem.endsWith(u8, self.url, path) and std.mem.indexOf(u8, self.title, path) != null;
     }
@@ -86,9 +90,16 @@ pub const Rig = struct {
         while (clock.nowMs() < until) _ = self.app.pumpOnce(50);
     }
 
+    /// Press a key, and give the page or the browser a moment for it: what
+    /// is typed next goes where this one put the keyboard.
     pub fn press(self: *Rig, key: []const u8) void {
-        self.app.pressKey(self.win, key) catch |err| std.debug.print("smoke-e2e web keys: {s}: {s}\n", .{ key, @errorName(err) });
+        self.tap(key);
         self.pump(150);
+    }
+
+    /// The same for a key whose effect is waited for.
+    fn tap(self: *Rig, key: []const u8) void {
+        self.app.pressKey(self.win, key) catch |err| std.debug.print("smoke-e2e web keys: {s}: {s}\n", .{ key, @errorName(err) });
     }
 
     /// Wait until `n` pages are open and the keyboard is in the one at
@@ -102,18 +113,18 @@ pub const Rig = struct {
             };
             if (clock.nowMs() >= deadline) {
                 std.debug.print("smoke-e2e web keys: want {d} pages with the keyboard at '{s}', have:\n", .{ n, path });
-                for (all) |row| std.debug.print("  pane {d} view {d} {s} '{s}' focused={} loads={d}\n", .{ row.pane, row.view, row.url, row.title, row.focused, row.load_seq });
+                for (all) |row| std.debug.print("  pane {d} view {d} {s} '{s}' focused={} loading={} loads={d}\n", .{ row.pane, row.view, row.url, row.title, row.focused, row.loading, row.load_seq });
                 rigwin.savePng(self.app, self.win, FAIL_SHOT);
                 return null;
             }
-            self.pump(150);
+            self.pump(25);
         }
     }
 
     /// Wait until `n` pages are open, wherever the keyboard is.
     fn count(self: *Rig, n: usize) bool {
         const deadline = clock.nowMs() + WAIT_MS;
-        while (self.rows().len != n) : (self.pump(200)) {
+        while (self.rows().len != n) : (self.pump(25)) {
             if (clock.nowMs() >= deadline) return false;
         }
         return true;
@@ -121,7 +132,7 @@ pub const Rig = struct {
 
     fn widthIs(self: *Rig, want: u32) bool {
         const deadline = clock.nowMs() + WAIT_MS;
-        while (clock.nowMs() < deadline) : (self.pump(150)) {
+        while (clock.nowMs() < deadline) : (self.pump(25)) {
             for (self.rows()) |row| if (row.focused and row.width() == want) return true;
         }
         for (self.rows()) |row| std.debug.print("smoke-e2e web keys: want width {d}, have '{s}'\n", .{ want, row.title });
@@ -132,7 +143,7 @@ pub const Rig = struct {
     /// Whether `key` is the last one a page heard.
     fn heard(self: *Rig, key: []const u8) bool {
         const deadline = clock.nowMs() + 5_000;
-        while (clock.nowMs() < deadline) : (self.pump(150)) {
+        while (clock.nowMs() < deadline) : (self.pump(25)) {
             for (self.rows()) |row| {
                 const at = std.mem.indexOf(u8, row.title, "keys ") orelse continue;
                 if (std.mem.startsWith(u8, row.title[at + 5 ..], key)) return true;
@@ -144,21 +155,21 @@ pub const Rig = struct {
     /// The page is small again before the window has painted itself so.
     fn windowIs(self: *Rig, want: i32) bool {
         const deadline = clock.nowMs() + WAIT_MS;
-        while (clock.nowMs() < deadline) : (self.pump(100)) {
+        while (clock.nowMs() < deadline) : (self.pump(25)) {
             if (self.app.winById(self.win)) |w| if (w.w == want) return true;
         }
         return false;
     }
 
     fn after(self: *Rig, key: []const u8, n: usize, path: []const u8) ?Row {
-        self.press(key);
+        self.tap(key);
         return self.wait(n, path, 0);
     }
 
     /// Press a key that loads the page at `path` again, among `n` pages.
     fn reloads(self: *Rig, key: []const u8, n: usize, path: []const u8) bool {
         const before = self.wait(n, path, 0) orelse return false;
-        self.press(key);
+        self.tap(key);
         return self.wait(n, path, before.load_seq + 1) != null;
     }
 
@@ -176,7 +187,7 @@ pub const Rig = struct {
         };
         const deadline = clock.nowMs() + WAIT_MS;
         while (clock.nowMs() < deadline) {
-            self.pump(150);
+            self.pump(25);
             // A tooltip is a popup too, and never this tall.
             for (self.app.windows.items) |popup| if (popup.popup and popup.frames > 0 and popup.h > 200) return true;
         }
@@ -209,15 +220,23 @@ pub const Rig = struct {
         return null;
     }
 
-    /// Wait until the page begins where it does with the window's row of
-    /// tabs above it, or without; `bare` is where it does without.
+    /// `pageTop` once the page is painted, and the window is done with it.
+    fn painted(self: *Rig) ?usize {
+        const deadline = clock.nowMs() + WAIT_MS;
+        while (self.pageTop() == null) : (self.pump(25)) if (clock.nowMs() >= deadline) return null;
+        _ = self.app.waitVisualSettle(self.win, 120, 5_000, 0.1, null);
+        return self.pageTop();
+    }
+
+    /// Wait until the page begins where it does with a bar more above it (the
+    /// window's row of tabs, the search), or without; `bare` is where it does without.
     fn rowShown(self: *Rig, bare: usize, want: bool) bool {
         const deadline = clock.nowMs() + WAIT_MS;
-        while (clock.nowMs() < deadline) : (self.pump(150)) {
+        while (clock.nowMs() < deadline) : (self.pump(25)) {
             const top = self.pageTop() orelse continue;
             if (if (want) top > bare + 15 else top == bare) return true;
         }
-        std.debug.print("smoke-e2e web keys: the page begins at {?d}, and at {d} without a row of tabs\n", .{ self.pageTop(), bare });
+        std.debug.print("smoke-e2e web keys: the page begins at {?d}, and at {d} without a bar more\n", .{ self.pageTop(), bare });
         rigwin.savePng(self.app, self.win, FAIL_SHOT);
         return false;
     }
@@ -228,17 +247,34 @@ pub const Rig = struct {
     fn plus(self: *Rig, n: usize) ?Row {
         const win = self.app.winById(self.win) orelse return null;
         const shadow = @max(@divTrunc(win.w - win.geo_w, 2), 0);
-        var y = @divTrunc(win.h, 2);
+        const x: usize = @intCast(shadow + 120);
+        var y: usize = lowestMark(win, x) orelse return null;
         while (y > 60 and self.rows().len < n) : (y -= 10) {
-            self.app.clickEx(self.win, @floatFromInt(shadow + 120), @floatFromInt(y), 1, 100, 1) catch return null;
-            self.pump(400);
+            self.app.clickEx(self.win, @floatFromInt(x), @floatFromInt(y), 1, 100, 1) catch return null;
+            const came = clock.nowMs() + 400;
+            while (self.rows().len < n and clock.nowMs() < came) self.pump(25);
         }
         return self.wait(n, "", 0);
     }
 
+    /// The lowest line of the window, above its bottom edge, that is not
+    /// one colour around `x`.
+    fn lowestMark(win: *const appdrive.Window, x: usize) ?usize {
+        const width: usize = @intCast(win.w);
+        const px = win.pixels.items;
+        var y: usize = @intCast(@max(win.h - 40, 0));
+        while (y > 60) : (y -= 1) {
+            const row = (y * width + x - 100) * 4;
+            if (row + 200 * 4 > px.len) return null;
+            for (1..200) |i| for (0..3) |k| {
+                if (@max(px[row + i * 4 + k], px[row + k]) - @min(px[row + i * 4 + k], px[row + k]) > 40) return y;
+            };
+        }
+        return null;
+    }
+
     fn action(self: *Rig, comptime name: []const u8) void {
         _ = ctlsock.roundtrip(self.arena.allocator(), self.app, self.sock, "{\"cmd\":\"action\",\"data\":\"" ++ name ++ "\"}\n");
-        self.pump(150);
     }
 
     /// Middle-click the link of the page at `path`, and wait for it to
@@ -247,7 +283,7 @@ pub const Rig = struct {
         self.click(40, 2);
         _ = self.wait(n, path, 0) orelse return null;
         const deadline = clock.nowMs() + WAIT_MS;
-        while (clock.nowMs() < deadline) : (self.pump(150)) {
+        while (clock.nowMs() < deadline) : (self.pump(25)) {
             for (self.rows()) |row| if (row.at("/link")) return row;
         }
         return null;
@@ -276,12 +312,13 @@ pub const Rig = struct {
     fn go(self: *Rig, n: usize, port: u16, path: []const u8) ?Row {
         var buf: [64]u8 = undefined;
         const url = std.fmt.bufPrint(&buf, "http://127.0.0.1:{d}{s}", .{ port, path }) catch return null;
-        return self.typed(n, url, path);
+        return self.typed(n, url, path, 50);
     }
 
-    fn typed(self: *Rig, n: usize, address: []const u8, path: []const u8) ?Row {
+    fn typed(self: *Rig, n: usize, address: []const u8, path: []const u8, wait_ms: i64) ?Row {
         self.app.typeText(self.win, address) catch return null;
-        self.pump(400);
+        ctlsock.acted(self.arena.allocator(), self.app, self.sock);
+        self.pump(wait_ms);
         return self.after("Enter", n, path);
     }
 };
@@ -291,6 +328,7 @@ pub fn ownWindow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, soc
     var rig: Rig = .{ .arena = .init(allocator), .app = app, .sock = sock, .win = win };
     defer rig.arena.deinit();
     const first = rig.wait(1, "/one", 1) orelse return "the page of the browser window never had the keyboard";
+    const bare = rig.painted() orelse return "the browser window never painted its page";
 
     for ([_][]const u8{ "F5", "ctrl+r", "ctrl+shift+r", "ctrl+F5" }) |key| {
         if (rig.reloads(key, 1, "/one")) continue;
@@ -307,16 +345,18 @@ pub fn ownWindow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, soc
     // does not want, takes what is typed next.
     rig.press("ctrl+h");
     if (!rig.heard("h")) return "the page's own Ctrl+H did not reach it";
-    rig.press("ctrl+f");
-    rig.pump(700);
-    rig.press("z");
-    rig.pump(700);
+    rig.tap("ctrl+f");
+    if (!rig.rowShown(bare, true)) return "Ctrl+F showed no search bar above the page";
+    ctlsock.acted(rig.arena.allocator(), app, sock);
+    rig.tap("z");
+    rig.tap("Escape");
+    if (!rig.rowShown(bare, false)) return "Escape did not take the search bar away";
+    // The page had the keyboard back for as long as a key takes to get to it.
+    rig.pump(300);
     if (!rig.heard("h")) return "what was typed after Ctrl+F went to the page";
-    rig.press("Escape");
 
     // Full screen, first the page's and then the browser's: the page is as
     // wide as the screen, and a second one right after the first ends too.
-    const bare = rig.pageTop() orelse return "the browser window never painted its page";
     const screen = 1920;
     // A driver attached to a display was not told how large it is.
     app.output_width = screen;
@@ -360,7 +400,6 @@ pub fn ownWindow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, soc
 
     // With the tree sidebar, a tab is a page of the one browser.
     rig.press(sidebar_key);
-    rig.pump(500);
     const blank = rig.after("ctrl+t", 2, "") orelse return "Ctrl+T beside the sidebar opened no page";
     if (blank.pane != two.pane) return "Ctrl+T beside the sidebar opened a window tab instead of a page";
     _ = rig.go(2, port, "/three") orelse return "the page beside the sidebar did not load";
@@ -397,11 +436,12 @@ pub fn ownWindow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, soc
         var buf: [64]u8 = undefined;
         const address = std.fmt.bufPrint(&buf, "rigkeys.localhost:{d}{s}", .{ port, path }) catch return "web-keys address";
         rig.press("ctrl+l");
-        const row = rig.typed(2, address, path) orelse return "a named address did not load";
+        const row = rig.typed(2, address, path, 50) orelse return "a named address did not load";
         if (std.mem.indexOf(u8, row.url, "rigkeys") == null) return "a named address went to another page";
     }
     rig.press("ctrl+l");
-    const filled = rig.typed(2, "rigk", "/") orelse return "the start of a known address did not go there";
+    // The rest of the name comes from the history, which is asked for it.
+    const filled = rig.typed(2, "rigk", "/", 400) orelse return "the start of a known address did not go there";
     if (!std.mem.startsWith(u8, filled.url, "http://rigkeys.localhost:")) return "the start of a known address went elsewhere";
 
     rig.press("ctrl+n");
@@ -417,15 +457,13 @@ pub fn treeWindow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, so
     var rig: Rig = .{ .arena = .init(allocator), .app = app, .sock = sock, .win = win };
     defer rig.arena.deinit();
     const one = rig.wait(1, "/one", 1) orelse return "the page of the browser window never had the keyboard";
-    rig.pump(500);
-    const bare = rig.pageTop() orelse return "the browser window never painted its page";
+    const bare = rig.painted() orelse return "the browser window never painted its page";
     rig.action("toggle_tab_bar");
     if (!rig.rowShown(bare, true)) return "toggle_tab_bar did not show the row of the only tab: is it there already?";
     rig.action("toggle_tab_bar");
     if (!rig.rowShown(bare, false)) return "a second toggle_tab_bar did not hide the row again";
 
     rig.press(sidebar_key);
-    rig.pump(500);
     const link = rig.openBehind(2, "/one") orelse return "a middle click on a link did not open it behind the page";
     if (link.pane != one.pane or link.parent != one.view) return "a link's page is not the child of the page it is on";
     _ = rig.after("ctrl+Tab", 2, "/link") orelse return "Ctrl+Tab did not go to the link's page";
@@ -491,7 +529,7 @@ pub fn sessionReturned(allocator: std.mem.Allocator, app: *appdrive.App, sock: [
     if (!rig.count(3)) return "the last session did not come back with its three tabs";
     // The window with pages in it has the front page's name.
     const deadline = clock.nowMs() + WAIT_MS;
-    while (rig.win == 0) : (rig.pump(200)) {
+    while (rig.win == 0) : (rig.pump(25)) {
         for (app.windows.items) |w| if (!w.popup) if (w.title) |title| {
             if (std.mem.indexOf(u8, title, "keys /one") != null) rig.win = w.id;
         };
@@ -516,7 +554,7 @@ pub fn sessionReturned(allocator: std.mem.Allocator, app: *appdrive.App, sock: [
 fn waitWidth(rig: *Rig, plain: u32, key: []const u8, want: enum { narrower, same }) bool {
     rig.press(key);
     const deadline = clock.nowMs() + WAIT_MS;
-    while (clock.nowMs() < deadline) : (rig.pump(150)) {
+    while (clock.nowMs() < deadline) : (rig.pump(25)) {
         for (rig.rows()) |row| {
             const width = row.width() orelse continue;
             if (if (want == .same) width == plain else width < plain) return true;
@@ -536,7 +574,7 @@ pub fn terminalWindow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32
     const deadline = clock.nowMs() + WAIT_MS;
     while (std.mem.indexOfScalar(u32, rig.panes(), pane) != null) {
         if (clock.nowMs() >= deadline) return "Ctrl+W on a web tab's only page left its shell behind";
-        rig.pump(200);
+        rig.pump(25);
     }
     if (rig.panes().len != panes - 1) return "Ctrl+W on a web tab closed more than that tab";
     return null;
