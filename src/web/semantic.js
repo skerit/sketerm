@@ -36,6 +36,9 @@
   var parseJson = JSON.parse;
   var ownDescriptor = Object.getOwnPropertyDescriptor;
   var applyFn = Reflect.apply;
+  // A page may call something of its own `performance`, or stop its clock.
+  var perf = window.performance, entriesByName = perf && perf.getEntriesByName;
+  var clockNow = Date.now, later = setTimeout;
   // The event accessors the error hooks read. Read through a patched
   // prototype getter, every page error would call page code from here.
   function getterOf(C, key) {
@@ -808,10 +811,17 @@
   // The engine throws away the clicks of a document that has painted nothing
   // yet, and tells nobody. One that never paints is waited for once.
   var paintDue = true;
+  function hasPainted() {
+    try {
+      return applyFn(entriesByName, perf, ["first-paint"]).length !== 0;
+    } catch (e) {
+      return true;
+    }
+  }
   function whenPainted(then) {
-    var until = Date.now() + 1000;
+    var until = clockNow() + 1000;
     function look() {
-      if (paintDue && performance.getEntriesByName("first-paint").length === 0 && Date.now() < until) return setTimeout(look, 10);
+      if (paintDue && !hasPainted() && clockNow() < until) return later(look, 10);
       paintDue = false;
       then();
     }

@@ -334,6 +334,17 @@ const form_page =
     "document.getElementById('lbl').textContent='after'\">Go</button></form>" ++
     "<p id=lbl>before</p><p id=long>" ++ long_text ++ "</p></body></html>";
 
+/// Stage 10a: pages that name something of their own like what the page script
+/// asks for the first paint, or that stopped the clock.
+const spoiled_pages = [_][]const u8{
+    spoiledPage("var performance=[1,2,3]"),
+    spoiledPage("performance.getEntriesByName=function(){return null}"),
+    spoiledPage("setTimeout=function(){return 0};Date.now=function(){return 0}"),
+};
+fn spoiledPage(comptime script: []const u8) []const u8 {
+    return "data:text/html,<script>" ++ script ++ "</script><button onclick=\"document.title='clicked:trusted='+event.isTrusted\">Go</button>";
+}
+
 /// Stage 10b: a horizontally scrolled table whose last column is
 /// `position:sticky; right:0` (an "Actions" column), plus a button far
 /// below the fold. The sticky button sits at the wrapper's right edge,
@@ -11279,10 +11290,10 @@ fn runSemanticStages(cl: *Client) void {
 
     // ── Stage 10a: a click as soon as the page has loaded ──────────
     // The engine drops the clicks of a page that has painted nothing yet.
-    for (0..10) |_| {
+    for (0..10 + spoiled_pages.len) |i| {
         const load = cl.load_seq;
         cl.resetTitle();
-        cl.send(proto.Navigate{ .view = view_id, .url = form_page });
+        cl.send(proto.Navigate{ .view = view_id, .url = if (i < 10) form_page else spoiled_pages[i - 10] });
         if (!cl.waitSeq(&cl.load_seq, load, 20_000)) fail("stage 10a early click: the page never loaded");
         cl.resetSem();
         cl.snapshot(1, 1);
@@ -11290,7 +11301,10 @@ fn runSemanticStages(cl: *Client) void {
         const seq = cl.act_seq;
         const id = cl.idOfLine("button \"Go\"") orelse fail("stage 10a early click: no id on the button line");
         cl.send(proto.SemAction{ .view = view_id, .id = id, .action = @intFromEnum(proto.SemAct.click), .arg = "" });
-        if (!cl.waitSeq(&cl.act_seq, seq, 20_000) or cl.act_ok != 1) fail("stage 10a early click: the act failed");
+        if (!cl.waitSeq(&cl.act_seq, seq, 20_000) or cl.act_ok != 1) {
+            if (i >= 10) std.debug.print("smoke-web: the page was {s}\n", .{spoiled_pages[i - 10]});
+            fail("stage 10a early click: the act failed");
+        }
         if (!cl.waitTitle("clicked:trusted=true", 10_000)) fail("stage 10a early click: it was answered ok and never reached the page");
     }
     pass("stage 10a a click as soon as the page has loaded");
