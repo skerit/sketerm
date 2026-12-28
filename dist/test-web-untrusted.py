@@ -2654,6 +2654,7 @@ Use dist/test-web-untrusted.c for native socket/address/loader assertions.""")
     parser.add_argument("--dns-hint-host", help="Optional instrumented wildcard DNS suffix")
     parser.add_argument("--dns-log", type=Path, help="Append-only query log for the optional DNS control")
     parser.add_argument("--test", action="append", help="Run named unittest method(s); default runs all")
+    parser.add_argument("--in-place", action="store_true", help="Run the given executables themselves, not copies (dist/round.py: nothing is rebuilt meanwhile)")
     parser.add_argument("--rig-only", action="store_true", help="Run fixture, PID identity and RPC quarantine tests without a browser")
     OPTIONS = parser.parse_args()
     if sys.platform != "linux" or not Path("/proc/self/stat").exists():
@@ -2689,7 +2690,9 @@ Use dist/test-web-untrusted.c for native socket/address/loader assertions.""")
     with tempfile.TemporaryDirectory(prefix="wp-", dir="/tmp") as temporary:
         pinned_binary = Path(temporary) / binary.name
         pinned_helper = Path(temporary) / "sketerm-webengine"
-        for source, target in ((binary, pinned_binary), (OPTIONS.helper, pinned_helper)):
+        if OPTIONS.in_place:
+            pinned_binary, pinned_helper = binary, OPTIONS.helper
+        for source, target in () if OPTIONS.in_place else ((binary, pinned_binary), (OPTIONS.helper, pinned_helper)):
             shutil.copy2(source, target)
             print("Pinned executable: %s sha256=%s" % (source, hashlib.sha256(target.read_bytes()).hexdigest()), flush=True)
         OPTIONS.command = [str(pinned_binary)] + command_args

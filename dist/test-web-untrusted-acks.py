@@ -288,16 +288,20 @@ reduce:matchMedia('(prefers-reduced-motion: reduce)').matches};</script>
     def test_policy_replacement_oom(self):
         self.policy_failure("oom", True)
 
-    def test_policy_drop_ack(self):
-        for replacement in (False, True):
-            self.policy_failure("drop", replacement)
+    def test_policy_initial_drop_ack(self):
+        self.policy_failure("drop", False)
 
-    def test_policy_stale_ack(self):
-        for replacement in (False, True):
-            self.policy_failure("stale", replacement)
+    def test_policy_replacement_drop_ack(self):
+        self.policy_failure("drop", True)
 
-    def media_failure(self, mode):
-        for untrusted in (False, True):
+    def test_policy_initial_stale_ack(self):
+        self.policy_failure("stale", False)
+
+    def test_policy_replacement_stale_ack(self):
+        self.policy_failure("stale", True)
+
+    def media_failure(self, mode, *untrusted_modes):
+        for untrusted in untrusted_modes:
             for replacement in (False, True):
                 with self.subTest(fault=mode, replacement=replacement, untrusted=untrusted):
                     mcp = self.fault_mcp(dict(SKETERM_WEB_FAULT_MEDIA_APPLY="3", SKETERM_WEB_FAULT_MEDIA_ACK=mode))
@@ -364,10 +368,16 @@ reduce:matchMedia('(prefers-reduced-motion: reduce)').matches};</script>
                     mcp.tool("web_close", pane=survivor)
 
     def test_media_native_reject(self):
-        self.media_failure("reject")
+        self.media_failure("reject", False)
+
+    def test_media_native_reject_untrusted(self):
+        self.media_failure("reject", True)
 
     def test_media_native_drop(self):
-        self.media_failure("drop")
+        self.media_failure("drop", False)
+
+    def test_media_native_drop_untrusted(self):
+        self.media_failure("drop", True)
 
 
 def main():
@@ -376,6 +386,7 @@ def main():
     parser.add_argument("--helper", type=Path, help="Fresh helper (default SKETERM_WEB_BIN or built sibling)")
     parser.add_argument("--timeout", type=float, default=60)
     parser.add_argument("--observe", type=float, default=3)
+    parser.add_argument("--in-place", action="store_true", help="Run the given executables themselves, not copies")
     parser.add_argument("--test", action="append", help="Select only methods defined by this ACK runner")
     options = parser.parse_args()
     if sys.platform != "linux" or not hasattr(os, "pidfd_open") or not hasattr(rig.signal, "pidfd_send_signal"):
@@ -398,7 +409,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="wa-", dir="/tmp") as temporary:
         root = Path(temporary)
         pinned_mcp, pinned_helper = root / "sketerm-mcp", root / "sketerm-webengine"
-        for source, target in ((binary, pinned_mcp), (helper, pinned_helper)):
+        if options.in_place:
+            pinned_mcp, pinned_helper = binary, helper
+        for source, target in () if options.in_place else ((binary, pinned_mcp), (helper, pinned_helper)):
             shutil.copy2(source, target)
             print("Pinned %s: bytes=%d sha256=%s" % (source, target.stat().st_size,
                                                     hashlib.sha256(target.read_bytes()).hexdigest()), flush=True)

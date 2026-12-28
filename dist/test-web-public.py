@@ -329,6 +329,7 @@ def parser():
     p.add_argument("--helper", type=Path, help="sketerm-webengine (default: the one in --bin-dir)")
     p.add_argument("--far-mux", type=Path, help="another sketerm-mux for the via host, an older one to see it refused")
     p.add_argument("--timeout", type=float, default=90)
+    p.add_argument("--in-place", action="store_true", help="run the programs themselves, not copies (nothing is built meanwhile)")
     p.add_argument("--test", action="append", help="run only this test")
     return p
 
@@ -876,7 +877,7 @@ def main():
         pins.mkdir()
         for name, source in (("sketerm-mcp", options.bin_dir / "sketerm-mcp"), ("sketerm-mux", options.bin_dir / "sketerm-mux"),
                              ("sketerm-webengine", options.helper or options.bin_dir / "sketerm-webengine")):
-            shutil.copy2(source.resolve(), pins / name)
+            (os.symlink if options.in_place else shutil.copy2)(source.resolve(), pins / name)
         args = ["--bin-dir", str(pins), "--helper", str(pins / "sketerm-webengine"), "--timeout", str(options.timeout)]
         if options.far_mux:
             args += ["--far-mux", shutil.copy2(options.far_mux.resolve(), pins / "far-mux")]
