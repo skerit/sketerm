@@ -40,6 +40,7 @@ const LOOK_MS: i64 = 5_000;
 const RECORD_MS: i64 = 60_000;
 /// How long an answer over a session's connection is waited for.
 const REPLY_MS: i64 = 6_000;
+/// The longest pause after a session's connection answered for itself only.
 const RELAY_AGAIN_MS: i64 = 5 * 60_000;
 /// The wait for an answer on a worker's connection.
 const OP_MS: i64 = 10_000;
@@ -58,9 +59,10 @@ const Host = struct {
     failed: bool = false,
     /// A worker is asking it.
     busy: bool = false,
-    /// Not before this are its sessions' connections asked for the whole
-    /// computer: the last one asked listed only itself.
-    relay_after_ms: i64 = 0,
+    /// When its sessions' connections may be asked for the whole computer
+    /// again, after one that listed only itself: a daemon that is busy for a
+    /// moment is asked again soon, one that is too old seldom.
+    relay: Backoff = .{ .min_ms = LOOK_MS, .max_ms = RELAY_AGAIN_MS },
     /// The session whose connection carries the request that is out.
     asked: ?struct { on: terminal_mod.DrainHandle, seen: u32, since_ms: i64 } = null,
     /// When it last answered or failed to.
@@ -388,7 +390,8 @@ fn untilNext(w: *Watch, now: i64) i64 {
     for (w.hosts.items) |h| {
         // An answer over a session's connection has no signal of its own.
         if (h.asked != null) return 150;
-        if (!h.busy) wait = @min(wait, @max(h.next_ms, h.retry.retry_at_ms, dialDue(w, h)) - now);
+        const ways = if (h.relay.due(now)) dialDue(w, h) else @min(dialDue(w, h), h.relay.retry_at_ms);
+        if (!h.busy) wait = @min(wait, @max(h.next_ms, h.retry.retry_at_ms, ways) - now);
     }
     if (wantsPeers(w)) wait = @min(wait, w.peers_next_ms - now);
     return std.math.clamp(wait, 150, RECORD_MS);
@@ -478,7 +481,7 @@ fn dialDue(w: *Watch, h: *const Host) i64 {
 
 fn ask(w: *Watch, h: *Host, now: i64) void {
     if (h.busy or h.asked != null or now < h.next_ms or !h.retry.due(now)) return;
-    if (now >= h.relay_after_ms) if (liveTerminal(w, h.spec)) |term| {
+    if (h.relay.due(now)) if (liveTerminal(w, h.spec)) |term| {
         const seen = term.remote.?.host_list_seq;
         // One that is out already, for whoever asked, answers this too.
         _ = term.requestHostList();
@@ -536,12 +539,13 @@ fn collect(w: *Watch, h: *Host, now: i64) void {
     h.asked = null;
     const listing = parse(w.gpa, reply.payload) orelse return silent(w, h, now);
     if (std.mem.eql(u8, listing.value.scope, "host")) {
+        h.relay.reset();
         answered(w, h, listing, now);
     } else {
         // The session's worker is of an older build, or its broker did not
         // answer it in time: it listed itself.
         listing.deinit();
-        h.relay_after_ms = now + RELAY_AGAIN_MS;
+        _ = h.relay.fail(now);
     }
 }
 
