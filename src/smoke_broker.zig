@@ -19,6 +19,7 @@ const Daemon = @import("mux/daemon.zig").Daemon;
 const muxrig = @import("smoke/muxrig.zig");
 const wire = @import("mux/wire.zig");
 const patience = @import("smoke/patience.zig");
+const rigparts = @import("smoke/parts.zig");
 
 const RIG = "smoke-broker";
 
@@ -174,52 +175,14 @@ fn crashRecorded(pid: c.pid_t, who: []const u8) void {
 }
 var record_buf: [1 << 20]u8 = undefined;
 
-pub fn main(init: std.process.Init.Minimal) u8 {
-    // This binary HOSTS a daemon (forked broker + its workers), so a
-    // display session's keeper is /proc/self/exe --keep = us. Answer it,
-    // or the keeper would re-run the whole smoke.
-    if (@import("mux/keep.zig").wanted(init.args.vector)) return @import("mux/keep.zig").serve();
-    // The built sketerm-mux binary (argv[1], from build.zig) — the
-    // ticket stage's listener/bridge children need a real mux binary.
-    if (init.args.vector.len > 1)
-        _ = c.setenv("SKETERM_MUX_BIN", init.args.vector[1], 1);
-    // The built sketerm-mcp (argv[2], from build.zig): the peer stage's
-    // servers.
-    const mcp_bin: [*:0]const u8 = if (init.args.vector.len > 2) init.args.vector[2] else fail("argv[2] must name the sketerm-mcp binary (zig build smoke-broker passes it)");
-    // The forked broker below is a real process with no exec and no
-    // PDEATHSIG; `fail` exits past every kill. The fence is what retires
-    // it (and its workers) when this harness is gone, by any exit path.
-    if (!lifetime.arm()) fail("lifetime fence");
-    var gpa_state: std.heap.DebugAllocator(.{}) = .{};
-    defer _ = gpa_state.deinit();
-    const allocator = gpa_state.allocator();
-
-    // Linux-equivalent paths (no macOS winstream auto-gate diverting Wayland).
-    _ = c.setenv("SKETERM_WINSTREAM", "off", 1);
-
-    var path_buf: [128]u8 = undefined;
-    const sock_path = std.fmt.bufPrint(&path_buf, "/tmp/sketerm-broker-smoke-{d}/mux.sock", .{c.getpid()}) catch unreachable;
-
-    // The peer stage's broker settings (mail TTL, state home) are read
-    // when the broker starts.
-    @import("smoke_peers.zig").prepare();
-
-    // A real broker process that forks one worker per session (or, under
-    // SKETERM_SMOKE_BROKER_BIN, an exec'd daemon binary such as the
-    // static-musl build). Its exit status at the end carries the
-    // daemon-side leak verdict and any worker failure.
-    const bpid = muxrig.forkBroker(RIG, sock_path);
+/// Sessions of one broker: their workers, how they end, and what is told of it.
+fn base(allocator: std.mem.Allocator, sock_path: []const u8, bpid: c.pid_t) void {
     {
         var initial = listSessions(allocator, sock_path);
         defer initial.deinit();
         if (initial.value.daemon_pid != bpid) fail("list: daemon_pid is not the broker PID");
     }
     std.debug.print("smoke-broker: daemon PID metadata ok\n", .{});
-
-    // ── broker restart: workers survive a handover and a SIGKILL and are
-    // adopted by the next broker. Forks brokers of its own, so it runs
-    // before any stage below can have started a thread. ──
-    @import("smoke_handover.zig").run(allocator);
 
     @import("smoke_spawn_limits.zig").runRejected(allocator, sock_path);
     if (firstChildOf(bpid) > 0) fail("spawn limits: rejected request forked a worker");
@@ -348,47 +311,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     attachAndEcho(allocator, sock_path, survivor, "SURVIVOR-OK-7");
     std.debug.print("smoke-broker: crash isolation (SIGSEGV worker) ok, with a record\n", .{});
 
-    // ── mcp backlog gap + live-mirror resync THROUGH THE BROKER ──
-    // The attach kind must survive the 'A' worker handoff or the
-    // whole mcp streaming policy silently never engages (the
-    // stale-screenshot bug reproduced only in broker mode).
-    @import("smoke_backlog.zig").run(allocator, sock_path);
-    std.debug.print("smoke-broker: mcp backlog gap + resync via worker ok\n", .{});
-
-    // ── client input past a sleeping child THROUGH THE BROKER: the
-    // worker's poll loop owns the PTY write queue there. ──
-    @import("smoke_input_backlog.zig").run(allocator, sock_path);
-    std.debug.print("smoke-broker: input backlog drained in order via worker ok\n", .{});
-    @import("smoke_input_backlog.zig").runUnderFlood(allocator, sock_path);
-    std.debug.print("smoke-broker: input reached a flooding child via worker ok\n", .{});
-
-    // ── external display sessions + the controller lease THROUGH THE
-    // BROKER. The hub paths ride the worker's 'Y' datagram and the
-    // lease intent rides the 'A' handoff; either omitted and this is
-    // silently broken while a unit test of either half passes. ──
-    @import("smoke_display.zig").run(allocator, sock_path);
-    // Host-clipboard paste into real wl-clipboard apps: the paste_request
-    // ask rides the 'A' handoff's paste byte to the worker.
-    @import("smoke_paste.zig").run(allocator, sock_path);
-    std.debug.print("smoke-broker: display sessions + controller lease via worker ok\n", .{});
-
-    // ── correlated native-panel relay THROUGH THE BROKER. Both
-    // panel_only and panel_rpc ride the append-only 'A' fd handoff. ──
-    @import("smoke_panel_relay.zig").run(allocator, sock_path);
-    std.debug.print("smoke-broker: panel relay + panel-only attach via worker ok\n", .{});
-
-    // ── UDP connection tickets THROUGH THE BROKER: an attached
-    // client's mint is served by the WORKER, whose Daemon has an
-    // empty sock_path and must aim the listener via `broker_sock` —
-    // omitted, and the worker-side unit tests stay green while the real
-    // GUI path fails. ──
-    @import("smoke_ticket.zig").run(allocator, sock_path);
-    std.debug.print("smoke-broker: udp connection tickets via worker ok\n", .{});
-
     // ── post-mortem delivery: a worker whose session died must NOT exit
     //    before a backlogged, non-reading MCP client has been sent the
     //    final log push + `.exit`. 2MB of output far exceeds the socket
-    //    buffer, and the client sleeps past the old 8x50ms final flush —
+    //    buffer, and the client reads only past the old 8x50ms final flush —
     //    only the bounded worker linger gets the tail across. ──
     {
         var conn = muxrig.connect(RIG, allocator, sock_path, "pm");
@@ -400,8 +326,12 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             .cols = @as(u16, 80),
         }, .ok, "pm");
         muxrig.tell(RIG, &conn, .attach, .{ .name = "pm", .kind = "mcp" }, .snapshot, "pm");
-        // Do not read anything: the backlog piles up worker-side.
-        _ = c.usleep(2_500_000);
+        // Do not read anything: the backlog piles up worker-side, past
+        // the end of the program.
+        const until = clock.nowMs() + patience.wait(5_000);
+        while (sessionState(sock_path, allocator, "pm") == .live) : (_ = c.usleep(20_000))
+            if (clock.nowMs() > until) fail("pm: the end of the program was never listed");
+        _ = c.usleep(800_000);
         var got_log = false;
         var got_exit = false;
         var exit_status: i32 = 0;
@@ -429,19 +359,49 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (exit_status != 7) fail("pm: wrong exit status");
     }
     std.debug.print("smoke-broker: post-mortem log outlives worker teardown ok\n", .{});
+}
 
-    // ── quit_idle vs a session spawned in the upgrade window (the
-    //    broker answers from its worker table, so the race lives here).
-    //    The survivor has proved its point; retire it so the stage
-    //    starts from an idle broker. ──
-    muxrig.once(RIG, allocator, sock_path, .kill, .{ .name = survivor }, .ok, "survivor");
-    @import("smoke_quit_idle.zig").run(allocator, sock_path);
+const PARTS = @import("smoke/partlist.zig").Of("broker", enum { base, handover }, &.{
+    .{ "BASE", .base },
+    .{ "HANDOVER", .handover },
+});
+pub const SUITE = PARTS.suite;
 
-    // Peer messaging between real MCP servers (shared stage, also run by
-    // smoke-mux).
-    @import("smoke_peers.zig").run(allocator, sock_path, mcp_bin);
-    // Peer federation: two more isolated daemons, a hub and a member.
-    @import("smoke_peers.zig").runFederation(allocator, mcp_bin);
+pub fn main(init: std.process.Init.Minimal) u8 {
+    // This binary HOSTS a daemon (forked broker + its workers), so a
+    // display session's keeper is /proc/self/exe --keep = us. Answer it,
+    // or the keeper would re-run the whole smoke.
+    if (@import("mux/keep.zig").wanted(init.args.vector)) return @import("mux/keep.zig").serve();
+    if (rigparts.wanted(SUITE)) return rigparts.run(SUITE, init.args.vector);
+    const part = PARTS.mine() orelse fail("no part of that name");
+    // The forked broker below is a real process with no exec and no
+    // PDEATHSIG; `fail` exits past every kill. The fence is what retires
+    // it (and its workers) when this harness is gone, by any exit path.
+    if (!lifetime.arm()) fail("lifetime fence");
+    var gpa_state: std.heap.DebugAllocator(.{}) = .{};
+    defer _ = gpa_state.deinit();
+    const allocator = gpa_state.allocator();
+
+    // Linux-equivalent paths (no macOS winstream auto-gate diverting Wayland).
+    _ = c.setenv("SKETERM_WINSTREAM", "off", 1);
+
+    // Broker restart: workers survive a handover and a SIGKILL and are
+    // adopted by the next broker. Forks brokers of its own.
+    if (part == .handover) {
+        @import("smoke_handover.zig").run(allocator);
+        std.debug.print("smoke-broker: PASS\n", .{});
+        return 0;
+    }
+
+    var path_buf: [128]u8 = undefined;
+    const sock_path = std.fmt.bufPrint(&path_buf, "/tmp/sketerm-broker-smoke-{d}/mux.sock", .{c.getpid()}) catch unreachable;
+
+    // A real broker process that forks one worker per session (or, under
+    // SKETERM_SMOKE_BROKER_BIN, an exec'd daemon binary such as the
+    // static-musl build). Its exit status at the end carries the
+    // daemon-side leak verdict and any worker failure.
+    const bpid = muxrig.forkBroker(RIG, sock_path);
+    base(allocator, sock_path, bpid);
 
     // ── clean shutdown ──
     //
@@ -455,7 +415,6 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     muxrig.shutdown(RIG, allocator, sock_path);
     muxrig.waitBroker(RIG, bpid, 10_000);
     muxrig.tidy(RIG, std.fs.path.dirname(sock_path).?);
-    @import("smoke_peers.zig").tidy("smoke-broker");
 
     std.debug.print("smoke-broker: PASS\n", .{});
     return 0;

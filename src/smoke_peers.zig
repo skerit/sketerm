@@ -1,4 +1,4 @@
-//! Peer messaging stage, shared by smoke-mux and smoke-broker: real
+//! Peer messaging stage of smoke-mux: real
 //! `sketerm-mcp` servers message each other through the rig's broker.
 //!
 //! The servers reach the broker the way they reach the per-user daemon
@@ -10,7 +10,7 @@
 //! isolated so a developer's `peer_hub` never makes a rig broker dial)
 //! when it starts.
 //!
-//! `runFederation` is the phase 2 stage: two more isolated daemons, exec'd
+//! `runFederation` is the phase 2 stage: isolated daemons, exec'd
 //! from the built sketerm-mux, one the hub, linked through a fake ssh; it
 //! ends with a bare local connection acting as a hub's link.
 
@@ -314,15 +314,28 @@ fn expectRefused(m: *Mcp, arena: std.mem.Allocator, to: []const u8, text: []cons
 
 fn items(m: *Mcp, arena: std.mem.Allocator, comptime what: []const u8) []std.json.Value {
     const r = call(m, arena, "peer_read", "{}", what);
-    return (r.get("items") orelse fail(what ++ ": peer_read has no items")).array.items;
+    var out: std.ArrayList(std.json.Value) = .empty;
+    for ((r.get("items") orelse fail(what ++ ": peer_read has no items")).array.items) |it| {
+        for (left_unread) |id| {
+            if (std.mem.eql(u8, str(it.object, "id", what), id)) break;
+        } else out.append(arena, it) catch fail("oom");
+    }
+    return out.items;
 }
+
+/// Messages nobody will read here, one to erin and one to gina: their sender hears that at some moment of a
+/// later stage.
+var left_unread: [2][]const u8 = @splat("");
 
 /// peer_read until it returns something (bounded); exactly one item.
 fn readOne(m: *Mcp, arena: std.mem.Allocator, budget_ms: i64, comptime what: []const u8) std.json.ObjectMap {
     const deadline = nowMs() + budget_ms;
     while (nowMs() < deadline) {
         const got = items(m, arena, what);
-        if (got.len > 1) fail(what ++ ": more than the one item expected");
+        if (got.len > 1) {
+            std.debug.print("peers: {f}\n", .{std.json.fmt(got, .{})});
+            fail(what ++ ": more than the one item expected");
+        }
         if (got.len == 1) return got[0].object;
         _ = c.usleep(100_000);
     }
@@ -330,7 +343,10 @@ fn readOne(m: *Mcp, arena: std.mem.Allocator, budget_ms: i64, comptime what: []c
 }
 
 fn expectNothing(m: *Mcp, arena: std.mem.Allocator, comptime what: []const u8) void {
-    if (items(m, arena, what).len != 0) fail(what ++ ": an item was handed out twice");
+    const got = items(m, arena, what);
+    if (got.len == 0) return;
+    std.debug.print("peers: {f}\n", .{std.json.fmt(got, .{})});
+    fail(what ++ ": an item was handed out twice");
 }
 
 /// The peer_list line for `address`: an address, an alias, or
@@ -799,6 +815,7 @@ pub fn run(allocator: std.mem.Allocator, sock_path: []const u8, exe: [*:0]const 
         contains(reply, "--dangerously-load-development-channels server:sketerm", "20a. the launch line");
         if (boolOf(registered(&erin, arena, "20a. erin"), "pushed", "20a.")) fail("20a. a session without the channel reads as pushed");
         const r = send(&alice, arena, "erin", "you poll", "20a. send to erin");
+        left_unread[0] = str(r, "id", "20a. send to erin");
         expectStr(r, "outcome", "delivered", "20a. outcome");
         if (!boolOf(r, "to_polls", "20a.")) fail("20a. the sender is not told the recipient polls");
         // dave has the channel: nothing to tell its senders.
@@ -896,6 +913,7 @@ pub fn run(allocator: std.mem.Allocator, sock_path: []const u8, exe: [*:0]const 
             _ = c.usleep(50_000);
         }
         const r = send(&alice, arena, "gina", "your server is down", "27a. send");
+        left_unread[1] = str(r, "id", "27a. send");
         expectStr(r, "outcome", "queued", "27a. outcome");
         if (!boolOf(r, "to_no_mcp", "27a.")) fail("27a. the sender is not told the session runs without its server");
         printList(&alice, arena, "27a.");
@@ -1242,6 +1260,13 @@ pub fn run(allocator: std.mem.Allocator, sock_path: []const u8, exe: [*:0]const 
 /// enough to wait out.
 const FED_TTL_MS: i64 = 8_000;
 const FED_TTL_TEXT = "8000";
+/// The member's where nothing waits on it but the mail that must expire.
+const MEMBER_TTL_MS: i64 = 5_000;
+const MEMBER_TTL_TEXT = "5000";
+/// How long a refused daemon of the call-in host waits (`peerhold.HELD_RETRY_ENV`):
+/// above the 2 s floor of every other redial, short enough to wait out.
+const HELD_RETRY_MS: i64 = 3_000;
+const HELD_RETRY_TEXT = "3000";
 /// The hub's name for the member host.
 const FED_DOMAIN = "fedbox";
 /// The hub's name for the call-in member, which is also its own host name.
@@ -1254,6 +1279,7 @@ const FedHost = struct {
     rt: [:0]const u8,
     st: [:0]const u8,
     cfg: [:0]const u8,
+    ttl: [:0]const u8 = FED_TTL_TEXT,
 
     fn make(arena: std.mem.Allocator, root: []const u8, name: []const u8) FedHost {
         const base = std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ root, name }, 0) catch fail("oom");
@@ -1339,7 +1365,8 @@ fn startFedDaemon(arena: std.mem.Allocator, h: *const FedHost, mux_bin: [*:0]con
         _ = c.setenv("XDG_RUNTIME_DIR", h.rt.ptr, 1);
         _ = c.setenv("XDG_STATE_HOME", h.st.ptr, 1);
         _ = c.setenv("XDG_CONFIG_HOME", h.cfg.ptr, 1);
-        _ = c.setenv(daemon_peers.TTL_ENV, FED_TTL_TEXT, 1);
+        _ = c.setenv(daemon_peers.TTL_ENV, h.ttl.ptr, 1);
+        _ = c.setenv(peerhold.HELD_RETRY_ENV, HELD_RETRY_TEXT, 1);
         if (ssh) |s| _ = c.setenv("SKETERM_SSH", s, 1) else _ = envutil.unset("SKETERM_SSH");
         if (host) |s| _ = c.setenv(peeraddr.HOST_ENV, s, 1) else _ = envutil.unset(peeraddr.HOST_ENV);
         const argv = [_:null]?[*:0]const u8{ "sketerm-mux", "--broker", null };
@@ -1488,8 +1515,10 @@ fn awaitListed(m: *Mcp, arena: std.mem.Allocator, address: []const u8, link: ?[]
 /// Then a call-in member (`peer_hub_domain`) dials the hub's inbound
 /// `[domain.cin]` and gets the same presence, mail and cut-and-redial.
 /// Last aliases across the two linked daemons, with no GUI: sessions by
-/// name, a resumed alias with its mail, and a viewer's title.
-pub fn runFederation(allocator: std.mem.Allocator, exe: [*:0]const u8) void {
+/// name, a resumed alias with its mail, and a viewer's title. In two
+/// halves that each start a hub and its member: what the dialed link does
+/// (f3 to f7), and the rest.
+pub fn runFederation(allocator: std.mem.Allocator, exe: [*:0]const u8, comptime half: enum { dialed, calls_in }) void {
     if (!prepared) fail("prepare() must run before the federation stage");
     const started = nowMs();
     var arena_state = std.heap.ArenaAllocator.init(allocator);
@@ -1498,7 +1527,8 @@ pub fn runFederation(allocator: std.mem.Allocator, exe: [*:0]const u8) void {
     const mux_bin: [*:0]const u8 = c.getenv("SKETERM_MUX_BIN") orelse fail("the rig must export SKETERM_MUX_BIN (the built sketerm-mux)");
     const root = std.mem.sliceTo(&root_buf, 0);
     const hub = FedHost.make(arena, root, "fh");
-    const mem = FedHost.make(arena, root, "fm");
+    var mem = FedHost.make(arena, root, "fm");
+    if (half == .dialed) mem.ttl = MEMBER_TTL_TEXT;
     var host_buf: [256]u8 = undefined;
     if (c.gethostname(&host_buf, host_buf.len) != 0) fail("gethostname");
     const hub_host = std.mem.sliceTo(&host_buf, 0);
@@ -1517,7 +1547,7 @@ pub fn runFederation(allocator: std.mem.Allocator, exe: [*:0]const u8) void {
     const mia_on_hub = FED_DOMAIN ++ "/mia";
 
     // 1. mike registers on the member and leaves: a durable name there.
-    {
+    if (half == .dialed) {
         var mike = mem.server(allocator, arena, exe, "mike");
         mike.initialize();
         expectStr(registered(&mike, arena, "f1. mike"), "alias", "mike", "f1. mike's alias");
@@ -1541,254 +1571,259 @@ pub fn runFederation(allocator: std.mem.Allocator, exe: [*:0]const u8) void {
     }
     std.debug.print("smoke: peers: federation presence on both sides ok\n", .{});
 
-    // 3. mia -> zed: delivered; zed reads it from fedbox/mia and replies to
-    //    that address; mia reads the reply from <hub>/zed.
-    mailBothWays(&mia, &zed, arena, zed_on_mem, mia_on_hub, "f3.");
-    std.debug.print("smoke: peers: federation mail both ways with reply routing ok\n", .{});
+    if (half == .dialed) {
+        // 3. mia -> zed: delivered; zed reads it from fedbox/mia and replies to
+        //    that address; mia reads the reply from <hub>/zed.
+        mailBothWays(&mia, &zed, arena, zed_on_mem, mia_on_hub, "f3.");
+        std.debug.print("smoke: peers: federation mail both ways with reply routing ok\n", .{});
 
-    // 4. The link is cut and kept down: queued host_unreachable on the
-    //    hub; restored, it arrives once.
-    cutAndRestore(&zed, &mia, arena, &ssh, mia_on_hub, zed_on_mem, "unreachable", "f4.");
-    std.debug.print("smoke: peers: federation link cut, queued, restored, delivered once ok\n", .{});
-
-    // 5. A name the member does not know: the far broker's refusal comes
-    //    back as the answer, both ways; an unknown host is refused on the hub.
-    expectRefused(&zed, arena, FED_DOMAIN ++ "/Nobody", "?", "unknown_address", "f5. unknown far name");
-    expectRefused(&mia, arena, "nohost/x", "?", "unknown_address", "f5. unknown host via the hub");
-    expectRefused(&zed, arena, "nohost/x", "?", "unknown_address", "f5. unknown host on the hub");
-
-    // 6. zed -> fedbox/mike (away): queued over there; past the TTL the
-    //    event crosses back to zed, and mike's next server gets the mail.
-    {
-        const r = send(&zed, arena, FED_DOMAIN ++ "/mike", "you will not read this", "f6. send");
-        expectStr(r, "outcome", "queued", "f6. outcome");
-        const sent_at = nowMs();
-        const ev = readOne(&zed, arena, FED_TTL_MS + daemon_peers.SWEEP_EVERY_MS + 10_000, "f6. zed's expiry event");
-        if (nowMs() - sent_at < FED_TTL_MS - 500) fail("f6. the expiry came before the TTL");
-        expectStr(ev, "outcome", "expired", "f6. event outcome");
-        expectStr(ev, "to", std.fmt.allocPrint(arena, FED_DOMAIN ++ "/{s}", .{namedAddr(arena, "mike")}) catch fail("oom"), "f6. event to");
-        contains(str(ev, "content", "f6."), "was not read within", "f6. the event says it is kept");
-        var mike = mem.server(allocator, arena, exe, "mike");
-        mike.initialize();
-        expectStr(readOne(&mike, arena, 10_000, "f6. mike's next server"), "text", "you will not read this", "f6. the mail");
-        mike.closeStdinWait();
-    }
-    std.debug.print("smoke: peers: federation TTL expiry reaches the sender across the link ok\n", .{});
-
-    // 7. The member trusts its private socket, not the far process: a
-    //    relay on a plain local connection without hello is refused. A
-    //    second hub's hello is refused while the real hub holds the
-    //    uplink (it names the holder), and the real link stays up. With
-    //    the real link cut, a plain local connection that says hello is a
-    //    link, and its mail is stored and delivered.
-    {
-        const sock = std.fmt.allocPrint(arena, "{s}/sketerm/mux.sock", .{mem.rt}) catch fail("oom");
-        var bare = muxclient.Conn.connectProbed(allocator, sock) catch fail("f7. connect to the member");
-        defer bare.deinit();
-        bare.sendJson(.peer_hub_relay, peermail.Relay{ .kind = .mail, .id = "m-f7nohelo", .from = .{ .address = "lochub/lena" }, .to = "mia", .text = "relayed without hello" }) catch fail("f7. send a relay without hello");
-        const refusal = bare.recvExpectFor(&.{.err}, 10_000) catch fail("f7. a relay without hello was not refused");
-        defer refusal.deinit(allocator);
-        contains(refusal.payload, "before peer_hub_hello", "f7. the refusal names the missing hello");
-
+        // 6, while mike is remembered. zed -> fedbox/mike (away): queued over there; past the TTL the
+        //    event crosses back to zed, and mike's next server gets the mail.
         {
-            var stray = muxclient.Conn.connectProbed(allocator, sock) catch fail("f7. connect a second hub");
-            defer stray.deinit();
-            stray.sendJson(.peer_hub_hello, peermail.HubHello{ .host = "lochub", .as = FED_DOMAIN }) catch fail("f7. send the second hub's hello");
-            const held = stray.recvExpectFor(&.{.err}, 10_000) catch fail("f7. a second hub's hello was not refused");
-            defer held.deinit(allocator);
-            contains(held.payload, "another hub holds this host's uplink", "f7. the refusal says the uplink is held");
-            contains(held.payload, "\"link_held\":true", "f7. the refusal is marked link_held");
-            std.debug.print("smoke: peers: f7. a second hub was refused: {s}\n", .{held.payload});
+            const r = send(&zed, arena, FED_DOMAIN ++ "/mike", "you will not read this", "f6. send");
+            expectStr(r, "outcome", "queued", "f6. outcome");
+            const sent_at = nowMs();
+            const ev = readOne(&zed, arena, MEMBER_TTL_MS + daemon_peers.SWEEP_EVERY_MS + 10_000, "f6. zed's expiry event");
+            if (nowMs() - sent_at < MEMBER_TTL_MS - 500) fail("f6. the expiry came before the TTL");
+            expectStr(ev, "outcome", "expired", "f6. event outcome");
+            expectStr(ev, "to", std.fmt.allocPrint(arena, FED_DOMAIN ++ "/{s}", .{namedAddr(arena, "mike")}) catch fail("oom"), "f6. event to");
+            contains(str(ev, "content", "f6."), "was not read within", "f6. the event says it is kept");
+            var mike = mem.server(allocator, arena, exe, "mike");
+            mike.initialize();
+            expectStr(readOne(&mike, arena, 10_000, "f6. mike's next server"), "text", "you will not read this", "f6. the mail");
+            mike.closeStdinWait();
         }
-        _ = awaitListed(&mia, arena, zed_on_mem, "up", 5_000, "f7. the real hub keeps the uplink");
-        cutLink(arena, &ssh, "f7.");
-        _ = awaitListed(&mia, arena, zed_on_mem, "down", 20_000, "f7. the real hub's uplink is cut");
+        std.debug.print("smoke: peers: federation TTL expiry reaches the sender across the link ok\n", .{});
 
-        var link = muxclient.Conn.connectProbed(allocator, sock) catch fail("f7. connect to the member again");
-        defer link.deinit();
-        link.sendJson(.peer_hub_hello, peermail.HubHello{ .host = "lochub", .as = FED_DOMAIN }) catch fail("f7. send hello");
-        link.sendJson(.peer_hub_relay, peermail.Relay{ .kind = .mail, .id = "m-f7hello1", .from = .{ .address = "lochub/lena" }, .to = "mia", .text = "relayed after a local hello" }) catch fail("f7. send a relay after hello");
-        const deadline = nowMs() + 10_000;
-        while (true) {
-            if (nowMs() > deadline) fail("f7. the member never answered stored on the local link");
-            const f = link.recvExpectFor(&.{.peer_member_relay}, deadline - nowMs()) catch fail("f7. the member refused the local link or its relay");
-            defer f.deinit(allocator);
-            if (std.mem.indexOf(u8, f.payload, "\"stored\"") != null and std.mem.indexOf(u8, f.payload, "m-f7hello1") != null) break;
-        }
-        const it = readOne(&mia, arena, 10_000, "f7. mia reads the locally relayed mail");
-        expectStr(it, "from", "lochub/lena", "f7. from");
-        expectStr(it, "text", "relayed after a local hello", "f7. text");
-    }
-    // The local link closed: the real hub dials the member again.
-    if (c.unlink(ssh.down.ptr) != 0) fail("f7. could not restore the link");
-    _ = awaitListed(&mia, arena, zed_on_mem, "up", 90_000, "f7. the real hub's uplink is back");
-    _ = awaitListed(&zed, arena, mia_on_hub, "up", 20_000, "f7. the hub lists mia up again");
-    std.debug.print("smoke: peers: federation trusts a local hello, refuses a second hub's while the first holds the uplink, and a relay without one ok\n", .{});
+        // 4. The link is cut and kept down: queued host_unreachable on the
+        //    hub; restored, it arrives once.
+        cutAndRestore(&zed, &mia, arena, &ssh, mia_on_hub, zed_on_mem, "unreachable", "f4.");
+        std.debug.print("smoke: peers: federation link cut, queued, restored, delivered once ok\n", .{});
 
-    // 8. A call-in member: its daemon dials the hub's inbound domain; both
-    //    sides list each other up; mail crosses both ways; its link is cut
-    //    by the exact pid of its dialed proxy and it redials on its own.
-    const cin_pid = startFedDaemon(arena, &cin, mux_bin, cin_ssh.path.ptr, FED_CALLIN);
-    {
-        var cid = cin.server(allocator, arena, exe, "cid");
-        cid.initialize();
-        _ = registered(&cid, arena, "f8. cid");
-        const cid_on_hub = FED_CALLIN ++ "/cid";
-        _ = awaitListed(&zed, arena, cid_on_hub, "up", 60_000, "f8. zed lists the call-in cid");
-        _ = awaitListed(&cid, arena, zed_on_mem, "up", 20_000, "f8. cid lists zed");
-        mailBothWays(&cid, &zed, arena, zed_on_mem, cid_on_hub, "f8.");
-        cutAndRestore(&zed, &cid, arena, &cin_ssh, cid_on_hub, zed_on_mem, "awaiting_dial", "f8. cut");
-        cid.closeStdinWait();
-    }
-    std.debug.print("smoke: peers: federation call-in member presence, mail, cut and redial ok\n", .{});
+        // 5. A name the member does not know: the far broker's refusal comes
+        //    back as the answer, both ways; an unknown host is refused on the hub.
+        expectRefused(&zed, arena, FED_DOMAIN ++ "/Nobody", "?", "unknown_address", "f5. unknown far name");
+        expectRefused(&mia, arena, "nohost/x", "?", "unknown_address", "f5. unknown host via the hub");
+        expectRefused(&zed, arena, "nohost/x", "?", "unknown_address", "f5. unknown host on the hub");
 
-    // 8b. A second daemon of the call-in host (a stray: another build, a
-    //     private broker) calls in under the same domain while the first
-    //     holds the link: it is refused naming the holder and dials again
-    //     only after HELD_RETRY_MS, while the first keeps the link and its
-    //     peers stay listed throughout. Once the first is gone, it gets in.
-    var cin2_pid: c.pid_t = -1;
-    {
-        const t0 = nowMs();
-        const log_path = std.fmt.allocPrint(arena, "{s}/sketerm/mux.log", .{hub.st}) catch fail("oom");
-        const log_from = if (readfile.capped(arena, log_path, 64 << 20)) |b| b.len else 0;
-        var cia = cin.server(allocator, arena, exe, "cia");
-        cia.initialize();
-        _ = registered(&cia, arena, "f8b. cia");
-        const cia_on_hub = FED_CALLIN ++ "/cia";
-        _ = awaitListed(&zed, arena, cia_on_hub, "up", 60_000, "f8b. zed lists cia");
-        const cin2 = FedHost.make(arena, root, "fc2");
-        const cin2_ssh = FakeSsh.make(arena, root, "cin2", &hub, mux_bin);
-        writeFileOrFail(std.fmt.allocPrintSentinel(arena, "{s}/sketerm/config.conf", .{cin2.cfg}, 0) catch fail("oom"), CALLIN_CONFIG, 0o600);
-        cin2_pid = startFedDaemon(arena, &cin2, mux_bin, cin2_ssh.path.ptr, FED_CALLIN);
-        var cib = cin2.server(allocator, arena, exe, "cib");
-        cib.initialize();
-        _ = registered(&cib, arena, "f8b. cib");
-        const h = awaitHostWhy(&cib, arena, "", "taken", 60_000, "f8b. the second daemon is refused");
-        const detail = str(h, "detail", "f8b. refusal detail");
-        contains(detail, "another daemon of this host holds its link to the hub", "f8b. the refusal says why");
-        contains(detail, "instance", "f8b. the refusal names the holder");
-        printList(&cib, arena, "f8b. on the refused daemon,");
-        const refused_at = nowMs();
-        // The first keeps the link across the stray's next dial: cia is
-        // listed up on the hub at every poll.
-        var polls: u32 = 0;
-        while (nowMs() < refused_at + peerhold.HELD_RETRY_MS + 5_000) : (polls += 1) {
-            const p = listed(&zed, arena, cia_on_hub, "f8b. poll") orelse fail("f8b. cia vanished from the hub's list while the stray retried");
-            if (!std.mem.eql(u8, if (p.get("link")) |v| v.string else "", "up")) fail("f8b. cia's link left up while the stray retried");
-            _ = c.usleep(250_000);
-        }
-        // The hub logged the stray once, and never replaced the link.
-        const whole = readfile.capped(arena, log_path, 64 << 20) orelse fail("f8b. the hub's log is unreadable");
-        const text = whole[@min(log_from, whole.len)..];
-        if (std.mem.count(u8, text, "peer federation: refused " ++ FED_CALLIN ++ " ") != 1) {
-            std.debug.print("{s}\n", .{text});
-            fail("f8b. the hub did not log the stray exactly once");
-        }
-        if (std.mem.indexOf(u8, text, "linked again") != null or std.mem.indexOf(u8, text, "FLAPPING") != null) fail("f8b. the stray replaced the link");
-        std.debug.print("smoke: peers: f8b. the first daemon kept the link for {d} polls over {d} ms, the second was refused once in the hub's log\n", .{ polls, nowMs() - refused_at });
-        // The first goes: the second gets in on its next dial.
-        cia.closeStdinWait();
-        const stopped_at = nowMs();
-        stopFedDaemon(cin_pid);
-        _ = awaitListed(&zed, arena, FED_CALLIN ++ "/cib", "up", 3 * peerhold.HELD_RETRY_MS + 30_000, "f8b. the second daemon gets in once the first is gone");
-        _ = awaitListed(&cib, arena, zed_on_mem, "up", 20_000, "f8b. cib lists zed");
-        std.debug.print("smoke: peers: f8b. the second daemon got in {d} ms after the first stopped\n", .{nowMs() - stopped_at});
-        cib.closeStdinWait();
-        std.debug.print("smoke: peers: federation keeps the first call-in daemon's link against a second one of the same host ok ({d} ms)\n", .{nowMs() - t0});
-    }
-
-    // 9. Aliases across the federation, no GUI anywhere: a session named
-    //    zenit on each host gives its server the alias zenit on the hub
-    //    and zenit-1 on the member (the hub's is live). The member's
-    //    session ends; mail to zenit-1 waits; a NEW member session named
-    //    zenit resumes zenit-1 (not zenit-2) and gets that mail.
-    {
-        const t0 = nowMs();
-        var zh = hub.sessionServer(allocator, arena, exe, hub.spawnTitled(allocator, arena, "zenit"));
-        zh.initialize();
-        expectStr(registered(&zh, arena, "f9. the hub's zenit"), "alias", "zenit", "f9. the hub's session is zenit");
-        _ = awaitListed(&mia, arena, "zenit", "up", 20_000, "f9. the member sees the hub's zenit");
-        var zm = mem.sessionServer(allocator, arena, exe, mem.spawnTitled(allocator, arena, "zenit"));
-        zm.initialize();
-        expectStr(registered(&zm, arena, "f9. the member's zenit"), "alias", "zenit-1", "f9. the member's session is zenit-1");
-        _ = awaitListed(&zed, arena, "zenit-1", "up", 20_000, "f9. the hub sees the member's zenit-1");
-        printList(&zed, arena, "f9. on the hub, zed's");
-        zm.closeStdinWait();
-        mem.killSession(allocator, arena, "zenit");
-        awaitOffline(&zed, arena, "zenit-1", false, "f9. zenit-1 offline on the hub");
-        expectStr(send(&zed, arena, "zenit-1", "for whoever is zenit-1 next", "f9. send"), "outcome", "queued", "f9. mail to the gone zenit-1 waits");
-        var zm2 = mem.sessionServer(allocator, arena, exe, mem.spawnTitled(allocator, arena, "zenit"));
-        zm2.initialize();
-        expectStr(registered(&zm2, arena, "f9. a new member zenit"), "alias", "zenit-1", "f9. the new session resumed zenit-1");
-        expectStr(readOne(&zm2, arena, 20_000, "f9. the resumed alias's mail"), "text", "for whoever is zenit-1 next", "f9. the waiting mail moved to it");
-        printList(&zm2, arena, "f9. on the member, the resumed zenit-1's");
-        zm2.closeStdinWait();
-        // 10. A session nobody named (a minted name) is named after its
-        //     server's working directory until a viewer titles it (what the
-        //     GUI sends for a pane or tab title): the title then replaces
-        //     that alias, the server inside is told, and the title is its
-        //     subject.
+        // 7. The member trusts its private socket, not the far process: a
+        //    relay on a plain local connection without hello is refused. A
+        //    second hub's hello is refused while the real hub holds the
+        //    uplink (it names the holder), and the real link stays up. With
+        //    the real link cut, a plain local connection that says hello is a
+        //    link, and its mail is stored and delivered.
         {
-            const origin = hub.spawnTitled(allocator, arena, "s4242-1");
-            var inner = hub.sessionServer(allocator, arena, exe, origin);
-            inner.initialize();
-            var cwd_buf: [4096]u8 = undefined;
-            const cwd = std.mem.sliceTo(c.getcwd(&cwd_buf, cwd_buf.len) orelse fail("f10. getcwd"), 0);
-            var sb: [peeraddr.SLUG_MAX]u8 = undefined;
-            const dir_alias = (peermail.defaultAlias(&sb, "", cwd) orelse fail("f10. the rig's directory has no slug")).slug;
-            if (!std.mem.startsWith(u8, str(registered(&inner, arena, "f10. an untitled session"), "alias", "f10."), dir_alias)) fail("f10. an untitled session is not named after its directory");
-            var viewer = muxclient.Conn.connectProbed(allocator, hub.sock(arena)) catch fail("f10. connect a viewer");
-            defer viewer.deinit();
-            viewer.sendJson(.attach, .{ .name = "s4242-1" }) catch fail("f10. attach");
-            (viewer.recvExpectFor(&.{.snapshot}, 10_000) catch fail("f10. attach snapshot")).deinit(allocator);
-            viewer.sendJson(.peer_subject, peermail.SubjectReq{ .title = "Qq Work" }) catch fail("f10. send the title");
+            const sock = std.fmt.allocPrint(arena, "{s}/sketerm/mux.sock", .{mem.rt}) catch fail("oom");
+            var bare = muxclient.Conn.connectProbed(allocator, sock) catch fail("f7. connect to the member");
+            defer bare.deinit();
+            bare.sendJson(.peer_hub_relay, peermail.Relay{ .kind = .mail, .id = "m-f7nohelo", .from = .{ .address = "lochub/lena" }, .to = "mia", .text = "relayed without hello" }) catch fail("f7. send a relay without hello");
+            const refusal = bare.recvExpectFor(&.{.err}, 10_000) catch fail("f7. a relay without hello was not refused");
+            defer refusal.deinit(allocator);
+            contains(refusal.payload, "before peer_hub_hello", "f7. the refusal names the missing hello");
+
+            {
+                var stray = muxclient.Conn.connectProbed(allocator, sock) catch fail("f7. connect a second hub");
+                defer stray.deinit();
+                stray.sendJson(.peer_hub_hello, peermail.HubHello{ .host = "lochub", .as = FED_DOMAIN }) catch fail("f7. send the second hub's hello");
+                const held = stray.recvExpectFor(&.{.err}, 10_000) catch fail("f7. a second hub's hello was not refused");
+                defer held.deinit(allocator);
+                contains(held.payload, "another hub holds this host's uplink", "f7. the refusal says the uplink is held");
+                contains(held.payload, "\"link_held\":true", "f7. the refusal is marked link_held");
+                std.debug.print("smoke: peers: f7. a second hub was refused: {s}\n", .{held.payload});
+            }
+            _ = awaitListed(&mia, arena, zed_on_mem, "up", 5_000, "f7. the real hub keeps the uplink");
+            cutLink(arena, &ssh, "f7.");
+            _ = awaitListed(&mia, arena, zed_on_mem, "down", 20_000, "f7. the real hub's uplink is cut");
+
+            var link = muxclient.Conn.connectProbed(allocator, sock) catch fail("f7. connect to the member again");
+            defer link.deinit();
+            link.sendJson(.peer_hub_hello, peermail.HubHello{ .host = "lochub", .as = FED_DOMAIN }) catch fail("f7. send hello");
+            link.sendJson(.peer_hub_relay, peermail.Relay{ .kind = .mail, .id = "m-f7hello1", .from = .{ .address = "lochub/lena" }, .to = "mia", .text = "relayed after a local hello" }) catch fail("f7. send a relay after hello");
             const deadline = nowMs() + 10_000;
-            while (!std.mem.eql(u8, str(registered(&inner, arena, "f10. titled"), "alias", "f10."), "qq-work")) {
-                if (nowMs() > deadline) fail("f10. the viewer's title never became the alias");
-                _ = c.usleep(100_000);
+            while (true) {
+                if (nowMs() > deadline) fail("f7. the member never answered stored on the local link");
+                const f = link.recvExpectFor(&.{.peer_member_relay}, deadline - nowMs()) catch fail("f7. the member refused the local link or its relay");
+                defer f.deinit(allocator);
+                if (std.mem.indexOf(u8, f.payload, "\"stored\"") != null and std.mem.indexOf(u8, f.payload, "m-f7hello1") != null) break;
             }
-            awaitSubject(&zed, arena, "qq-work", "Qq Work", "f10. the title is the default subject");
-            inner.closeStdinWait();
+            const it = readOne(&mia, arena, 10_000, "f7. mia reads the locally relayed mail");
+            expectStr(it, "from", "lochub/lena", "f7. from");
+            expectStr(it, "text", "relayed after a local hello", "f7. text");
         }
-        zh.closeStdinWait();
-        std.debug.print("smoke: peers: federated aliases zenit / zenit-1, a new session resumes zenit-1 with its mail, a viewer's title names an untitled session ok ({d} ms)\n", .{nowMs() - t0});
-    }
+        // The local link closed: the real hub dials the member again.
+        if (c.unlink(ssh.down.ptr) != 0) fail("f7. could not restore the link");
+        _ = awaitListed(&mia, arena, zed_on_mem, "up", 90_000, "f7. the real hub's uplink is back");
+        _ = awaitListed(&zed, arena, mia_on_hub, "up", 20_000, "f7. the hub lists mia up again");
+        std.debug.print("smoke: peers: federation trusts a local hello, refuses a second hub's while the first holds the uplink, and a relay without one ok\n", .{});
+    } else {
+        // 8. A call-in member: its daemon dials the hub's inbound domain; both
+        //    sides list each other up; mail crosses both ways; its link is cut
+        //    by the exact pid of its dialed proxy and it redials on its own.
+        const cin_pid = startFedDaemon(arena, &cin, mux_bin, cin_ssh.path.ptr, FED_CALLIN);
+        {
+            var cid = cin.server(allocator, arena, exe, "cid");
+            cid.initialize();
+            _ = registered(&cid, arena, "f8. cid");
+            const cid_on_hub = FED_CALLIN ++ "/cid";
+            _ = awaitListed(&zed, arena, cid_on_hub, "up", 60_000, "f8. zed lists the call-in cid");
+            _ = awaitListed(&cid, arena, zed_on_mem, "up", 20_000, "f8. cid lists zed");
+            mailBothWays(&cid, &zed, arena, zed_on_mem, cid_on_hub, "f8.");
+            cutAndRestore(&zed, &cid, arena, &cin_ssh, cid_on_hub, zed_on_mem, "awaiting_dial", "f8. cut");
+            cid.closeStdinWait();
+        }
+        std.debug.print("smoke: peers: federation call-in member presence, mail, cut and redial ok\n", .{});
 
-    // 11. The member's daemon restarts while mia sits idle, and no tool is
-    //     called on her until the hub has an answer: her server dials the
-    //     new daemon by itself, so the hub lists her live again and a
-    //     message from the other host is delivered there, not queued for
-    //     her next tool call. The link is held down across the restart so
-    //     the hub's redial cannot autostart a daemon in between.
-    {
-        const t0 = nowMs();
-        cutLink(arena, &ssh, "f11.");
-        stopFedDaemon(mem_pid);
-        mem_pid = startFedDaemon(arena, &mem, mux_bin, null, null);
-        if (c.unlink(ssh.down.ptr) != 0) fail("f11. could not restore the link");
-        const deadline = nowMs() + 90_000;
-        while (true) {
-            if (listed(&zed, arena, mia_on_hub, "f11. poll")) |p| {
-                if (boolOf(p, "live", "f11.") and std.mem.eql(u8, if (p.get("link")) |v| v.string else "", "up")) break;
+        // 8b. A second daemon of the call-in host (a stray: another build, a
+        //     private broker) calls in under the same domain while the first
+        //     holds the link: it is refused naming the holder and dials again
+        //     only after HELD_RETRY_MS, while the first keeps the link and its
+        //     peers stay listed throughout. Once the first is gone, it gets in.
+        var cin2_pid: c.pid_t = -1;
+        {
+            const t0 = nowMs();
+            const log_path = std.fmt.allocPrint(arena, "{s}/sketerm/mux.log", .{hub.st}) catch fail("oom");
+            const log_from = if (readfile.capped(arena, log_path, 64 << 20)) |b| b.len else 0;
+            var cia = cin.server(allocator, arena, exe, "cia");
+            cia.initialize();
+            _ = registered(&cia, arena, "f8b. cia");
+            const cia_on_hub = FED_CALLIN ++ "/cia";
+            _ = awaitListed(&zed, arena, cia_on_hub, "up", 60_000, "f8b. zed lists cia");
+            const cin2 = FedHost.make(arena, root, "fc2");
+            const cin2_ssh = FakeSsh.make(arena, root, "cin2", &hub, mux_bin);
+            writeFileOrFail(std.fmt.allocPrintSentinel(arena, "{s}/sketerm/config.conf", .{cin2.cfg}, 0) catch fail("oom"), CALLIN_CONFIG, 0o600);
+            cin2_pid = startFedDaemon(arena, &cin2, mux_bin, cin2_ssh.path.ptr, FED_CALLIN);
+            var cib = cin2.server(allocator, arena, exe, "cib");
+            cib.initialize();
+            _ = registered(&cib, arena, "f8b. cib");
+            const h = awaitHostWhy(&cib, arena, "", "taken", 60_000, "f8b. the second daemon is refused");
+            const detail = str(h, "detail", "f8b. refusal detail");
+            contains(detail, "another daemon of this host holds its link to the hub", "f8b. the refusal says why");
+            contains(detail, "instance", "f8b. the refusal names the holder");
+            printList(&cib, arena, "f8b. on the refused daemon,");
+            const refused_at = nowMs();
+            const stray_log = std.fmt.allocPrintSentinel(arena, "{s}/sketerm/mux.log", .{cin2.st}, 0) catch fail("oom");
+            // The first keeps the link across the stray's next dial: cia is
+            // listed up on the hub at every poll until that was refused as well.
+            var polls: u32 = 0;
+            while (std.mem.count(u8, readfile.capped(arena, stray_log, 64 << 20) orelse "", " refused the link: ") < 2) : (polls += 1) {
+                if (nowMs() - refused_at > HELD_RETRY_MS + 60_000) fail("f8b. the stray stopped dialing");
+                const p = listed(&zed, arena, cia_on_hub, "f8b. poll") orelse fail("f8b. cia vanished from the hub's list while the stray retried");
+                if (!std.mem.eql(u8, if (p.get("link")) |v| v.string else "", "up")) fail("f8b. cia's link left up while the stray retried");
+                _ = c.usleep(250_000);
             }
-            if (nowMs() > deadline) {
-                printList(&zed, arena, "f11. mia never came back,");
-                fail("f11. an idle server did not register with its restarted daemon by itself");
+            // The hub logged the stray once, and never replaced the link.
+            const whole = readfile.capped(arena, log_path, 64 << 20) orelse fail("f8b. the hub's log is unreadable");
+            const text = whole[@min(log_from, whole.len)..];
+            if (std.mem.count(u8, text, "peer federation: refused " ++ FED_CALLIN ++ " ") != 1) {
+                std.debug.print("{s}\n", .{text});
+                fail("f8b. the hub did not log the stray exactly once");
             }
-            _ = c.usleep(200_000);
+            if (std.mem.indexOf(u8, text, "linked again") != null or std.mem.indexOf(u8, text, "FLAPPING") != null) fail("f8b. the stray replaced the link");
+            std.debug.print("smoke: peers: f8b. the first daemon kept the link for {d} polls over {d} ms, the second was refused once in the hub's log\n", .{ polls, nowMs() - refused_at });
+            // The first goes: the second gets in on its next dial.
+            cia.closeStdinWait();
+            const stopped_at = nowMs();
+            if (nowMs() - refused_at < HELD_RETRY_MS - 500) fail("f8b. the stray dialed before its time");
+            stopFedDaemon(cin_pid);
+            _ = awaitListed(&zed, arena, FED_CALLIN ++ "/cib", "up", 3 * HELD_RETRY_MS + 30_000, "f8b. the second daemon gets in once the first is gone");
+            _ = awaitListed(&cib, arena, zed_on_mem, "up", 20_000, "f8b. cib lists zed");
+            std.debug.print("smoke: peers: f8b. the second daemon got in {d} ms after the first stopped\n", .{nowMs() - stopped_at});
+            cib.closeStdinWait();
+            std.debug.print("smoke: peers: federation keeps the first call-in daemon's link against a second one of the same host ok ({d} ms)\n", .{nowMs() - t0});
         }
-        const r = send(&zed, arena, mia_on_hub, "after your daemon restarted", "f11. send");
-        expectStr(r, "outcome", "delivered", "f11. outcome to an idle server whose daemon restarted");
-        const it = readOne(&mia, arena, 10_000, "f11. mia peer_read");
-        expectStr(it, "text", "after your daemon restarted", "f11. text");
-        if (boolOf(it, "queued", "f11.")) fail("f11. the message was queued for a server that was live");
-        std.debug.print("smoke: peers: an idle server is back on its restarted daemon by itself, and mail from another host is delivered ok ({d} ms)\n", .{nowMs() - t0});
+
+        // 9. Aliases across the federation, no GUI anywhere: a session named
+        //    zenit on each host gives its server the alias zenit on the hub
+        //    and zenit-1 on the member (the hub's is live). The member's
+        //    session ends; mail to zenit-1 waits; a NEW member session named
+        //    zenit resumes zenit-1 (not zenit-2) and gets that mail.
+        {
+            const t0 = nowMs();
+            var zh = hub.sessionServer(allocator, arena, exe, hub.spawnTitled(allocator, arena, "zenit"));
+            zh.initialize();
+            expectStr(registered(&zh, arena, "f9. the hub's zenit"), "alias", "zenit", "f9. the hub's session is zenit");
+            _ = awaitListed(&mia, arena, "zenit", "up", 20_000, "f9. the member sees the hub's zenit");
+            var zm = mem.sessionServer(allocator, arena, exe, mem.spawnTitled(allocator, arena, "zenit"));
+            zm.initialize();
+            expectStr(registered(&zm, arena, "f9. the member's zenit"), "alias", "zenit-1", "f9. the member's session is zenit-1");
+            _ = awaitListed(&zed, arena, "zenit-1", "up", 20_000, "f9. the hub sees the member's zenit-1");
+            printList(&zed, arena, "f9. on the hub, zed's");
+            zm.closeStdinWait();
+            mem.killSession(allocator, arena, "zenit");
+            awaitOffline(&zed, arena, "zenit-1", false, "f9. zenit-1 offline on the hub");
+            expectStr(send(&zed, arena, "zenit-1", "for whoever is zenit-1 next", "f9. send"), "outcome", "queued", "f9. mail to the gone zenit-1 waits");
+            var zm2 = mem.sessionServer(allocator, arena, exe, mem.spawnTitled(allocator, arena, "zenit"));
+            zm2.initialize();
+            expectStr(registered(&zm2, arena, "f9. a new member zenit"), "alias", "zenit-1", "f9. the new session resumed zenit-1");
+            expectStr(readOne(&zm2, arena, 20_000, "f9. the resumed alias's mail"), "text", "for whoever is zenit-1 next", "f9. the waiting mail moved to it");
+            printList(&zm2, arena, "f9. on the member, the resumed zenit-1's");
+            zm2.closeStdinWait();
+            // 10. A session nobody named (a minted name) is named after its
+            //     server's working directory until a viewer titles it (what the
+            //     GUI sends for a pane or tab title): the title then replaces
+            //     that alias, the server inside is told, and the title is its
+            //     subject.
+            {
+                const origin = hub.spawnTitled(allocator, arena, "s4242-1");
+                var inner = hub.sessionServer(allocator, arena, exe, origin);
+                inner.initialize();
+                var cwd_buf: [4096]u8 = undefined;
+                const cwd = std.mem.sliceTo(c.getcwd(&cwd_buf, cwd_buf.len) orelse fail("f10. getcwd"), 0);
+                var sb: [peeraddr.SLUG_MAX]u8 = undefined;
+                const dir_alias = (peermail.defaultAlias(&sb, "", cwd) orelse fail("f10. the rig's directory has no slug")).slug;
+                if (!std.mem.startsWith(u8, str(registered(&inner, arena, "f10. an untitled session"), "alias", "f10."), dir_alias)) fail("f10. an untitled session is not named after its directory");
+                var viewer = muxclient.Conn.connectProbed(allocator, hub.sock(arena)) catch fail("f10. connect a viewer");
+                defer viewer.deinit();
+                viewer.sendJson(.attach, .{ .name = "s4242-1" }) catch fail("f10. attach");
+                (viewer.recvExpectFor(&.{.snapshot}, 10_000) catch fail("f10. attach snapshot")).deinit(allocator);
+                viewer.sendJson(.peer_subject, peermail.SubjectReq{ .title = "Qq Work" }) catch fail("f10. send the title");
+                const deadline = nowMs() + 10_000;
+                while (!std.mem.eql(u8, str(registered(&inner, arena, "f10. titled"), "alias", "f10."), "qq-work")) {
+                    if (nowMs() > deadline) fail("f10. the viewer's title never became the alias");
+                    _ = c.usleep(100_000);
+                }
+                awaitSubject(&zed, arena, "qq-work", "Qq Work", "f10. the title is the default subject");
+                inner.closeStdinWait();
+            }
+            zh.closeStdinWait();
+            std.debug.print("smoke: peers: federated aliases zenit / zenit-1, a new session resumes zenit-1 with its mail, a viewer's title names an untitled session ok ({d} ms)\n", .{nowMs() - t0});
+        }
+
+        // 11. The member's daemon restarts while mia sits idle, and no tool is
+        //     called on her until the hub has an answer: her server dials the
+        //     new daemon by itself, so the hub lists her live again and a
+        //     message from the other host is delivered there, not queued for
+        //     her next tool call. The link is held down across the restart so
+        //     the hub's redial cannot autostart a daemon in between.
+        {
+            const t0 = nowMs();
+            cutLink(arena, &ssh, "f11.");
+            stopFedDaemon(mem_pid);
+            mem_pid = startFedDaemon(arena, &mem, mux_bin, null, null);
+            if (c.unlink(ssh.down.ptr) != 0) fail("f11. could not restore the link");
+            const deadline = nowMs() + 90_000;
+            while (true) {
+                if (listed(&zed, arena, mia_on_hub, "f11. poll")) |p| {
+                    if (boolOf(p, "live", "f11.") and std.mem.eql(u8, if (p.get("link")) |v| v.string else "", "up")) break;
+                }
+                if (nowMs() > deadline) {
+                    printList(&zed, arena, "f11. mia never came back,");
+                    fail("f11. an idle server did not register with its restarted daemon by itself");
+                }
+                _ = c.usleep(200_000);
+            }
+            const r = send(&zed, arena, mia_on_hub, "after your daemon restarted", "f11. send");
+            expectStr(r, "outcome", "delivered", "f11. outcome to an idle server whose daemon restarted");
+            const it = readOne(&mia, arena, 10_000, "f11. mia peer_read");
+            expectStr(it, "text", "after your daemon restarted", "f11. text");
+            if (boolOf(it, "queued", "f11.")) fail("f11. the message was queued for a server that was live");
+            std.debug.print("smoke: peers: an idle server is back on its restarted daemon by itself, and mail from another host is delivered ok ({d} ms)\n", .{nowMs() - t0});
+        }
+        stopFedDaemon(cin2_pid);
     }
 
     mia.closeStdinWait();
     zed.closeStdinWait();
-    stopFedDaemon(cin2_pid);
     stopFedDaemon(hub_pid);
     stopFedDaemon(mem_pid);
     std.debug.print("smoke: peers federation stage ok ({d} ms)\n", .{nowMs() - started});

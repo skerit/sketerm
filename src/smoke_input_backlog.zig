@@ -1,4 +1,4 @@
-//! Shared smoke stage: client input outrunning a child that is not
+//! Stage of smoke-mux: client input outrunning a child that is not
 //! reading its PTY.
 //!
 //! The slave's input queue holds a few KiB and the kernel's flip buffers
@@ -9,7 +9,7 @@
 //! then silently drop the rest of the frame, so a large paste or a
 //! `sketerm mux send` into a slow child was truncated with no message.
 //!
-//! Oracle: the child sleeps (so nothing is reading), then runs `md5sum`
+//! Oracle: the child reads nothing until all is sent, then runs `md5sum`
 //! over its tty until EOF. We send 512 KiB of lines followed by ^D and
 //! compare the hash it prints against the one computed here — a missing,
 //! reordered or duplicated byte changes the digest.
@@ -17,9 +17,6 @@
 //! `runUnderFlood` is the opposite pressure: one keystroke typed while
 //! the child floods its terminal and the client reads slowly must still
 //! reach the child promptly.
-//!
-//! Run by BOTH smoke-mux and smoke-broker (the worker owns
-//! the PTY there; same poll loop, different process).
 
 const std = @import("std");
 const c = @import("c.zig").c;
@@ -79,7 +76,11 @@ pub fn run(allocator: std.mem.Allocator, sock_path: []const u8) void {
     // mode stays on so the trailing ^D is an EOF for md5sum. Held open
     // after DONE: a session that already exited answers the kill with
     // `.err`, which read as a failed stage.
-    const v = start(allocator, sock_path, "inbacklog", "stty -echo; echo READY; sleep 3; md5sum; echo DONE; sleep 30");
+    var go_buf: [128]u8 = undefined;
+    const go = std.fmt.bufPrintSentinel(&go_buf, "{s}/go-read", .{std.fs.path.dirname(sock_path).?}, 0) catch fail("socket path too long");
+    const script = std.fmt.allocPrint(allocator, "stty -echo; echo READY; while [ ! -e '{s}' ]; do sleep 0.02; done; md5sum; echo DONE; sleep 30", .{go}) catch fail("oom");
+    defer allocator.free(script);
+    const v = start(allocator, sock_path, "inbacklog", script);
     defer v.deinit();
     v.awaitText("READY", 10_000, "child never reported READY");
 
@@ -90,11 +91,14 @@ pub fn run(allocator: std.mem.Allocator, sock_path: []const u8) void {
     std.crypto.hash.Md5.hash(payload, &digest, .{});
     const hex = std.fmt.bytesToHex(digest, .lower);
 
-    // The child is asleep for the whole send: every byte past the
+    // The child reads nothing until all is sent: every byte past the
     // kernel's buffering has to be held by the daemon.
     var frames = std.mem.window(u8, payload, FRAME_BYTES, FRAME_BYTES);
     while (frames.next()) |part| v.input(part);
     v.input("\x04");
+    // The worker has all of it once it answers what was asked after it.
+    muxrig.list(struct {}, RIG, &v.conn).deinit();
+    _ = c.close(c.open(go.ptr, c.O_WRONLY | c.O_CREAT, @as(c.mode_t, 0o600)));
     v.awaitText("DONE", 30_000, "md5sum never finished: the daemon lost the EOF or bytes before it (truncated input)");
     if ((v.mirror.count(&hex) catch fail("extract")) == 0) {
         const txt = v.mirror.text() catch fail("extract");

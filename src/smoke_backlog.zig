@@ -1,4 +1,4 @@
-//! Shared smoke stage: MCP-client backlog gap + live-mirror resync.
+//! Stage of smoke-mux: MCP-client backlog gap + live-mirror resync.
 //!
 //! Regression for the stale-screenshot bug (SDL2 apps under MCP): an
 //! "mcp"-kind client that stops draining while the app keeps
@@ -8,11 +8,9 @@
 //! a replay of the LIVE pool mirror terminated by `native_sync`, so
 //! its next capture shows "now", not a whole-screens-old frame.
 //!
-//! Run by BOTH smoke-mux AND smoke-broker (a real broker process,
-//! exec'd or forked): the original fix tested clean in-process while
-//! broker mode — the mode `sketerm mcp` isolation actually uses —
-//! dropped the client's attach kind in the worker handoff, so the
-//! whole mcp-gated policy silently never engaged.
+//! Runs on a real broker: the original fix tested clean in-process while
+//! the worker handoff dropped the client's attach kind, so the whole
+//! mcp-gated policy silently never engaged.
 
 const std = @import("std");
 const c = @import("c.zig").c;

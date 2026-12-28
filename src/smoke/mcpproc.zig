@@ -1,6 +1,6 @@
 //! A `sketerm mcp` subprocess driven over its stdio (NDJSON JSON-RPC),
 //! shared by the rigs that run MCP servers: smoke-mcp, and the peer stage
-//! smoke-mux and smoke-broker run. `Mcp(fail)` takes the rig's own
+//! of smoke-mux. `Mcp(fail)` takes the rig's own
 //! `fail(comptime msg) noreturn`, so a broken pipe or a timeout fails the
 //! rig that hit it, with that rig's cleanup.
 

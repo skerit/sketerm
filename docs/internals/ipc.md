@@ -145,7 +145,7 @@ daemon (the `sketerm mcp` isolation one included) is a BROKER that hands attache
 session worker — the attach kind must travel in the 'A' worker-handoff datagram
 (`[proto][video][kind]`) or the worker sees `.unknown` and the whole policy silently never
 engages (this exact bug shipped once: monolith smokes were green while the real MCP stack stayed
-stale — `smoke-backlog.zig` therefore runs in BOTH smoke-mux and smoke-broker). Commits whose
+stale — `smoke_backlog.zig` therefore runs on a real broker, in smoke-mux). Commits whose
 pixel copy was skipped entirely (no viewer with room) accumulate damage in `Native.skipped` and
 the next shipped commit covers the union — a recovering viewer is never left with stale regions
 the app won't re-damage. **No-hang invariant:** every appdrive/termdrive connection runs its fd

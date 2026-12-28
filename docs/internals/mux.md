@@ -77,8 +77,7 @@ Transports, all speaking the same protocol:
   connects with no ssh bootstrap (`Conn.connectUdpTicket`; GUI brokering in
   `remotectl.mintUdpTicket`, spawned files get `$SKETERM_UDP_TICKET`). Every failure falls back
   to the normal transports. An ATTACHED client's mint is served by its session's WORKER via
-  `Daemon.broker_sock` — the shared `smoke_ticket.zig` stage runs in smoke-mux AND smoke-broker
-  for exactly that hop. Gotcha that shipped once: a detached daemon has fds 0-2 closed, and
+  `Daemon.broker_sock` — the `smoke_ticket.zig` stage of smoke-mux covers exactly that hop. Gotcha that shipped once: a detached daemon has fds 0-2 closed, and
   anything its children exec that later `close(0..2)`s must park its sockets above the stdio
   range first (see `runUdpListen`).
 
@@ -352,8 +351,8 @@ is marked `Channel.auxiliary`: frames/input still flow normally, but infrastruct
 keep display TTL occupied. `DISPLAY`/`XAUTHORITY` cross spawn/list plus broker
 `WorkerReady`/`WorkerMeta`, and the display CLI performs an authenticated X11 setup handshake
 before reporting readiness. TCP is disabled, teardown kills the exact process group and removes
-only owned lock/socket/auth files. The real-xterm stage in `smoke_display.zig` runs in BOTH
-smoke-mux and smoke-broker.
+only owned lock/socket/auth files. The real-xterm stage in `smoke_display.zig` runs in
+smoke-mux.
 
 ## External display sessions + the controller lease
 
@@ -388,8 +387,7 @@ selection offers/`set_scale` are NOT gated (they answer the daemon or describe t
 Controller death/detach hands the lease to the oldest eligible viewer by `Client.id` (the
 clients list is `swapRemove`d — its order is not age). `mux attach` grew
 `--read-only`/`--control`; appdrive attaches with `control:true`, its log side-connection and
-one-shot CLI attaches read-only. Covered by `src/smoke_display.zig` in BOTH smoke-mux and
-smoke-broker. **Watchers (`AttachReq.view_only`, capability `view_only`) are the terminal half
+one-shot CLI attaches read-only. Covered by `src/smoke_display.zig` in smoke-mux. **Watchers (`AttachReq.view_only`, capability `view_only`) are the terminal half
 of the lease:** the seat lease never gated terminal input, and `read_only` cannot, because
 one-shot `mux send`/`get-text` attach read-only precisely so they can TYPE without stealing the
 lease. A `view_only` client's `.input` (keys, pastes, mouse reports, query replies) and
@@ -440,7 +438,7 @@ it answered empty (`abandonPasteWaits`). A host offer (`offerSelection`/`offerPr
 the app's own selection source, and a replaced source is cancelled too; the GUI skips
 re-offering while the host clipboard still holds its own mirror of the app's copy
 (`clip_mirror`), so an app's rich selection is not cancelled for a text copy of itself.
-`src/smoke_paste.zig` drives real `wl-paste`/`wl-copy` in smoke-mux and smoke-broker.
+`src/smoke_paste.zig` drives real `wl-paste`/`wl-copy` in smoke-mux.
 
 ## Cast playback sessions
 

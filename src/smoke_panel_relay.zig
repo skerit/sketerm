@@ -1,4 +1,4 @@
-//! Native-panel mux relay stage shared by the smoke-mux and smoke-broker rigs.
+//! Native-panel mux relay stage of smoke-mux.
 
 const std = @import("std");
 const c = @import("c.zig").c;

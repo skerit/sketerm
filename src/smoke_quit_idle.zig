@@ -1,4 +1,4 @@
-//! Idle-upgrade race stage, shared by smoke-mux and smoke-broker.
+//! Idle-upgrade race stage of smoke-mux.
 //!
 //! An upgrading client used to probe `.list` + `job_list` and then send
 //! the unconditional `.shutdown`, so a session spawned between the probe

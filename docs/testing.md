@@ -145,8 +145,8 @@ platforms.
 
 | Step                       | What it drives                                        |
 |----------------------------|-------------------------------------------------------|
-| `zig build smoke-mux`      | daemon lifecycle, wire protocol, sessions; hosts the backlog / display / panel-relay / ticket sub-stages |
-| `zig build smoke-broker`   | broker + per-session-worker process isolation, running the same sub-stages |
+| `zig build smoke-mux`      | daemon lifecycle, wire protocol, sessions, peers and federation; the display, paste, panel-relay and ticket stages |
+| `zig build smoke-broker`   | per-session workers: exit hold, crash isolation, post-mortem log, broker restart and adoption |
 | `zig build smoke-udp`      | UDP transport and hole punching                       |
 | `zig build smoke-fs`       | the mux file service                                  |
 | `zig build smoke-fuse`     | the FUSE mount                                        |
@@ -174,21 +174,25 @@ mutation and aborts on divergence.
 
 ### Run the part, not the rig
 
-`smoke-e2e`, `smoke-mcp` and `smoke-web` are made of parts, each with a
-daemon, a window and folders of its own; four run side by side, and one
-that fails does not stop the others. Their names are in each rig's
-`SUITE` table.
+Most rigs are made of parts, each with a daemon, a window and folders of
+its own; four run side by side, and one that fails does not stop the
+others. Their names are in each rig's `SUITE`, which `smoke/partlist.zig`
+makes of a table (name, function); `smoke-lsp-gui` reads
+`SKETERM_SMOKE_LSP_GUI`, and so on.
 
 ```bash
 SKETERM_SMOKE_E2E=FILES,EDITOR_OPS zig build smoke-e2e   # names that begin so
 SKETERM_SMOKE_E2E=rest zig build smoke-e2e               # what did not pass last time
-SKETERM_SMOKE_MCP=WEB zig build smoke-mcp                # the same for the other two,
+SKETERM_SMOKE_MCP=WEB zig build smoke-mcp                # the same for every other one,
 SKETERM_SMOKE_WEB=LOGIN,PAST zig build smoke-web         # and SKETERM_SMOKE_JOBS=2 for all
 ```
 
 The output of a part is `zig-out/<rig>/<PART>.log`, its pictures are in
 `zig-out/`. A part that waits does so through `src/smoke/patience.zig`,
 never with one look after a fixed pause: that fails on a busy machine.
+A part should stay under half a minute. When one grows, look first at
+what it waits out (a delay of the program that has a knob for tests, a
+settle time, a program that starts), and then split it.
 The rigs build the browser helper they use, so `zig build fetch-cef` is
 all they need for the web parts.
 

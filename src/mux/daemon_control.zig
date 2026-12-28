@@ -296,7 +296,7 @@ comptime {
 /// parameter list because every new attach-time client property has
 /// to travel here: a field left out of this hop makes the worker see a
 /// DEFAULT and the whole feature silently never engage, which is why
-/// smoke-broker drives the real handoff.
+/// smoke-mux drives the real handoff.
 pub const PassedClient = struct {
     proto: u32,
     /// The client's decodable video codecs (hello `video_codecs`). Byte 1

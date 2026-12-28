@@ -1,5 +1,4 @@
-//! Host-clipboard paste into a forwarded app, shared by smoke-mux and
-//! smoke-broker.
+//! Host-clipboard paste into a forwarded app, a stage of smoke-mux.
 //!
 //! The daemon brain cannot read the host clipboard; a viewer can. This
 //! stage runs REAL wl-clipboard clients on a display session and proves:

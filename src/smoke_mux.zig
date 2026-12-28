@@ -1,8 +1,8 @@
-//! Mux daemon end-to-end smoke (headless, no display needed):
-//! daemon thread + real client over a temp socket. Exercises spawn,
-//! attach (snapshot), live event stream applied to a client-side
-//! Screen, detach/reattach with content intact, resize, list, kill,
-//! shutdown. `zig build smoke-mux`.
+//! Mux daemon end-to-end smoke (headless, no display needed): a real
+//! broker + a real client over a temp socket, in parts (`Parts`) with a
+//! broker each. BASE exercises spawn, attach (snapshot), live event
+//! stream applied to a client-side Screen, detach/reattach with content
+//! intact, resize, list, kill. `zig build smoke-mux`.
 
 const std = @import("std");
 const c = @import("c.zig").c;
@@ -10,6 +10,7 @@ const platform = @import("util/platform.zig");
 const client_mod = @import("mux/client.zig");
 const muxrig = @import("smoke/muxrig.zig");
 const patience = @import("smoke/patience.zig");
+const rigparts = @import("smoke/parts.zig");
 const wlscript = @import("smoke/wlscript.zig");
 const clock = @import("util/clock.zig");
 const pathz = @import("util/pathz.zig");
@@ -1083,84 +1084,70 @@ fn typeUntil(conn: *client_mod.Conn, mirror: *muxrig.Mirror, line: []const u8, w
     if (!(mirror.awaitText(conn, want, times, 10_000) catch fail(what ++ " (stream)"))) fail(what);
 }
 
-pub fn main(init: std.process.Init.Minimal) u8 {
-    // The daemon runs IN-PROCESS here, and its write() to a dropped
-    // client (the durability stage does exactly that) must EPIPE, not
-    // kill the smoke.
-    platform.ignoreSigpipe();
-    // This binary HOSTS a daemon (in a thread), so a display session's
-    // keeper is spawned as /proc/self/exe --keep = us. Answer it, or
-    // the keeper would re-run the whole smoke.
-    if (@import("mux/keep.zig").wanted(init.args.vector)) return @import("mux/keep.zig").serve();
-    // The built sketerm-mux binary (argv[1], from build.zig): the
-    // ticket stage spawns real --udp-listen / --udp-connect children,
-    // which this smoke binary cannot answer itself.
-    if (init.args.vector.len > 1)
-        _ = c.setenv("SKETERM_MUX_BIN", init.args.vector[1], 1);
-    // The built sketerm-mcp (argv[2], from build.zig): the peer stage's
-    // servers.
-    const mcp_bin: [*:0]const u8 = if (init.args.vector.len > 2) init.args.vector[2] else fail("argv[2] must name the sketerm-mcp binary (zig build smoke-mux passes it)");
-    // The broker below is a real process with no exec and no PDEATHSIG,
-    // and `fail` exits past every kill: the fence is what retires it and
-    // its workers when this harness is gone, by any exit path.
-    if (!lifetime.arm()) fail("lifetime fence");
-    // safety=true forces allocation tracking even in ReleaseFast (the
-    // repo's default optimize mode), where it is off by default — so
-    // the leak check below actually runs. It covers this process: the
-    // client-side mirrors, replicas and connections. The DAEMON side
-    // (unreclaimed pool mirrors, the per-commit pixel-encode scratch
-    // that once ballooned an animated forwarded app to 15GB — both
-    // exercised by realAppStage) is checked by the broker process and
-    // every worker it forks, and surfaces as the broker's exit status
-    // at the end (muxrig.waitBroker).
-    var gpa_state: std.heap.DebugAllocator(.{ .safety = true }) = .{};
-    defer if (gpa_state.deinit() == .leak) {
-        std.debug.print("smoke-mux: FAIL — the rig leaked memory (see GPA report above)\n", .{});
-        std.process.exit(1);
-    };
-    const allocator = gpa_state.allocator();
+pub const SUITE = PARTS.suite;
 
-    // On a capture-capable macOS build, the daemon would auto-enable
-    // winstream for every app-hosting session — which is correct in
-    // production but would divert this smoke's Wayland-pipe stages.
-    // Pin "off" so the suite runs the Linux-equivalent paths; the
-    // winstream stage opts back in explicitly.
-    _ = c.setenv("SKETERM_WINSTREAM", "off", 1);
+/// What a part runs, on a broker that serves `sock` or before there is one.
+const Part = struct {
+    run: *const fn (allocator: std.mem.Allocator, sock: []const u8, mcp: [*:0]const u8) void,
+    broker: bool = true,
+};
 
-    // linux-dmabuf v4 feedback needs a main DRM device, and CI hosts
-    // (and this repo's own containers) have no /dev/dri. /dev/null is
-    // a character device every host has: only its dev_t travels, and
-    // the smoke never allocates from it — pinning it here means the
-    // feedback stage runs everywhere instead of silently skipping.
-    if (c.getenv("SKETERM_MUX_DRM_DEVICE") == null)
-        _ = c.setenv("SKETERM_MUX_DRM_DEVICE", "/dev/null", 1);
+const PARTS = @import("smoke/partlist.zig").Of("mux", Part, &.{
+    .{ "PEER_LINKS", .{ .run = peerLinks, .broker = false } },
+    .{ "RELISTEN", .{ .run = relisten, .broker = false } },
+    .{ "PEERS", .{ .run = peers } },
+    .{ "BASE", .{ .run = base } },
+    .{ "DISPLAY", .{ .run = display } },
+    .{ "PEER_CALLIN", .{ .run = peerCallin, .broker = false } },
+    .{ "FACTS", .{ .run = facts } },
+    .{ "PANEL", .{ .run = panel } },
+});
 
-    // Runtime-dir removal: a daemon that lost its socket path gets it back
-    // and no client starts a second one. Real autostarted daemons, so it
-    // runs before this rig forks its own broker.
+/// Runtime-dir removal: a daemon that lost its socket path gets it back
+/// and no client starts a second one. Real autostarted daemons.
+fn relisten(allocator: std.mem.Allocator, _: []const u8, _: [*:0]const u8) void {
     @import("smoke_relisten.zig").run(allocator);
-    if (c.getenv("SKETERM_SMOKE_MUX_RELISTEN_ONLY") != null) {
-        std.debug.print("smoke-mux: PASS (relisten stage only)\n", .{});
-        return 0;
-    }
+}
 
-    var path_buf: [128]u8 = undefined;
-    const sock_path = std.fmt.bufPrint(&path_buf, "/tmp/sketerm-mux-smoke-{d}/mux.sock", .{c.getpid()}) catch unreachable;
+/// The computer and each session's program, command and title in LIST.
+fn facts(allocator: std.mem.Allocator, sock: []const u8, _: [*:0]const u8) void {
+    @import("smoke_facts.zig").run(allocator, sock);
+}
 
-    // The peer stage's broker settings (mail TTL, state home) are read
-    // when the broker starts.
-    @import("smoke_peers.zig").prepare();
+/// External display sessions + the controller lease, and a host paste into
+/// real wl-clipboard apps: what an attach asks for (the hub's path, the
+/// lease, the paste byte) rides the append-only handoff to the worker.
+fn display(allocator: std.mem.Allocator, sock: []const u8, _: [*:0]const u8) void {
+    @import("smoke_display.zig").run(allocator, sock);
+    @import("smoke_paste.zig").run(allocator, sock);
+}
 
-    // A real broker process, forked before any thread exists (its
-    // per-session workers fork from it); reaped after the shutdown
-    // frame below, where its exit status carries the daemon-side leak
-    // verdict.
-    const bpid = muxrig.forkBroker(RIG, sock_path);
+/// Correlated native-panel relay + panel-only attach isolation, and UDP
+/// connection tickets: an attached client's is minted by the worker, whose
+/// Daemon has an empty sock_path and must aim the listener via `broker_sock`.
+fn panel(allocator: std.mem.Allocator, sock: []const u8, _: [*:0]const u8) void {
+    @import("smoke_panel_relay.zig").run(allocator, sock);
+    @import("smoke_ticket.zig").run(allocator, sock);
+}
 
+/// Peer messaging between real MCP servers.
+fn peers(allocator: std.mem.Allocator, sock: []const u8, mcp: [*:0]const u8) void {
+    @import("smoke_peers.zig").run(allocator, sock, mcp);
+}
+
+/// Peer federation: isolated daemons of its own, a hub and its members.
+fn peerLinks(allocator: std.mem.Allocator, _: []const u8, mcp: [*:0]const u8) void {
+    @import("smoke_peers.zig").runFederation(allocator, mcp, .dialed);
+}
+
+fn peerCallin(allocator: std.mem.Allocator, _: []const u8, mcp: [*:0]const u8) void {
+    @import("smoke_peers.zig").runFederation(allocator, mcp, .calls_in);
+}
+
+/// Sessions, attaches and forwarded apps.
+fn base(allocator: std.mem.Allocator, sock_path: []const u8, _: [*:0]const u8) void {
     var conn = muxrig.connect(RIG, allocator, sock_path, "main");
-
-    // The computer and each session's program, command and title in LIST.
-    @import("smoke_facts.zig").run(allocator, sock_path);
+    defer conn.deinit();
 
     @import("smoke_spawn_limits.zig").runRejected(allocator, sock_path);
     @import("smoke_spawn_limits.zig").runAcceptedMaximum(allocator, sock_path);
@@ -1265,8 +1252,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // Scripted LINEAR linux-dmabuf import + durable synthetic-pool replay.
     dmabufStage(allocator, &conn, sock_path);
 
-    // Backlogged mcp client: gap + live-mirror resync (shared stage,
-    // also run against a real broker by smoke-broker).
+    // Backlogged mcp client: gap + live-mirror resync. The attach kind must
+    // survive the handoff to the worker, or the whole mcp streaming policy
+    // silently never engages.
     @import("smoke_backlog.zig").run(allocator, sock_path);
 
     // Native pipe with a REAL Wayland app + the compositor brain.
@@ -1285,8 +1273,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     isolatedStage(allocator, sock_path);
 
     // 512 KiB of client input into a child that is not reading: held
-    // by the daemon, delivered in order once the child wakes (shared
-    // stage, also run against a real broker by smoke-broker).
+    // by the daemon, delivered in order once the child wakes.
     @import("smoke_input_backlog.zig").run(allocator, sock_path);
     // And a keystroke typed while the child floods its terminal.
     @import("smoke_input_backlog.zig").runUnderFlood(allocator, sock_path);
@@ -1297,21 +1284,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // `sketerm mux` on a non-sketerm terminal: the in-terminal viewer.
     @import("smoke_tty.zig").run(allocator, sock_path);
 
-    // External display sessions + the controller lease (shared stage,
-    // also run against a real broker by smoke-broker).
-    @import("smoke_display.zig").run(allocator, sock_path);
-    @import("smoke_paste.zig").run(allocator, sock_path);
-
-    // Correlated native-panel relay + panel-only attach isolation. The
-    // shared broker run proves the capability fields survive fd handoff.
-    @import("smoke_panel_relay.zig").run(allocator, sock_path);
-
-    // UDP connection-ticket brokering (shared stage, also run against
-    // a real broker by smoke-broker — the worker-served mint differs).
-    @import("smoke_ticket.zig").run(allocator, sock_path);
-
     // A second client sees the session in LIST.
     var conn2 = muxrig.connect(RIG, allocator, sock_path, "second client");
+    defer conn2.deinit();
     conn2.sendFrame(.list, "") catch fail("list send");
     expectReply(&conn2, .welcome, "\"smoke\"", "list missing session");
 
@@ -1340,24 +1315,89 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     (conn.recvExpect(&.{.gone}) catch fail("gone")).deinit(allocator);
 
     // The daemon is idle now: a session spawned inside an upgrader's
-    // probe window must refuse `quit_idle` (shared stage, also run
-    // against a real broker by smoke-broker).
+    // probe window must refuse `quit_idle`. The broker answers it from
+    // its table of workers, so the race lives here.
     @import("smoke_quit_idle.zig").run(allocator, sock_path);
+}
 
-    // Peer messaging between real MCP servers (shared stage, also run by
-    // smoke-broker).
-    @import("smoke_peers.zig").run(allocator, sock_path, mcp_bin);
-    // Peer federation: two more isolated daemons, a hub and a member.
-    @import("smoke_peers.zig").runFederation(allocator, mcp_bin);
+pub fn main(init: std.process.Init.Minimal) u8 {
+    // The daemon runs IN-PROCESS here, and its write() to a dropped
+    // client (the durability stage does exactly that) must EPIPE, not
+    // kill the smoke.
+    platform.ignoreSigpipe();
+    // This binary HOSTS a daemon (in a thread), so a display session's
+    // keeper is spawned as /proc/self/exe --keep = us. Answer it, or
+    // the keeper would re-run the whole smoke.
+    if (@import("mux/keep.zig").wanted(init.args.vector)) return @import("mux/keep.zig").serve();
+    if (rigparts.wanted(SUITE)) return rigparts.run(SUITE, init.args.vector);
+    const part = PARTS.mine() orelse fail("no part of that name");
+    // The built sketerm-mux binary (argv[1], from build.zig): the
+    // ticket stage spawns real --udp-listen / --udp-connect children,
+    // which this smoke binary cannot answer itself.
+    if (init.args.vector.len > 1)
+        _ = c.setenv("SKETERM_MUX_BIN", init.args.vector[1], 1);
+    // The built sketerm-mcp (argv[2], from build.zig): the peer stage's
+    // servers.
+    const mcp_bin: [*:0]const u8 = if (init.args.vector.len > 2) init.args.vector[2] else fail("argv[2] must name the sketerm-mcp binary (zig build smoke-mux passes it)");
+    // The broker below is a real process with no exec and no PDEATHSIG,
+    // and `fail` exits past every kill: the fence is what retires it and
+    // its workers when this harness is gone, by any exit path.
+    if (!lifetime.arm()) fail("lifetime fence");
+    // safety=true forces allocation tracking even in ReleaseFast (the
+    // repo's default optimize mode), where it is off by default — so
+    // the leak check below actually runs. It covers this process: the
+    // client-side mirrors, replicas and connections. The DAEMON side
+    // (unreclaimed pool mirrors, the per-commit pixel-encode scratch
+    // that once ballooned an animated forwarded app to 15GB — both
+    // exercised by realAppStage) is checked by the broker process and
+    // every worker it forks, and surfaces as the broker's exit status
+    // at the end (muxrig.waitBroker).
+    var gpa_state: std.heap.DebugAllocator(.{ .safety = true }) = .{};
+    defer if (gpa_state.deinit() == .leak) {
+        std.debug.print("smoke-mux: FAIL — the rig leaked memory (see GPA report above)\n", .{});
+        std.process.exit(1);
+    };
+    const allocator = gpa_state.allocator();
 
-    // Shutdown; the broker retires (reaping its workers), unlinks its
-    // socket and reports the daemon-side leak verdict as its exit status.
-    conn2.sendFrame(.shutdown, "") catch fail("shutdown send");
-    conn.deinit();
-    conn2.deinit();
-    muxrig.waitBroker(RIG, bpid, 10_000);
-    muxrig.expectNoBusFolders(RIG, std.fs.path.dirname(sock_path).?);
-    muxrig.tidy(RIG, std.fs.path.dirname(sock_path).?);
+    // On a capture-capable macOS build, the daemon would auto-enable
+    // winstream for every app-hosting session — which is correct in
+    // production but would divert this smoke's Wayland-pipe stages.
+    // Pin "off" so the suite runs the Linux-equivalent paths; the
+    // winstream stage opts back in explicitly.
+    _ = c.setenv("SKETERM_WINSTREAM", "off", 1);
+
+    // linux-dmabuf v4 feedback needs a main DRM device, and CI hosts
+    // (and this repo's own containers) have no /dev/dri. /dev/null is
+    // a character device every host has: only its dev_t travels, and
+    // the smoke never allocates from it — pinning it here means the
+    // feedback stage runs everywhere instead of silently skipping.
+    if (c.getenv("SKETERM_MUX_DRM_DEVICE") == null)
+        _ = c.setenv("SKETERM_MUX_DRM_DEVICE", "/dev/null", 1);
+
+    var path_buf: [128]u8 = undefined;
+    const sock_path = std.fmt.bufPrint(&path_buf, "/tmp/sketerm-mux-smoke-{d}/mux.sock", .{c.getpid()}) catch unreachable;
+
+    // The peer stage's broker settings (mail TTL, state home) are read
+    // when the broker starts.
+    @import("smoke_peers.zig").prepare();
+
+    // A real broker process, forked before any thread exists (its
+    // per-session workers fork from it); reaped after the shutdown
+    // frame below, where its exit status carries the daemon-side leak
+    // verdict.
+    const bpid = if (part.broker) muxrig.forkBroker(RIG, sock_path) else 0;
+    if (!part.broker) muxrig.leaveUserHomes(RIG, sock_path);
+    part.run(allocator, sock_path, mcp_bin);
+
+    // The shutdown frame retires the broker (reaping its workers), and it
+    // must go cleanly: no signal, exit code 0 (`muxrig.waitBroker` decodes
+    // the rest).
+    if (part.broker) {
+        muxrig.shutdown(RIG, allocator, sock_path);
+        muxrig.waitBroker(RIG, bpid, 10_000);
+        muxrig.expectNoBusFolders(RIG, std.fs.path.dirname(sock_path).?);
+        muxrig.tidy(RIG, std.fs.path.dirname(sock_path).?);
+    }
     @import("smoke_peers.zig").tidy("smoke-mux");
 
     std.debug.print("smoke-mux: PASS\n", .{});
