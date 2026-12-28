@@ -16,6 +16,7 @@ const platform = @import("util/platform.zig");
 const muxrig = @import("smoke/muxrig.zig");
 const cutrelay = @import("smoke/cutrelay.zig");
 const patience = @import("smoke/patience.zig");
+const parts = @import("smoke/parts.zig");
 const client_mod = @import("mux/client.zig");
 const fsmount = @import("fsmount.zig");
 const desk = @import("fsmount/desk.zig");
@@ -1346,7 +1347,12 @@ fn basics(allocator: std.mem.Allocator, src: []const u8, mnt: []const u8) void {
     }
 }
 
-pub fn main() u8 {
+const PARTS = @import("smoke/partlist.zig").Of("fuse", *const fn (*Rig) void, &.{ .{ "SILENT", silentHost }, .{ "WAITS", waits }, .{ "FILES", files }, .{ "AWAY", hostAway } });
+pub const SUITE = PARTS.suite;
+
+pub fn main(init: std.process.Init.Minimal) u8 {
+    if (parts.wanted(PARTS.suite)) return parts.run(PARTS.suite, init.args.vector);
+    const part = PARTS.mine() orelse fail("no part of that name");
     // Teardown races (daemon gone before the last conn writes) must
     // surface as EPIPE, not kill the smoke. Same idiom as mux_main.
     platform.ignoreSigpipe();
@@ -1362,7 +1368,7 @@ pub fn main() u8 {
 
     var dir_buf: [64]u8 = undefined;
     const dir = std.fmt.bufPrint(&dir_buf, "/tmp/sketerm-smoke-fuse-{d}", .{c.getpid()}) catch unreachable;
-    var bufs: [4][128:0]u8 = undefined;
+    var bufs: [3][128:0]u8 = undefined;
     var r: Rig = .{
         .allocator = gpa_state.allocator(),
         .dir = dir,
@@ -1400,47 +1406,7 @@ pub fn main() u8 {
     }
     var state_buf: [64]u8 = undefined;
     if (!std.mem.eql(u8, r.state(&state_buf), "connected")) fail("the state of a connected mount");
-    noneInherited(&r);
-    basics(r.allocator, r.src, r.mnt);
-    stage("a name whose file was deleted on the other side");
-    madeAgain(&r);
-    madeAgainAfterLook(&r);
-    stage("a tree that is deleted on the other side while a program is in it");
-    walked(&r);
-    stage("a file that is replaced while others open it");
-    savedOver(&r);
-
-    stage("handover under load");
-    underLoad(&r, .handover);
-    stage("killed daemon under load");
-    underLoad(&r, .kill);
-    r.unmount();
-
-    stage("lost answers");
-    const front = std.fmt.bufPrintSentinel(&bufs[3], "{s}/relay.sock", .{dir}, 0) catch unreachable;
-    const relay = cutrelay.Relay.start(front, r.sock) catch fail("start the relay");
-    if (!r.mount(front, .{})) fail("mount over the relay");
-    lostAnswers(&r, relay);
-    poison(&r, relay);
-    stage("permissions of new files");
-    permissions(&r, relay, false);
-    stage("permissions of new files, older daemon");
-    permissions(&r, relay, true);
-    narrowing(&r, relay);
-    stage("files changed meanwhile");
-    meanwhile(&r, relay);
-    r.unmount();
-    if (!r.mount(front, .{ .question_ms = 300, .work_ms = 11_000 })) fail("mount over the relay again");
-    lateWrite(&r, relay);
-    r.unmount();
-    relay.stop();
-
-    away(&r);
-    silent(&r);
-    stage("a copy of the mount in another namespace");
-    copied(&r);
-    stage("an unmount while a program works there");
-    unmountedInUse(&r);
+    part(&r);
 
     r.stopBroker();
     // Never delete through a mount: what is behind it is not ours.
@@ -1448,4 +1414,67 @@ pub fn main() u8 {
     muxrig.tidy(RIG, dir);
     std.debug.print("smoke-fuse: OK\n", .{});
     return 0;
+}
+
+/// Everything that is done to files, on a connection that breaks and one that does not.
+fn files(r: *Rig) void {
+    noneInherited(r);
+    basics(r.allocator, r.src, r.mnt);
+    stage("a name whose file was deleted on the other side");
+    madeAgain(r);
+    madeAgainAfterLook(r);
+    stage("a tree that is deleted on the other side while a program is in it");
+    walked(r);
+    stage("a file that is replaced while others open it");
+    savedOver(r);
+
+    stage("handover under load");
+    underLoad(r, .handover);
+    stage("killed daemon under load");
+    underLoad(r, .kill);
+
+    const relay = behindRelay(r, .{});
+    stage("lost answers");
+    lostAnswers(r, relay);
+    poison(r, relay);
+    stage("permissions of new files");
+    permissions(r, relay, false);
+    stage("permissions of new files, older daemon");
+    permissions(r, relay, true);
+    narrowing(r, relay);
+    stage("files changed meanwhile");
+    meanwhile(r, relay);
+    r.unmount();
+    relay.stop();
+}
+
+/// A host whose answer to a write does not come, until the connection counts as lost.
+fn silentHost(r: *Rig) void {
+    const relay = behindRelay(r, .{ .question_ms = 300, .work_ms = 11_000 });
+    lateWrite(r, relay);
+    r.unmount();
+    relay.stop();
+}
+
+/// Programs that wait for the mount, and what must not wait for them.
+fn waits(r: *Rig) void {
+    r.unmount();
+    silent(r);
+    stage("a copy of the mount in another namespace");
+    copied(r);
+    stage("an unmount while a program works there");
+    unmountedInUse(r);
+}
+
+fn hostAway(r: *Rig) void {
+    r.unmount();
+    away(r);
+}
+
+/// Mount again, through a relay that can cut the connection.
+fn behindRelay(r: *Rig, limits: outage.Limits) cutrelay.Relay {
+    r.unmount();
+    const relay = cutrelay.Relay.start(at(r.dir, "relay.sock"), r.sock) catch fail("start the relay");
+    if (!r.mount(at(r.dir, "relay.sock"), limits)) fail("mount over the relay");
+    return relay;
 }
