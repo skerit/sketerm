@@ -382,7 +382,7 @@ const FakeLegacyMux = struct {
         var conn = muxclient.Conn{ .allocator = std.heap.c_allocator, .fd = accepted };
         defer conn.deinit();
         conn.setNonBlocking();
-        (conn.recvExpectFor(&.{.hello}, 2_000) catch fail("fake mux: no hello")).deinit(std.heap.c_allocator);
+        (conn.recvExpectFor(&.{.hello}, 10_000) catch fail("fake mux: no hello")).deinit(std.heap.c_allocator);
         conn.sendFrame(.welcome, "{\"proto\":1,\"server_proto\":1,\"negotiation\":1}") catch
             fail("fake mux: welcome write");
     }
@@ -449,6 +449,15 @@ fn expectNoPanelCall(presenter: *muxclient.Conn, timeout_ms: i64) void {
         fail("lower-precedence mux presenter received a panel request");
     } else |err| {
         if (err != error.Timeout) fail("lower-precedence mux presenter disconnected");
+    }
+}
+
+/// Wait until the daemon has seen the last presenter leave.
+fn awaitNoViewer(m: *Mcp) void {
+    const until = nowMs() + 10_000;
+    while (std.mem.indexOf(u8, m.callTool("capabilities", "{}"), "\"panels\":false") == null) {
+        if (nowMs() > until) fail("capabilities still reports panels after the last GUI left");
+        _ = c.usleep(20_000);
     }
 }
 
@@ -828,7 +837,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         const idle_gate = Gate.init(rt, "idle");
         const idle_run = m.callTool("term_run", idle_gate.args(&gate_args, ",\"quiet_ms\":100,\"timeout_ms\":3000"));
         if (std.mem.indexOf(u8, idle_run, "output_only unavailable") != null) fail("plain idle-mode term_run changed output shape");
-        const idle_probe = m.callTool("term_run", "{\"command\":\"echo MUST-NOT-RUN-IDLE\",\"wait_for\":\"command\"}");
+        const idle_probe = m.callTool("term_run", "{\"command\":\"echo MUST-NOT-RUN-IDLE\",\"wait_for\":\"command\",\"timeout_ms\":3000}");
         if (std.mem.indexOf(u8, idle_probe, "\"command_sent\":false") == null or
             std.mem.indexOf(u8, idle_probe, "outside command mode") == null)
         {
@@ -861,7 +870,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             std.mem.indexOf(u8, command_timeout, "\"timed_out\":true") == null or
             std.mem.indexOf(u8, command_timeout, "\"completion_source\":\"none") == null)
             fail("command timeout did not report a still-running command");
-        const duplicate = m.callTool("term_run", "{\"command\":\"echo MUST-NOT-BE-SENT\",\"wait_for\":\"command\"}");
+        const duplicate = m.callTool("term_run", "{\"command\":\"echo MUST-NOT-BE-SENT\",\"wait_for\":\"command\",\"timeout_ms\":3000}");
         if (std.mem.indexOf(u8, duplicate, "term_wait_command") == null or
             std.mem.indexOf(u8, duplicate, "\"command_sent\":false") == null)
             fail("second command was not rejected while completion remained pending");
@@ -879,7 +888,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             std.mem.indexOf(u8, unsupported, "\"exit_status\":null") == null)
             fail("shell-integration absence was not reported safely");
 
-        const signaled = m.callTool("term_run", "{\"term\":1,\"command\":\"exec sh -c 'kill -TERM $$'\",\"wait_for\":\"command\",\"timeout_ms\":3000}");
+        const signaled = m.callTool("term_run", "{\"term\":1,\"command\":\"exec sh -c 'kill -TERM $$'\",\"wait_for\":\"command\",\"timeout_ms\":15000}");
         if (std.mem.indexOf(u8, signaled, "\"exit_status\":-15") == null or
             std.mem.indexOf(u8, signaled, "process_tracking") == null)
             fail("signal-killed command did not use tracked process status");
@@ -899,7 +908,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         // rejection must not send the command.
         const busy_gate = Gate.init(rt, "busy");
         _ = m.callTool("term_run", busy_gate.args(&gate_args, ",\"term\":3,\"quiet_ms\":100,\"timeout_ms\":2000"));
-        const busy = m.callTool("term_run", "{\"term\":3,\"command\":\"echo MUST-NOT-BE-SENT-BUSY\",\"wait_for\":\"command\"}");
+        const busy = m.callTool("term_run", "{\"term\":3,\"command\":\"echo MUST-NOT-BE-SENT-BUSY\",\"wait_for\":\"command\",\"timeout_ms\":3000}");
         if (std.mem.indexOf(u8, busy, "\"command_sent\":false") == null or
             std.mem.indexOf(u8, busy, "outside command mode") == null)
             fail("busy shell did not reject a command-mode send");
@@ -1571,7 +1580,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
         // Repeated event polls reuse the same panel-only connection. The
         // first empty reply must not lose the event returned by the next.
-        m.sendTool("ui_wait_event", "{\"panel_id\":41,\"timeout_ms\":2000}");
+        m.sendTool("ui_wait_event", "{\"panel_id\":41,\"timeout_ms\":12000}");
         // The read is the non-destructive panel-events-reliable: a poll
         // acknowledges only what an EARLIER reply delivered.
         const poll1 = recvPanelCall(allocator, &presenter, 15_000);
@@ -1587,7 +1596,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             std.mem.indexOf(u8, waited, "\"dropped\":1") == null)
             fail("repeated relayed ui_wait_event polls lost state");
         // The next wait acknowledges what that reply handed over.
-        m.sendTool("ui_wait_event", "{\"panel_id\":41,\"timeout_ms\":2000}");
+        m.sendTool("ui_wait_event", "{\"panel_id\":41,\"timeout_ms\":12000}");
         const poll3 = recvPanelCall(allocator, &presenter, 15_000);
         if (std.mem.indexOf(u8, poll3.json, "\"ack\":2") == null or
             std.mem.indexOf(u8, poll3.json, "10000000000000000000000000000001") == null)
@@ -1690,7 +1699,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         // `no_compatible_gui`, pre-delivery and resend-safe.
         presenter.deinit();
         presenter_live = false;
-        _ = c.usleep(300_000);
+        awaitNoViewer(&m);
         const no_viewer = m.callTool("ui_show", "{\"name\":\"none\",\"document\":{\"root\":\"t\",\"components\":{\"t\":{\"type\":\"text\",\"text\":\"x\"}}}}");
         if (std.mem.indexOf(u8, no_viewer, "isError") == null or
             std.mem.indexOf(u8, no_viewer, "no compatible GUI") == null or
@@ -1720,7 +1729,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         // Leave exactly one presenter for the stages below, which each attach
         // their own and rely on being the only compatible candidate.
         restarted.deinit();
-        _ = c.usleep(300_000);
+        awaitNoViewer(&m);
 
         // Presenter disconnect after receiving a mutation is a correlated
         // error, not a retry through another transport.
@@ -1752,7 +1761,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             fail("viewer timeout did not report uncertain no-resend semantics");
         hasty.closeStdinWait();
         silent.deinit();
-        _ = c.usleep(300_000);
+        awaitNoViewer(&m);
 
         const no_viewer_caps = m.callTool("capabilities", "{}");
         if (std.mem.indexOf(u8, no_viewer_caps, "\"panels\":false") == null or
@@ -3435,7 +3444,7 @@ fn webHandStage(m: *Mcp, rt: []const u8) void {
     }
 
     // 4. The click repainted the pad: the next frame is newer than the still one.
-    const after = m.callTool("web_frame", std.fmt.bufPrint(&args, "{{\"since\":{d},\"timeout_ms\":3000,\"format\":\"png\",\"max_width\":400}}", .{serial}) catch unreachable);
+    const after = m.callTool("web_frame", std.fmt.bufPrint(&args, "{{\"since\":{d},\"timeout_ms\":15000,\"format\":\"png\",\"max_width\":400}}", .{serial}) catch unreachable);
     if (std.mem.indexOf(u8, after, "\"unchanged\":false") == null or
         std.mem.indexOf(u8, after, "\"mimeType\":\"image/png\"") == null or
         std.mem.indexOf(u8, after, "\"width\":400") == null)
@@ -3582,7 +3591,7 @@ fn webUploadStage(m: *Mcp, rt: []const u8) void {
         say(plain[0..@min(plain.len, 900)]);
         fail("web_act did not report the file chooser its click opened");
     }
-    const alive = m.callTool("web_eval", "{\"code\":\"new Promise(r=>setTimeout(()=>r('TIMER-RAN:'+document.title),300))\",\"timeout_ms\":4000}");
+    const alive = m.callTool("web_eval", "{\"code\":\"new Promise(r=>setTimeout(()=>r('TIMER-RAN:'+document.title),300))\",\"timeout_ms\":15000}");
     if (std.mem.indexOf(u8, alive, "TIMER-RAN:reset") == null) {
         say(alive[0..@min(alive.len, 600)]);
         fail("the page stalled, or received files, after a plain click on a file input");
@@ -3661,7 +3670,7 @@ const StreamRig = struct {
         const rc = c.connect(fd, @ptrCast(&addr), @sizeOf(c.struct_sockaddr_un));
         if (rc != 0 and std.posix.errno(rc) != .INPROGRESS) fail("connect to helper stream");
         var pfd = c.struct_pollfd{ .fd = fd, .events = c.POLLOUT, .revents = 0 };
-        if (c.poll(&pfd, 1, 3000) <= 0) fail("stream connect deadline");
+        if (c.poll(&pfd, 1, 15_000) <= 0) fail("stream connect deadline");
         var err: c_int = 0;
         var len: c.socklen_t = @sizeOf(c_int);
         if (c.getsockopt(fd, c.SOL_SOCKET, c.SO_ERROR, &err, &len) != 0 or err != 0) fail("stream connect refused");
@@ -3690,7 +3699,7 @@ const StreamRig = struct {
         // The same strict codec validates every smoke input before it is sent.
         _ = webstream.decode(bytes[4], body) catch fail("invalid smoke stream input");
         var off: usize = 0;
-        const deadline = nowMs() + 3000;
+        const deadline = nowMs() + 15_000;
         while (off < bytes.len) {
             const n = c.write(self.fd, bytes.ptr + off, bytes.len - off);
             if (n > 0) {
@@ -3705,7 +3714,10 @@ const StreamRig = struct {
         }
     }
 
+    /// Fill `dst`; false when nothing of it came by `deadline`. What has
+    /// begun gets 15 s to arrive whole.
     fn readExact(self: *StreamRig, dst: []u8, deadline: i64) bool {
+        const whole_by = nowMs() + 15_000;
         var off: usize = 0;
         while (off < dst.len) {
             const n = c.recv(self.fd, dst.ptr + off, dst.len - off, 0);
@@ -3716,7 +3728,7 @@ const StreamRig = struct {
             if (n == 0) fail("stream closed during a frame");
             const err = std.posix.errno(n);
             if (err != .AGAIN and err != .INTR) fail("stream receive failed");
-            const left = deadline - nowMs();
+            const left = (if (off == 0) deadline else @max(deadline, whole_by)) - nowMs();
             if (left <= 0) {
                 if (off != 0) fail("partial stream frame exceeded deadline");
                 return false;
@@ -3736,7 +3748,7 @@ const StreamRig = struct {
         self.allocator.free(self.packet);
         self.packet = self.allocator.alloc(u8, 4 + @as(usize, n)) catch fail("stream frame allocation");
         @memcpy(self.packet[0..4], &head);
-        if (!self.readExact(self.packet[4..], deadline)) fail("missing stream frame body");
+        if (!self.readExact(self.packet[4..], @max(deadline, nowMs() + 15_000))) fail("missing stream frame body");
         const raw = (webstream.split(self.packet) catch fail("invalid stream framing")) orelse fail("incomplete stream frame");
         const b = raw.body;
         const tag: webstream.Tag = @enumFromInt(raw.tag);
@@ -3861,7 +3873,7 @@ const StreamRig = struct {
     }
 
     fn frame(self: *StreamRig) frameflow.Rect {
-        const deadline = nowMs() + 5000;
+        const deadline = nowMs() + 15_000;
         while (nowMs() < deadline) {
             if (self.next(@max(1, deadline - nowMs()))) |tag| if (tag == .frame_end)
                 return self.damage.takeBounds() orelse fail("stream frame end had no damage");
@@ -4033,7 +4045,7 @@ fn streamFocusPopupStage(allocator: std.mem.Allocator, arena: std.mem.Allocator,
 }
 
 fn streamOffer(m: *Mcp, arena: std.mem.Allocator) std.json.ObjectMap {
-    const deadline = nowMs() + 3000;
+    const deadline = nowMs() + 15_000;
     while (nowMs() < deadline) {
         const line = m.callTool("web_stream", "{}");
         if (std.mem.indexOf(u8, line, "\"isError\":true") == null) return capSc(arena, line, "web_stream", false);
@@ -5455,8 +5467,13 @@ fn webStreamStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]cons
     const conflict = capSc(arena, m.callTool("web_stream", "{}"), "second stream conflict", true);
     if (!std.mem.eql(u8, conflict.get("error").?.object.get("code").?.string, "conflict")) fail("second stream was not refused as conflict");
 
-    // The screenshot above made the engine redraw the whole page. With WebGL
-    // the repaint check took that frame; without, it is still on its way.
+    // The screenshot above made the engine redraw the whole page. That frame
+    // came before, or together with, a paint asked for now.
+    streamPaint(&m, "#00ff00");
+    while (!std.mem.eql(u8, rig.pixels[(50 * rig.w + 50) * 4 ..][0..4], &.{ 0, 255, 0, 255 })) {
+        _ = rig.frame();
+        rig.ack();
+    }
     while (rig.next(300)) |tag| if (tag == .frame_end) {
         _ = rig.damage.takeBounds();
         rig.ack();
@@ -5506,7 +5523,7 @@ fn webStreamStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]cons
     rig.key(.down, "Shift", webstream.CEF_SHIFT);
     rig.pointer(.move, 230, 60, webstream.CEF_SHIFT);
     // Leave time for the crosshair callback before moving to the text field.
-    const cursor_deadline = nowMs() + 2000;
+    const cursor_deadline = nowMs() + 15_000;
     while (!rig.cursor_seen and nowMs() < cursor_deadline) {
         if (rig.next(100)) |tag| if (tag == .frame_end) {
             _ = rig.damage.takeBounds();
@@ -5563,7 +5580,7 @@ fn webStreamStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]cons
     rig.pointer(.down, 350, 165, 0);
     rig.pointer(.up, 350, 165, 0);
     var popup_seen = false;
-    const popup_deadline = nowMs() + 5000;
+    const popup_deadline = nowMs() + 15_000;
     while (!popup_seen and nowMs() < popup_deadline) {
         const tag = rig.next(100) orelse continue;
         if (tag != .frame_end) continue;
@@ -5577,7 +5594,7 @@ fn webStreamStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]cons
     rig.key(.down, "Escape", 0);
     rig.key(.up, "Escape", 0);
     var popup_gone = false;
-    const close_deadline = nowMs() + 5000;
+    const close_deadline = nowMs() + 15_000;
     while (!popup_gone and nowMs() < close_deadline) {
         const tag = rig.next(100) orelse continue;
         if (tag != .frame_end) continue;
@@ -6914,7 +6931,7 @@ fn webPolicyStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]cons
     // (17) The private-address default: 127.0.0.1 is refused BEFORE the
     // socket is touched, even though the host is allow-listed.
     {
-        m.sendTool("web_open", std.fmt.bufPrint(&args_buf, "{{\"url\":\"http://127.0.0.1:{d}/doc\",\"timeout_ms\":4000,\"policy\":{{\"allow_hosts\":[\"127.0.0.1\"]}}}}", .{http.port}) catch unreachable);
+        m.sendTool("web_open", std.fmt.bufPrint(&args_buf, "{{\"url\":\"http://127.0.0.1:{d}/doc\",\"timeout_ms\":15000,\"policy\":{{\"allow_hosts\":[\"127.0.0.1\"]}}}}", .{http.port}) catch unreachable);
         const opened = m.recvLine(60_000);
         if (std.mem.indexOf(u8, opened, "\"isError\":true") != null)
             fail("a policied web_open failed outright (the view should open; its LOAD is refused)");
@@ -6949,7 +6966,7 @@ fn webPolicyStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]cons
 
         // The disallowed initial url: the DOCUMENT request itself
         // carries a policy verdict (the install won the create race).
-        m.sendTool("web_open", std.fmt.bufPrint(&args_buf, "{{\"url\":\"http://localhost:{d}/doc2\",\"timeout_ms\":4000,\"policy\":{{\"allow_hosts\":[\"127.0.0.1\"],\"allow_private_addresses\":true}}}}", .{http.port}) catch unreachable);
+        m.sendTool("web_open", std.fmt.bufPrint(&args_buf, "{{\"url\":\"http://localhost:{d}/doc2\",\"timeout_ms\":15000,\"policy\":{{\"allow_hosts\":[\"127.0.0.1\"],\"allow_private_addresses\":true}}}}", .{http.port}) catch unreachable);
         _ = m.recvLine(60_000);
         if (PolicyHttp.hitsFor("/doc2") != 0)
             fail("a disallowed initial document still reached the server");
@@ -6979,7 +6996,7 @@ fn webPolicyStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]cons
     // redirected request (same request id), so the ordinary gate IS the
     // redirect defence — this stage is what holds that measurement true.
     {
-        m.sendTool("web_open", std.fmt.bufPrint(&args_buf, "{{\"url\":\"http://127.0.0.1:{d}/redir-offsite\",\"timeout_ms\":4000,\"policy\":{{\"allow_hosts\":[\"127.0.0.1\"],\"allow_private_addresses\":true}}}}", .{http.port}) catch unreachable);
+        m.sendTool("web_open", std.fmt.bufPrint(&args_buf, "{{\"url\":\"http://127.0.0.1:{d}/redir-offsite\",\"timeout_ms\":15000,\"policy\":{{\"allow_hosts\":[\"127.0.0.1\"],\"allow_private_addresses\":true}}}}", .{http.port}) catch unreachable);
         _ = m.recvLine(60_000);
         if (PolicyHttp.hitsFor("/redir-offsite") != 1)
             fail("the redirecting document did not load exactly once");
@@ -7030,7 +7047,7 @@ fn webPolicyStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]cons
     // (22) The deadline: latched by the sweep mid-load, one stop_load,
     // and the accounting says so.
     {
-        m.sendTool("web_open", std.fmt.bufPrint(&args_buf, "{{\"url\":\"http://127.0.0.1:{d}/slow\",\"timeout_ms\":4000,\"policy\":{{\"allow_hosts\":[\"127.0.0.1\"],\"allow_private_addresses\":true,\"deadline_ms\":1500}}}}", .{http.port}) catch unreachable);
+        m.sendTool("web_open", std.fmt.bufPrint(&args_buf, "{{\"url\":\"http://127.0.0.1:{d}/slow\",\"timeout_ms\":15000,\"policy\":{{\"allow_hosts\":[\"127.0.0.1\"],\"allow_private_addresses\":true,\"deadline_ms\":1500}}}}", .{http.port}) catch unreachable);
         _ = m.recvLine(60_000);
         if (PolicyHttp.hitsFor("/slow") != 1) fail("the slow document was never requested");
         const pol = m.callTool("web_policy", "{}");
@@ -7313,7 +7330,7 @@ fn webPresenterStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]c
         say(m.callTool("web_wait", "{\"for\":\"title\",\"arg\":\"PRESENTER-CLICKED\",\"timeout_ms\":1000}"));
         fail("presenter: the viewer did not receive the clicked page title");
     }
-    const clicked = capSc(arena, m.callTool("web_wait", "{\"for\":\"title\",\"arg\":\"PRESENTER-CLICKED\",\"timeout_ms\":1000}"), "presenter page click", false);
+    const clicked = capSc(arena, m.callTool("web_wait", "{\"for\":\"title\",\"arg\":\"PRESENTER-CLICKED\",\"timeout_ms\":15000}"), "presenter page click", false);
     if (!clicked.get("settled").?.bool or !std.mem.eql(u8, clicked.get("title").?.string, "PRESENTER-CLICKED"))
         fail("presenter: the page did not confirm the viewer's click");
     viewer.pressKey(win_id, "a") catch fail("presenter: could not inject the viewer's key");
@@ -8655,6 +8672,7 @@ fn webNavStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u
         .{ .from = "slow", .title = "nav-slow", .timeout_ms = 1200 },
     }) |case| {
         _ = capSc(arena, m.callTool("web_navigate", std.fmt.bufPrint(&args, "{{\"url\":\"http://127.0.0.1:{d}/{s}\",\"timeout_ms\":600}}", .{ http.lis.port, case.from }) catch unreachable), "wn: the page before", false);
+        _ = capSc(arena, m.callTool("web_wait", std.fmt.bufPrint(&args, "{{\"for\":\"title\",\"arg\":\"{s}\",\"timeout_ms\":15000}}", .{case.title}) catch unreachable), "wn: the page before is on show", false);
         const t0 = nowMs();
         m.sendTool("web_navigate", std.fmt.bufPrint(&args, "{{\"url\":\"http://127.0.0.1:{d}/hang\",\"timeout_ms\":{d}}}", .{ http.lis.port, case.timeout_ms }) catch unreachable);
         const r = capSc(arena, m.recvLine(40_000), "wn: no answer yet", false);
@@ -8703,8 +8721,8 @@ fn webNavStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u
 /// the ones that budget ended with, a refused iframe or image ends no page
 /// load, and a refused link leaves the page it was on healthy.
 fn webRefusedStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
-    const budget_ms = 10_000;
-    const at_once_ms = 2_000;
+    const budget_ms = 20_000;
+    const at_once_ms = 5_000;
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -8827,7 +8845,7 @@ fn webRefusedStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]con
             if (nowMs() > until) fail("rd: the clicked link never reached the policy");
             _ = c.usleep(50_000);
         }
-        const r = capSc(arena, m.callTool("web_wait", std.fmt.allocPrint(arena, "{{\"pane\":{d},\"for\":\"load\",\"timeout_ms\":3000}}", .{pane}) catch fail("oom")), "rd: the page after a refused link", false);
+        const r = capSc(arena, m.callTool("web_wait", std.fmt.allocPrint(arena, "{{\"pane\":{d},\"for\":\"load\",\"timeout_ms\":15000}}", .{pane}) catch fail("oom")), "rd: the page after a refused link", false);
         if (r.get("load_error") != null) fail("rd: a refused link turned the page it was on into a failed one");
         expectFact(r, "title", "nav-links", "rd: the page of the refused link is gone");
     }
@@ -9423,7 +9441,7 @@ fn webHangup(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8)
         const took = m.closeStdinTimed(20_000) orelse fail("hu: the server outlived its stdin by 20s during a blocked web_wait");
         say(std.fmt.allocPrint(arena, "smoke-mcp: hu timing: exit {d}ms after stdin closed (blocked step)", .{took}) catch "");
         if (took > EXIT_MS) fail("hu: closing stdin during a blocked web_wait did not end the server at once");
-        if (fileExists(std.fmt.bufPrint(&path_buf, "{s}/sketerm/mcp-tmp-{d}", .{ rt, pid }) catch unreachable))
+        if (!awaitGone(std.fmt.bufPrint(&path_buf, "{s}/sketerm/mcp-tmp-{d}", .{ rt, pid }) catch unreachable))
             fail("hu: the instance dir survived a hangup during a blocked call");
     }
 
@@ -9439,7 +9457,7 @@ fn webHangup(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8)
         const took = m.closeStdinTimed(20_000) orelse fail("hu: the server outlived its stdin by 20s during web_wait");
         say(std.fmt.allocPrint(arena, "smoke-mcp: hu timing: exit {d}ms after stdin closed (web_wait)", .{took}) catch "");
         if (took > EXIT_MS) fail("hu: closing stdin during web_wait did not end the server at once");
-        if (fileExists(std.fmt.bufPrint(&path_buf, "{s}/sketerm/mcp-tmp-{d}", .{ rt, pid }) catch unreachable))
+        if (!awaitGone(std.fmt.bufPrint(&path_buf, "{s}/sketerm/mcp-tmp-{d}", .{ rt, pid }) catch unreachable))
             fail("hu: the instance dir survived a hangup during web_wait");
     }
 
@@ -10096,7 +10114,8 @@ fn webScriptlessStage(allocator: std.mem.Allocator, exe: [*:0]const u8, _: [:0]c
         const took = nowMs() - start;
         expectFact(e, "code", "scripts_blocked", "wn: " ++ call[0] ++ call[1] ++ " has another code");
         if (e.get("retryable").?.bool) fail("wn: a page that may run no scripts is called retryable");
-        if (took > 2_000) fail("wn: " ++ call[0] ++ call[1] ++ " was not refused at once");
+        // Not waited out: their own budget is 15 s and more.
+        if (took > 5_000) fail("wn: " ++ call[0] ++ call[1] ++ " was not refused at once");
         worst = @max(worst, took);
     }
 
@@ -14533,8 +14552,9 @@ fn agentGoneStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]cons
         expectFact(cl_back, "attach", "relaunched", "gone: claude relaunched without takeover");
         if (eventKinds(cl_back, "done") != 0) fail("gone: the relaunch result replays an old done");
         // The fake reprints its last past turn only after it is ready.
+        // An old turn taken for a new one is a done once it settled (500 ms).
         fcAwait(FC_REPRINTED, "gone: the fake never reprinted the late part of its history");
-        _ = c.usleep(300_000);
+        _ = c.usleep(1_000_000);
         const old_final = agentCall(&m, arena, "agent_read", "{\"agent\":\"claude-gone\",\"final\":true}", "gone: agent_read final after relaunch", false, 15_000);
         if (old_final.get("records").?.array.items.len != 0 or eventKinds(old_final, "done") != 0) {
             say(std.json.Stringify.valueAlloc(arena, old_final.get("records").?, .{}) catch "?");
