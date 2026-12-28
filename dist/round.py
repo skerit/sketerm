@@ -88,7 +88,7 @@ CHECKS = ("check-core", "portable-x86_64-linux-musl", "portable-aarch64-macos")
 
 class Part:
     def __init__(self, name, argv, needs="", kinds="", env=None, alone=False):
-        self.name, self.argv, self.needs, self.env = name, [str(a) for a in argv], set(needs.split()), env or {}
+        self.name, self.argv, self.needs, self.env = name, [str(a) for a in argv or ()], set(needs.split()), env or {}
         self.kinds, self.alone = kinds.split(), alone
         self.took = None  # {seconds, cores, megabytes} of last time
         self.process = self.group = self.started = None
@@ -133,23 +133,21 @@ def fixed_parts():
     for some in (public[i:i + 6] for i in range(0, len(public), 6)):  # short ones, on one browser
         parts.append(Part(f"public/{some[0][5:7]}-{some[-1][5:7]}", [*python, ROOT / "dist/test-web-public.py", *browser,
                                                                     *(w for t in some for w in ("--test", t))], needs, "helper"))
-    parts.append(Part("round/map", [*python, ROOT / "dist/test-round-map.py"]))
+    parts += [Part("round/map", [*python, ROOT / "dist/test-round-map.py"]), Part("round/rounds", [*python, ROOT / "dist/test-round.py"])]
     zig16 = older_zig()
-    if zig16:
-        parts.append(Part("zig16/format", [zig16, "fmt", "--check", "src", "build.zig"]))
-        parts.append(Part("zig16/compiles", [zig16, "build", "check-all", "-j4", "--summary", "failures"], env={"ZIG_PROGRESS": "0"}))
-    else:
-        say("round: NOT CHECKED: no Zig 0.16 here ($SKETERM_ZIG16), so nobody knows whether it still compiles the tree")
+    parts += [Part("zig16/format", zig16 and [zig16, "fmt", "--check", "src", "build.zig"]),
+              Part("zig16/compiles", zig16 and [zig16, "build", "check-all", "-j4", "--summary", "failures"], env={"ZIG_PROGRESS": "0"})]
     return parts
 
 
 def rig_parts(program):
-    """The parts of the rigs in one built program, as it names them itself."""
+    """The parts of the rigs in one built program, as it names them itself; an error when RIGS names others."""
     listed = subprocess.run([BIN / next(n for n, r in RIGS.items() if r.program == program), "--list-parts"],
                             capture_output=True, text=True, timeout=20, check=True).stdout
+    lines = [(line.split() + ["", "", ""])[:4] for line in listed.splitlines()]
+    check_table(program, {line[0] for line in lines}, "says --list-parts")
     parts = []
-    for line in listed.splitlines():
-        rig_name, variable, name, alone = (line.split() + ["", "", ""])[:4]
+    for rig_name, variable, name, alone in lines:
         rig = RIGS[rig_name]
         short = rig_name.removeprefix("smoke-")
         needs, kinds = rig.needs + " " + rig.program, rig.kinds
@@ -171,9 +169,19 @@ def check_rigs_are_all_here():
     missing = files - set(RIGS)
     if missing:
         sys.exit("round: not in RIGS of dist/round.py: " + ", ".join(sorted(missing)))
+    for program in {r.program for r in RIGS.values()}:
+        table = ROOT / "src" / f"smoke_{program.replace('-', '_')}.zig"
+        check_table(program, set(re.findall(r'^    pub const @"([\w-]+)" = @import', table.read_text(), re.M)), f"has {table.name}")
     for f in glob.glob(str(ROOT / "src/smoke_*.zig")):
         if re.search(r"^const SUITE\b", Path(f).read_text(), re.M):
             sys.exit(f"round: SUITE in {f} must be `pub`, or its parts are not seen")
+
+
+def check_table(program, there, who):
+    """The rigs a program holds are those that RIGS gives it, or one of them never runs."""
+    ours = {name for name, r in RIGS.items() if r.program == program}
+    if there != ours:
+        sys.exit(f"round: {program} {who} other rigs than RIGS of dist/round.py: {', '.join(sorted(there ^ ours))}")
 
 
 def older_zig():
@@ -379,10 +387,12 @@ class Round:
 
     def wanted(self, part):
         o = self.options
+        if o.no_zig16 and part.name.startswith("zig16/"):
+            return False
         if self.change and not self.change.touches(part.name):
             self.untouched += 1
             return False
-        if o.rest and part.name in self.passed_before:
+        if o.rest and part.name in self.passed:
             return False
         return not o.parts or any(part.name.startswith(p.removeprefix("smoke-")) for p in o.parts)
 
@@ -394,8 +404,17 @@ class Round:
             if round_map.ENGINE in p.expected("programs", ()) and "helper" not in p.kinds:
                 p.kinds.append("helper")
             if self.wanted(p):
-                self.waiting.append(p)
+                self.passed.discard(p.name)
+                if p.argv:
+                    self.waiting.append(p)
+                else:
+                    self.failed[p.name] = "NOT CHECKED: no Zig 0.16 here ($SKETERM_ZIG16)"
         self.waiting.sort(key=lambda p: (p.alone, -p.expected("seconds", 45)))
+        self.remember_passed()
+
+    def remember_passed(self):
+        """For `rest`: what passed and was not asked for again since, whether that then ran, failed or was cut off."""
+        (OUT / "passed").write_text("".join(name + "\n" for name in sorted(self.passed)))
 
     # -- the build
 
@@ -451,6 +470,8 @@ class Round:
                     short = name.removeprefix("smoke-")
                     if rig.program not in self.ready and (not self.options.parts or any(short.startswith(p.split("/")[0]) for p in self.options.parts)):
                         self.failed[short] = f"not run: {rig.program} did not build"
+                        self.passed -= {p for p in self.passed if p.split("/")[0] == short}
+                self.remember_passed()
             for p in [p for p in self.waiting if p.needs - self.ready]:
                 self.waiting.remove(p)
                 self.failed[p.name] = "not run: " + ", ".join(sorted(p.needs - self.ready)) + " did not build"
@@ -573,8 +594,8 @@ class Round:
                 self.failed[part.name] = why + f" ({rel(part.log)})"
             else:
                 self.done.append(part.name)
-                with open(OUT / "passed", "a") as f:
-                    f.write(part.name + "\n")
+                self.passed.add(part.name)
+                self.remember_passed()
                 now = dict(seconds=round(part.seconds, 1))
                 if part.group:
                     now |= dict(cores=round(part.cpu / max(part.seconds, 0.1), 2), megabytes=part.peak, programs=sorted(part.programs))
@@ -585,9 +606,8 @@ class Round:
         self.finished = []
         if self.options.changed:
             self.change = change()
-        self.passed_before = set((OUT / "passed").read_text().split("\n")) if self.options.rest and (OUT / "passed").exists() else set()
-        if not self.options.rest and not self.options.parts and not self.options.changed:
-            (OUT / "passed").unlink(missing_ok=True)
+        everything = not (self.options.rest or self.options.parts or self.options.changed)
+        self.passed = set() if everything or not (OUT / "passed").exists() else set((OUT / "passed").read_text().split())
         if self.options.map:
             shutil.rmtree(COVERAGE, ignore_errors=True)
             COVERAGE.mkdir(parents=True)
@@ -679,6 +699,10 @@ class Round:
             say(f"round: others kept {others:.1f} of its {THREADS} threads busy meanwhile, so it took longer than it needs")
         if late:
             say(f"round: FAILED, it takes at most {LIMIT} s")
+        if any(name.startswith("zig16/") and why.startswith("NOT CHECKED") for name, why in self.failed.items()):
+            say("round: FAILED, nobody looked whether Zig 0.16 still compiles the tree (--no-zig16: go without)")
+        elif self.options.no_zig16:
+            say("round: nobody looked whether Zig 0.16 still compiles the tree, as asked")
         return 1 if self.failed or late else 0
 
 
@@ -809,6 +833,7 @@ def main():
     args.add_argument("--list", action="store_true", help="the names, with the numbers of last time")
     args.add_argument("--changed", action="store_true", help="only the parts the change can touch, since the last --map")
     args.add_argument("--map", action="store_true", help="run everything with coverage and write the map for --changed")
+    args.add_argument("--no-zig16", action="store_true", help="do not look whether Zig 0.16 compiles the tree; without it, not finding one is a failure")
     args.add_argument("--no-limit", action="store_true", help="do not end after 10 minutes")
     args.add_argument("--load", type=float, default=BUSY, help=f"how much of the threads the parts together may need ({BUSY})")
     options = args.parse_args()

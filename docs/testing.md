@@ -100,7 +100,8 @@ and ends whatever it leaves running. Logs are in `zig-out/round/logs/`, the numb
 in `zig-out/round/times.tsv`, and what the scheduler remembers in `~/.cache/sketerm/round/`.
 
 **The round fails when it takes more than 10 minutes**, and prints the ten slowest parts each
-time. There is no second try: a part that fails has failed. A rig that fails on a busy machine has
+time. There is no second try: a part that fails has failed, and `rest` runs it until it passes,
+whichever call it failed in. A rig that fails on a busy machine has
 a limit that is too short or looks once. A part that MEASURES time goes into `.alone` of its
 `SUITE` and then runs with nothing beside it.
 
@@ -108,10 +109,12 @@ What runs once instead of twice, and why nothing is lost: `test-core` is only bu
 of it runs in `test`; Zig 0.16 looks at everything (`check-all`: the GUI, the daemon, the MCP
 server, the browser helper, both test roots and all rigs) and writes no program, as a compile error
 is all that Zig can find there that 0.17 does not; the portable daemon is built for musl and for
-macOS in the same graph.
+macOS in the same graph. A machine without Zig 0.16 fails the round, unless `--no-zig16` asks to
+go without; then the last line says so.
 
 A new rig goes into one of the three `smoke_rigs_*.zig` and into `RIGS` of `dist/round.py`; the
-round refuses to start without. `SUITE` is `pub`, or the round does not see the parts.
+round refuses to start when one of the two is missing (`dist/test-round.py` tests that and
+`rest`). `SUITE` is `pub`, or the round does not see the parts.
 
 **`--changed` never guesses.** `dist/round.py --map` runs everything with `coverage.c` in every
 program and writes down which part runs which function, with a hash of each (`dist/round_map.py`,
