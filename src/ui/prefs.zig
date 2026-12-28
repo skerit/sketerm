@@ -984,17 +984,69 @@ fn addSpinRowF32Step(
     const row = c.adw_spin_row_new(adj, step, digits);
     c.adw_preferences_row_set_title(@ptrCast(@alignCast(row)), title);
     c.adw_action_row_set_subtitle(@ptrCast(@alignCast(row)), subtitle);
-    const sctx = ctx.allocator.create(SpinF32Ctx) catch return;
+    connectSpinF32(row.?, ctx, field, on_change) catch return;
+    c.adw_preferences_group_add(group, @ptrCast(@alignCast(row)));
+}
+
+fn connectSpinF32(row: *c.GtkWidget, ctx: *Ctx, field: *f32, on_change: *const fn (*Ctx) void) !void {
+    const sctx = try ctx.allocator.create(SpinF32Ctx);
     sctx.* = .{ .allocator = ctx.allocator, .parent = ctx, .field = field, .on_change = on_change };
     _ = c.g_signal_connect_data(row, "notify::value", @ptrCast(&spinF32Changed), @ptrCast(sctx), @ptrCast(cast.destroyCtx(SpinF32Ctx)), c.G_CONNECT_DEFAULT);
-    c.adw_preferences_group_add(group, @ptrCast(@alignCast(row)));
 }
 
 fn spinF32Changed(spin: *c.AdwSpinRow, _: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
     const sctx = cast.userData(SpinF32Ctx, user);
     const v: f32 = @floatCast(c.adw_spin_row_get_value(spin));
+    if (readsTheSame(sctx.field.*, v, c.adw_spin_row_get_digits(spin))) return;
     sctx.field.* = v;
     sctx.on_change(sctx.parent);
+}
+
+/// Whether a row shows both as one text. GTK reads that text back when somebody leaves the row, so a 1.25 that is
+/// shown as "1.2" comes back as 1.2 although nobody typed.
+fn readsTheSame(a: f32, b: f32, digits: c_uint) bool {
+    var bufs: [2][64]u8 = undefined;
+    var texts: [2][]const u8 = undefined;
+    for ([_]f32{ a, b }, &bufs, &texts) |v, *buf, *text| {
+        const n = c.snprintf(buf, buf.len, "%.*f", @as(c_int, @intCast(digits)), @as(f64, v));
+        if (n < 0 or n >= buf.len) return false;
+        text.* = buf[0..@intCast(n)];
+    }
+    return std.mem.eql(u8, texts[0], texts[1]);
+}
+
+test "Preferences: a number field that is left without typing keeps the exact value" {
+    // Run only with an explicitly supplied isolated display.
+    const opt_in = c.getenv("SKETERM_TEST_BROWSER_UI") orelse return error.SkipZigTest;
+    if (!std.mem.eql(u8, std.mem.span(opt_in), "1")) return error.SkipZigTest;
+    const t = std.testing;
+    try t.expect(c.gtk_init_check() != 0);
+    c.adw_init();
+    const Saves = struct {
+        var count: usize = 0;
+        fn note(_: *Ctx) void {
+            count += 1;
+        }
+    };
+    Saves.count = 0;
+    var ctx: Ctx = undefined;
+    ctx.allocator = t.allocator;
+    var delay: f32 = 1.25;
+    const adj = c.gtk_adjustment_new(delay, 0, 6, 0.5, 5, 0);
+    const row = c.adw_spin_row_new(adj, 0.5, 1).?;
+    _ = c.g_object_ref_sink(row);
+    defer c.g_object_unref(row);
+    try connectSpinF32(row, &ctx, &delay, &Saves.note);
+
+    const spin: *c.AdwSpinRow = @ptrCast(@alignCast(row));
+    c.adw_spin_row_update(spin); // what leaving the field does
+    try t.expectEqual(@as(f32, 1.25), delay);
+    try t.expectEqual(@as(usize, 0), Saves.count);
+
+    c.gtk_editable_set_text(@ptrCast(@alignCast(row)), "1.3");
+    c.adw_spin_row_update(spin);
+    try t.expectEqual(@as(f32, 1.3), delay);
+    try t.expectEqual(@as(usize, 1), Saves.count);
 }
 
 fn addSwitchRow(
