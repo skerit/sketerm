@@ -13,13 +13,14 @@
 //!     the marker and echo typed input; the doctor probe
 //!     (`attachprobe.probeAt`) must say `attached`; `.shutdown` must end
 //!     the adopted session.
-//!     Asked for the whole computer's list, the old worker gives its own.
+//!     Asked for the whole computer's list, a worker from before 0.2.7
+//!     gives its own.
 //!   reverse: the roles swapped. This build's broker and worker hand over
 //!     (`quit_idle` + `handover` sent directly: both carry the dev build
 //!     id, so `upgradeStaleIdle` correctly sees nothing stale), the OLD
 //!     broker adopts this build's worker, and the same attach, probe and
-//!     shutdown checks run through it. The old broker leaves the worker's
-//!     question for the whole computer unanswered; its own list follows.
+//!     shutdown checks run through it. A broker from before 0.2.7 leaves the
+//!     worker's question for the whole computer unanswered; its own list follows.
 //!
 //!   refused cut: this build leaves the record of a cut whose target refused a
 //!     write (`fsjournal.Refused`). The old daemon must not delete its source at
@@ -253,6 +254,13 @@ const Retry = struct {
     }
 };
 
+/// Whether baseline `short` is from before 0.2.7. Those take the key of a UDP connection as an argument, not on stdin,
+/// and do not list the whole computer. No newer baseline belongs in this list.
+fn before027(short: []const u8) bool {
+    for ([_][]const u8{ "e991f1b0", "4e95f488", "8bc57f22", "7ea2365d", "e628bbad" }) |old| if (std.mem.eql(u8, short, old)) return true;
+    return false;
+}
+
 /// Ask for the whole computer on a connection attached to `SESSION`
 /// (`wire.HOST_SCOPE`): whether that is what came. Either way the session
 /// itself is listed. `retry_ms` as for `guiAttach`.
@@ -466,10 +474,14 @@ fn udp(allocator: std.mem.Allocator, w: *const World, listener: []const u8, brid
 }
 
 /// `forward` and `reverse` of the UDP path: the key goes to the bridge over
-/// stdin, and was an argument before.
+/// stdin, and was an argument before 0.2.7.
 fn udpForward(allocator: std.mem.Allocator, w: *const World, short: []const u8, old_bin: []const u8, head_bin: []const u8) void {
     step("{s} forward: UDP to the old computer", .{short});
     udp(allocator, w, old_bin, head_bin) catch |err| fail("{s}", .{@errorName(err)});
+    if (!before027(short)) {
+        step("{s} forward: UDP with an old sketerm-mux beside this build's client", .{short});
+        return udp(allocator, w, old_bin, old_bin) catch |err| fail("{s}", .{@errorName(err)});
+    }
     step("{s} forward: UDP with an old sketerm-mux beside this build's client says so at once", .{short});
     const began = nowMs();
     if (udp(allocator, w, old_bin, old_bin)) fail("an old bridge took the key from stdin", .{}) else |err| if (err != error.UdpBridgeEnded or nowMs() - began > 5_000) fail("{s} after {d} ms", .{ @errorName(err), nowMs() - began });
@@ -485,7 +497,7 @@ fn udpReverse(allocator: std.mem.Allocator, w: *const World, short: []const u8, 
         \\exec "{s}" "$1" "$2" "$3" "$key"
         \\
     , .{old_bin});
-    udp(allocator, w, head_bin, as_before) catch |err| fail("{s}", .{@errorName(err)});
+    udp(allocator, w, head_bin, if (before027(short)) as_before else old_bin) catch |err| fail("{s}", .{@errorName(err)});
 }
 
 fn forward(allocator: std.mem.Allocator, n: usize, short: []const u8, old_bin: [:0]const u8, head_bin: [:0]const u8) void {
@@ -511,7 +523,10 @@ fn forward(allocator: std.mem.Allocator, n: usize, short: []const u8, old_bin: [
         if (!conn.caps.worker_handover) fail("old broker does not advertise worker_handover", .{});
         // Every baseline calls its build "unknown", and a process asks one build only so often.
         upgrade.budget = .{};
-        if (!conn.upgradeStaleIdle(allocator, null)) fail("upgradeStaleIdle did not retire the old broker (server build '{s}')", .{conn.serverBuild()});
+        // Git stamps neither build, so only their versions tell them apart: one of the same version goes when a person says so.
+        var answer: upgrade.Answer = .{};
+        const same = std.mem.eql(u8, conn.serverVersion(), upgrade.Build.mine.version);
+        if (!(if (same) conn.handOver(allocator, &answer) else conn.upgradeStaleIdle(allocator, null))) fail("upgradeStaleIdle did not retire the old broker (server build '{s}')", .{conn.serverBuild()});
     }
     waitExit(old_pid, STEP_MS, "handover");
     if (!alive(before.pid)) fail("the session died with the old broker", .{});
@@ -525,8 +540,8 @@ fn forward(allocator: std.mem.Allocator, n: usize, short: []const u8, old_bin: [
     awaitMeta(allocator, w.sock(), STEP_MS);
     step("{s} forward: GUI attach to the adopted old worker", .{short});
     guiAttach(allocator, w.sock(), marker, 2, false, 0);
-    step("{s} forward: an old worker lists itself when asked for the computer", .{short});
-    if (hostListed(allocator, w.sock(), 0)) fail("an old worker answered for the whole computer", .{});
+    step("{s} forward: an old worker is asked for the computer", .{short});
+    if (hostListed(allocator, w.sock(), 0) == before027(short)) fail("only a worker from before 0.2.7 lists itself alone", .{});
     step("{s} forward: doctor attach probe", .{short});
     doctorProbe(allocator, w.sock(), l, 0);
     step("{s} forward: shutdown ends the adopted session", .{short});
@@ -559,8 +574,8 @@ fn reverse(allocator: std.mem.Allocator, n: usize, short: []const u8, old_bin: [
     awaitMeta(allocator, w.sock(), STEP_MS);
     step("{s} reverse: GUI attach through the old broker", .{short});
     guiAttach(allocator, w.sock(), marker, 3, false, OLD_DROP_MS);
-    step("{s} reverse: this build's worker lists itself, its old broker does not answer", .{short});
-    if (hostListed(allocator, w.sock(), OLD_DROP_MS)) fail("an old broker answered for the whole computer", .{});
+    step("{s} reverse: this build's worker is asked for the computer, which its old broker knows", .{short});
+    if (hostListed(allocator, w.sock(), OLD_DROP_MS) == before027(short)) fail("only a broker from before 0.2.7 leaves the computer out", .{});
     step("{s} reverse: doctor attach probe", .{short});
     doctorProbe(allocator, w.sock(), l, OLD_DROP_MS);
     std.debug.print(RIG ++ ": SKIP [{s} reverse]: an old client attaching (no old client binary is built; see the rig header)\n", .{short});
