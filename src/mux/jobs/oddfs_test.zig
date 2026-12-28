@@ -359,12 +359,27 @@ const as_exfat =
     \\
 ;
 
+/// `looks` gets what the jobs and daemons with a `late_disk` ask to be told about a file.
+const all_looks =
+    \\export looks=$PWD/looks
+    \\
+;
+
+/// `older`: from now on the daemon on `box` does not know that only names are asked for, and lists all as ever.
+const older_box =
+    \\older() {
+    \\  printf '#!/usr/bin/env python3\nimport os\nwhile text := os.read(0, 1 << 16): os.write(1, text.replace(b"\\"only\\":", b"\\"none\\":"))\n' > strip; chmod +x strip
+    \\  sed -i "s,^XDG,$PWD/strip | XDG," ssh
+    \\}
+    \\
+;
+
 /// `late` is a disk that takes writes late (`latefs.py`), and refuses them while the file `bad` is there. The
 /// jobs, and the daemons here and on `box`, are told that it is an ext4 one, or another `disk`, but for a `server`.
 const late_disk =
     \\inject=fstatfs:poke_exit=@arg2=${disk-53ef000000000000}
     \\command -v python3 >/dev/null && strace -qq -o log -e inject=$inject true 2>/dev/null || { echo skip; exit; }
-    \\printf '#!/bin/sh\nexec strace -f -qq -o /dev/null -e trace=fstatfs -e inject=%s "%s" "$@"\n' "$inject" "$mux" > poked
+    \\printf '#!/bin/sh\nexec strace -f -qq -A -o "${looks:-/dev/null}" -e trace=fstatfs${looks:+,%%%%stat} -e inject=%s "%s" "$@"\n' "$inject" "$mux" > poked
     \\chmod +x poked; [ -n "${server-}" ] || mux=$PWD/poked; mkdir late; python3 latefs.py late $PWD/bad 2>/dev/null || { echo skip; exit; }
     \\serve() {
     \\  (XDG_RUNTIME_DIR=$PWD/$1 XDG_STATE_HOME=$PWD/$1 $mux --proxy </dev/null >/dev/null 2>&1 &)
@@ -704,6 +719,24 @@ test "a cut finds one lost name among hundreds, and among others like it" {
     );
 }
 
+test "a cut looks at no other file in the folder that it goes to" {
+    try expect(as_exfat ++ other_box ++ all_looks ++ late_disk ++
+        \\for how in '"dst_host":"ssh:box"' '"dst_host":""'; do
+        \\  mkdir late/$k; for i in $(seq 300); do : > late/$k/other$i; done; : > looks; to=late/$k; late_cut; ended
+        \\  echo $(grep -c 'late/.*other' looks) of $(($(ls $to | wc -l) - 24)); grep -q 'late/.*/7"' looks || echo not traced
+        \\done
+        \\
+    ,
+        \\done
+        \\0
+        \\0 of 300
+        \\done
+        \\0
+        \\0 of 300
+        \\
+    );
+}
+
 test "a cut onto a disk that knows no case replaces a file with the same name in other letters" {
     try expect(as_exfat ++ other_box ++ late_disk ++
         \\at=QUARANTINE; echo case > bad; for how in '"dst_host":"ssh:box"' '"dst_host":""'; do
@@ -745,19 +778,26 @@ test "a cut finds a lost folder of which one file is left out, and one that nobo
 }
 
 test "a cut whose last renames never got to the disk keeps the files that are not there" {
-    try expect(as_exfat ++ other_box ++ late_disk ++
-        \\for how in '"dst_host":"ssh:box"' '"dst_host":""'; do
+    try expect(as_exfat ++ other_box ++ older_box ++ late_disk ++
+        \\there='"dst_host":"ssh:box"'; for how in "$there" '"dst_host":""' "$there"; do
         \\  mkdir late/$k; for i in $(seq 24); do echo his > late/$k/$i; done; sleep .01; late_cut; echo back > bad; to=late/$k; ended
         \\  stat $to/*.skpart > /dev/null; echo $(cat $to/* | grep -c his) not replaced; rm bad
+        \\  [ "$how" = "$there" ] || older
         \\done
+        \\at=QUARANTINE; late_cut; lose 3; ended
         \\
     ,
-        \\done, but 9 was not moved: it or its copy was changed meanwhile, and 23 more like it
+        \\kept
+        \\24
+        \\24 not replaced
+        \\kept
         \\24
         \\24 not replaced
         \\done, but 9 was not moved: it or its copy was changed meanwhile, and 23 more like it
         \\24
         \\24 not replaced
+        \\kept
+        \\24
         \\
     );
 }

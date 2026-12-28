@@ -564,8 +564,23 @@ pub const Names = struct {
 };
 
 /// A file name may hold any byte. `utf8` leaves out the names that are no
-/// text, for a reader that shows them; `any` is for one that copies.
-pub const NameRule = enum { utf8, any };
+/// text, for a reader that shows them; `any` is for one that copies. `only` is any of these, as `looseName` has them,
+/// and with none of them every name.
+pub const NameRule = union(enum) { utf8, any, only: *const NameSet };
+/// Names by their `looseName`.
+pub const NameSet = std.StringHashMapUnmanaged(void);
+
+/// What `name` has in common with all that a disk without rights may take for it: that knows no case, and no dots at
+/// the end. What it makes of other letters than ASCII is its own matter, so only what comes after them counts.
+pub fn looseName(buf: *[1024]u8, name: []const u8) []const u8 {
+    var at = name.len;
+    while (at > 0 and name[at - 1] < 0x80) at -= 1;
+    const end = std.mem.trimEnd(u8, name[at..], ". ");
+    if (end.len >= buf.len) return name; // longer than a name can be
+    buf[0] = '?';
+    _ = std.ascii.lowerString(buf[1..], end);
+    return buf[@intFromBool(at == 0) .. end.len + 1];
+}
 
 /// Just the entry NAMES of a directory, sorted case-insensitively —
 /// the cheap first phase of an incremental listing: one readdir pass,
@@ -594,9 +609,16 @@ pub fn readNames(
         const name = std.mem.span(@as([*:0]const u8, @ptrCast(&de.*.d_name)));
         if (name.len == 0) continue;
         if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-        if (rule == .utf8 and !std.unicode.utf8ValidateSlice(name)) {
-            skipped += 1;
-            continue;
+        switch (rule) {
+            .any => {},
+            .utf8 => if (!std.unicode.utf8ValidateSlice(name)) {
+                skipped += 1;
+                continue;
+            },
+            .only => |set| {
+                var buf: [1024]u8 = undefined;
+                if (set.count() > 0 and !set.contains(looseName(&buf, name))) continue;
+            },
         }
         if (names.items.len >= max) {
             truncated = true;
@@ -1520,6 +1542,30 @@ test "a name that is not UTF-8 is counted where it is left out, and there for a 
     _ = c.chmod(try pathz.pathZ(&z, dir), 0o400);
     defer _ = c.chmod(pathz.pathZ(&z, dir) catch unreachable, 0o700);
     try std.testing.expectError(error.Incomplete, listWhole(arena, dir));
+}
+
+test "a name is looked for as a disk that has no case has it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const td = pathz.TempDir.make("fsserve") orelse return error.SkipZigTest;
+    defer td.remove();
+    for ([_][]const u8{ "README", "end", "caf\u{e9} 7.pdf", "\u{444}7.skpart", "\u{e9}t\u{e9}" }) |name| try touch(td.path(), name, "");
+    var why: []const u8 = "";
+    var asked: NameSet = .empty;
+    try std.testing.expectEqual(@as(usize, 5), (try readNames(arena, td.path(), 9, .{ .only = &asked }, &why)).names.len);
+    var buf: [1024]u8 = undefined;
+    for ([_][2][]const u8{
+        .{ "readme", "README" },                   .{ "End..", "end" },  .{ "\u{c9}t\u{c9}", "\u{e9}t\u{e9}" },
+        .{ "CAF\u{c9} 7.PDF", "caf\u{e9} 7.pdf" }, .{ "readme2", "" },   .{ "caf\u{e9} 8.pdf", "" },
+        .{ "\u{444}7", "" },                       .{ "caf 7.pdf", "" }, .{ "\u{444}7.skpart", "\u{444}7.skpart" },
+    }) |n| {
+        asked.clearRetainingCapacity();
+        try asked.put(arena, looseName(&buf, n[0]), {});
+        const found = try readNames(arena, td.path(), 9, .{ .only = &asked }, &why);
+        try std.testing.expectEqualStrings(n[1], if (found.names.len > 0) found.names[0] else "");
+        try std.testing.expect(found.names.len < 2);
+    }
 }
 
 test "listDir: entry cap sets truncated" {

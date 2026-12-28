@@ -2849,6 +2849,8 @@ pub const FsListing = struct {
     attrs: []u8,
     /// Sorted entry names (arena).
     names: [][]u8,
+    /// Nothing is asked for but the names.
+    bare: bool = false,
     idx: usize = 0,
     dev: u64 = 0,
     truncated: bool = false,

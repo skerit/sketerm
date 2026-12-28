@@ -879,6 +879,7 @@ pub const Fs = struct {
             exact: bool = false,
             attrs: []const u8 = "",
             raw_names: bool = false,
+            only: ?[]const []const u8 = null,
             image_codecs: []const u8 = "",
             bound: u32 = 0,
             /// install: the destination mtime the caller last saw.
@@ -1023,6 +1024,14 @@ pub const Fs = struct {
     pub fn listRaw(self: *Fs, path: []const u8) Error!Listing {
         const req = self.nextReq();
         try self.sendOp("list", req, .{ .path = path, .raw_names = true });
+        return self.collectListing(req);
+    }
+
+    /// What `path` has of `names`, as `fsserve.looseName` tells them apart: the entries say nothing but their names. Of
+    /// more than 4096, or from a daemon that does not know `only`, all that is there comes back.
+    pub fn listNames(self: *Fs, path: []const u8, names: []const []const u8) Error!Listing {
+        const req = self.nextReq();
+        try self.sendOp("list", req, .{ .path = path, .raw_names = true, .only = if (names.len <= 4096) names else &.{} });
         return self.collectListing(req);
     }
 

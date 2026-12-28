@@ -162,6 +162,9 @@ pub const FsOpReq = struct {
     /// that copies the directory or has a way to show them. Without it the
     /// reply counts them, and a view's deltas leave them out.
     raw_names: bool = false,
+    /// list: nothing but the names, and of those only these (with none: all), as `fsserve.looseName` has them. No file
+    /// is looked at. A daemon that does not know it sends the whole listing.
+    only: ?[]const []const u8 = null,
     /// Preferred image transport codecs supported by the receiver.
     image_codecs: []const u8 = "",
     /// preview: longest side to render at (0 = the legacy 512 px tier;
@@ -432,6 +435,16 @@ pub fn handleFsOp(self: *Daemon, cl: *Client, payload: []const u8) void {
 
     if (std.mem.eql(u8, r.op, "open_view")) {
         fsOpenView(self, cl, r);
+    } else if (std.mem.eql(u8, r.op, "list") and r.only != null) {
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        var set: fsserve.NameSet = .empty;
+        for (r.only.?) |name| {
+            var buf: [1024]u8 = undefined;
+            const loose = arena.allocator().dupe(u8, fsserve.looseName(&buf, name)) catch return fsReplyErr(cl, r.req, "out of memory");
+            set.put(arena.allocator(), loose, {}) catch return fsReplyErr(cl, r.req, "out of memory");
+        }
+        _ = fsStartListing(self, cl, r.req, r.path, "", .{ .only = &set }, null);
     } else if (std.mem.eql(u8, r.op, "list")) {
         // A refresh of a directory this client also watches gets its
         // snapshot boundary and child counts on that exact view. Old
@@ -1181,6 +1194,7 @@ pub fn fsStartListing(self: *Daemon, cl: *Client, req: u32, dir_path: []const u8
         .path = path_owned,
         .attrs = attrs_owned,
         .names = names.names,
+        .bare = rule == .only,
         .truncated = names.truncated,
         .skipped_names = names.skipped,
         .dev = dev,
@@ -1233,7 +1247,7 @@ fn pumpListing(self: *Daemon, listing: *dmod.FsListing) bool {
             while (listing.idx < listing.names.len and chunk.items.len < fsserve.CHUNK_ENTRIES) {
                 const name = listing.names[listing.idx];
                 listing.idx += 1;
-                if (fsserve.statEntryAttrs(a, listing.path, name, attrs, false)) |e| {
+                if (if (listing.bare) fsserve.Entry{ .name = name, .kind = "" } else fsserve.statEntryAttrs(a, listing.path, name, attrs, false)) |e| {
                     chunk.append(a, e) catch break;
                     if (listing.view != null and e.tdir) listing.dirs.append(a, e) catch {};
                 }
