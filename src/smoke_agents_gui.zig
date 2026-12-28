@@ -19,9 +19,9 @@
 //!      clears it the pane does not apply its title again.
 //!
 //! The chip's and the popover's text must also READ: each word's glyphs
-//! against the background behind them, at WCAG AA. The whole rig runs
-//! once per `Theme` (libadwaita light, dark, and GTK's built-in dark
-//! theme that `GTK_THEME` selects).
+//! against the background behind them, at WCAG AA. There is one part
+//! per `Theme` (libadwaita light, dark, and GTK's built-in dark theme that
+//! `GTK_THEME` selects).
 //!
 //! Screenshots of every state land in zig-out/smoke-agents-gui-<theme>-*.png.
 
@@ -51,17 +51,20 @@ const RING = glance.glyphOnChip(.working);
 const Theme = enum { light, dark, @"gtk-dark" };
 var theme: Theme = .light;
 
-/// One theme alone, by its name.
-const THEME_ENV = "SKETERM_SMOKE_AGENTS_THEME";
+const PARTS = rig.Parts("agents-gui", &.{ .{ "LIGHT", under(.light) }, .{ "DARK", under(.dark) }, .{ "GTK_DARK", under(.@"gtk-dark") } });
+pub const SUITE = PARTS.suite;
 
 pub fn main(init: std.process.Init.Minimal) !u8 {
-    var failed: u8 = 0;
-    for (std.enums.values(Theme)) |each| {
-        if (env.nonEmpty(THEME_ENV)) |only| if (!std.mem.eql(u8, only, @tagName(each))) continue;
-        theme = each;
-        failed |= rig.main(init, "agents-gui", run) catch 1;
-    }
-    return failed;
+    return rig.mainOf(init, PARTS);
+}
+
+fn under(comptime which: Theme) *const fn () anyerror!void {
+    return struct {
+        fn go() !void {
+            theme = which;
+            return run();
+        }
+    }.go;
 }
 
 fn shotOf(window: u32, comptime stem: []const u8) void {
