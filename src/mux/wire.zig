@@ -42,7 +42,7 @@ pub const PROTO_VERSION: u32 = 6;
 pub const MIN_SERVER_PROTO: u32 = 2;
 pub const NATIVE_STATE_PROTO_VERSION: u32 = 6;
 pub const LEGACY_NATIVE_STATE_VERSION: u8 = 6;
-pub const NATIVE_STATE_VERSION: u8 = 11;
+pub const NATIVE_STATE_VERSION: u8 = 12;
 /// State-sync version a replica needs to parse a session whose
 /// compositor advertises modifier-backed dmabufs.
 pub const DMABUF_MODIFIER_STATE_VERSION: u8 = 7;

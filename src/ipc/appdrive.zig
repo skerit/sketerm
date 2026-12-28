@@ -376,6 +376,17 @@ const Chan = struct {
     /// A daemon resync replay is rebuilding this channel's replica
     /// (repeated chan_open); cleared when `native_sync` lands.
     resyncing: bool = false,
+    /// The source of its last clipboard offer that `App.clip_offer` was told of.
+    clip_source: u32 = 0,
+
+    /// What the app copied while the daemon withheld its frames, or before
+    /// this viewer came, is only in the replayed state.
+    fn catchUpClipboard(self: *Chan) void {
+        const source = self.comp.selection_source;
+        if (source == 0 or source == self.clip_source) return;
+        self.clip_source = source;
+        if (self.comp.bestTextMime(source)) |mime| App.onClipOffer(self, source, mime);
+    }
 
     fn deinit(self: *Chan) void {
         self.clearSubsurfaces();
@@ -1376,6 +1387,7 @@ pub const App = struct {
                     std.debug.print("appdrive: replica feed error: {s}\n", .{@errorName(err)});
                 };
                 ch.comp.clearOut(); // replica output is discarded
+                ch.catchUpClipboard();
             },
             .snapshot => self.applyTermSnapshot(payload),
             .events => self.applyTermEvents(payload),
@@ -2021,6 +2033,7 @@ pub const App = struct {
         const ch = chanOf(ctx);
         const a = ch.app.allocator;
         const copy = a.dupe(u8, mime) catch return;
+        ch.clip_source = source;
         if (ch.app.clip_offer) |old| a.free(old.mime);
         ch.app.clip_offer = .{ .chan = ch.id, .source = source, .mime = copy };
     }
@@ -3608,6 +3621,37 @@ test "resync replay: chan_open replace keeps window identity, native_sync prunes
     try t.expect(!ch2.resyncing);
     try t.expectEqual(@as(usize, 1), app.windows.items.len);
     try t.expectEqual(win1, app.windows.items[0]);
+}
+
+test "what the app copied while its frames were withheld is offered after the replay" {
+    const t = std.testing;
+    const a = t.allocator;
+    var app = App{ .allocator = a, .conn = undefined, .name = @constCast("test") };
+    defer testTeardown(&app);
+    defer if (app.clip_offer) |o| a.free(o.mime);
+    var pl: [5]u8 = undefined;
+    app.handleFrame(.chan_open, testChanOpenPayload(&pl, 7));
+    App.onClipOffer(app.chans.get(7).?, 20, "text/plain");
+
+    var brain = try wlcomp.Compositor.init(a, .{ .ctx = null });
+    defer brain.deinit();
+    var mimes: std.ArrayList([]u8) = .empty;
+    try mimes.append(a, try a.dupe(u8, "UTF8_STRING"));
+    try brain.data_sources.put(a, 30, mimes);
+    brain.selection_source = 30;
+    const state = try brain.serializeState(a);
+    defer a.free(state);
+    var units: std.ArrayList(u8) = .empty;
+    defer units.deinit(a);
+    try units.appendSlice(a, &.{ 7, 0, 0, 0 });
+    try wlpipe.appendUnit(&units, a, .state_sync, state);
+
+    app.handleFrame(.native_gap, "");
+    app.handleFrame(.chan_open, testChanOpenPayload(&pl, 7));
+    app.handleFrame(.chan_data, units.items);
+    app.handleFrame(.native_sync, "");
+    try t.expectEqual(@as(u32, 30), app.clip_offer.?.source);
+    try t.expectEqualStrings("UTF8_STRING", app.clip_offer.?.mime);
 }
 
 test "clickEx: a frame that frees the window mid-hold cannot dangle" {

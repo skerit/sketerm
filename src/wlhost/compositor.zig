@@ -2882,7 +2882,9 @@ pub const Compositor = struct {
     // capability signal for xdg-dialog: a v10 replica has neither
     // xdg_wm_dialog_v1 nor xdg_dialog_v1 in its tables, so the app's
     // bind and an objects list naming either are fatal there.
-    const state_sync_version: u8 = 11;
+    // v12 adds the source that holds the app's clipboard, for a viewer
+    // that was not there, or was behind, when the app copied.
+    const state_sync_version: u8 = 12;
 
     fn putU8(out: *std.ArrayList(u8), a: std.mem.Allocator, v: u8) Error!void {
         try out.append(a, v);
@@ -3217,6 +3219,7 @@ pub const Compositor = struct {
                 try putU8(&out, a, @intFromBool(usable));
             }
         }
+        if (version >= 12) try putU32(&out, a, self.selection_source);
 
         return out.toOwnedSlice(a);
     }
@@ -3524,6 +3527,9 @@ pub const Compositor = struct {
                 try self.dmabuf_params.put(a, id, dp);
             }
         }
+        // Not told to the view: a window that attaches again must not
+        // put an old copy over what its user has on the clipboard since.
+        if (ver >= 12) self.selection_source = try r.u32v();
 
         try self.replayToView();
     }
@@ -5737,6 +5743,23 @@ test "linux-dmabuf announces modifiers from v3 on, and only implicit formats bef
             try pipe.appendUnit(&announced, t.allocator, .wl_msg, try b.finish());
         }
         try t.expectEqualSlices(u8, announced.items, comp.takeOut());
+    }
+}
+
+test "a replica knows which source holds the clipboard, and one of an older version replays as before" {
+    var tv = TestView{};
+    var brain = try Compositor.init(t.allocator, tv.view());
+    defer brain.deinit();
+    try brain.data_sources.put(t.allocator, 30, .empty);
+    brain.selection_source = 30;
+    for ([_]struct { u8, u32 }{ .{ Compositor.state_sync_version, 30 }, .{ 11, 0 } }) |case| {
+        const state = try brain.serializeStateVersion(t.allocator, case[0]);
+        defer t.allocator.free(state);
+        var replica = try Compositor.init(t.allocator, tv.view());
+        defer replica.deinit();
+        try replica.restoreState(state);
+        try t.expectEqual(case[1], replica.selection_source);
+        try t.expect(replica.data_sources.contains(30));
     }
 }
 

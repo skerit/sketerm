@@ -217,7 +217,10 @@ connection) into a sibling `AppHost`'s GtkWindow. `Surface.tl_parent` stays rese
 cross-connection parenting. **xdg-dialog (`xdg_wm_dialog_v1`)** is the only modality request in
 xdg-shell and GTK4 binds it for every modal dialog; binding it latches `used_dialog` and raises
 `native_state_min` to 11 (a v10 replica's tables have neither interface), and state-sync v11
-carries `Surface.modal` plus the live dialog objects. Byte channels (`chan_open/data/close` wire
+carries `Surface.modal` plus the live dialog objects. v12 carries the source that holds the app's
+clipboard: a viewer that was behind (`native_gap`) or not there when the app copied reads it from
+the replica (`appdrive` `Chan.catchUpClipboard`); the GUI is not told, or a window that attaches
+again would put an old copy over the user's clipboard. Byte channels (`chan_open/data/close` wire
 frames) multiplex generic streams over the mux connection — any transport, so forwarded apps
 roam with UDP. There is NO waypipe: the daemon IS the session's Wayland display. It listens on a
 per-session display socket (`setupWaylandHub`), sets the shell's `$WAYLAND_DISPLAY` to it, and
