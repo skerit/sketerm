@@ -865,6 +865,9 @@ const PARTS = [_]Part{
     .{ .name = "FILES_PANES", .own_windows = true, .stages = &.{
         stage(filesPanesStage, .{ .app, .rt, .wl }, "files panes: File, Edit and Move to Trash of the menu bar acted on the pane used last, by a click on blank space, the keyboard or a click on a file"),
     } },
+    .{ .name = "FILES_DRAG", .own_windows = true, .stages = &.{
+        stage(filesDragStage, .{ .app, .rt, .wl }, "files drag: a press on a file dragged the selection and drew no rubber band, one on blank space drew the band, as a list and as icons"),
+    } },
     .{ .name = "FILES_REUSE", .stages = &.{
         stage(filesReuseStage, .{ .app, .sock, .rt }, "files reuse: a second file-manager tab on the same host rode the first one's connection"),
     } },
@@ -10357,6 +10360,102 @@ fn filesPanesStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const
     if (c.access(alpha.ptr, c.F_OK) != 0) return "files panes: Move to Trash took the file of the other pane";
 
     if (!closeRenameFiles(app, child)) return "files panes: the Files window did not close cleanly";
+    return null;
+}
+
+/// One press drags files or draws a rubber band, never both: from a file, selected or not, it is a drag however quick the
+/// hand is, from blank space a band. As a list, then as icons.
+fn filesDragStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const u8, wl: [*:0]const u8) ?[]const u8 {
+    var dir_buf: [512:0]u8 = undefined;
+    const dir = std.fmt.bufPrintSentinel(&dir_buf, "{s}/drags", .{rt}, 0) catch return "files drag: dir path";
+    const File = struct {
+        fn path(buf: *[600:0]u8, folder: []const u8, name: []const u8) [:0]const u8 {
+            return std.fmt.bufPrintSentinel(buf, "{s}/{s}", .{ folder, name }, 0) catch unreachable;
+        }
+    };
+    var buf: [600:0]u8 = undefined;
+    _ = c.mkdir(dir.ptr, 0o700);
+    for ([_][]const u8{ "DEST", "KEPT" }) |name| _ = c.mkdir(File.path(&buf, dir, name).ptr, 0o700);
+    const rounds_of = [2][3][]const u8{ .{ "ANVIL.txt", "BUTTER.txt", "CASTLE.txt" }, .{ "FEATHER.txt", "GARDEN.txt", "HAMMER.txt" } };
+    for (rounds_of) |names| for (names) |name| if (!writeFile(File.path(&buf, dir, name), "x\n")) return "files drag: seed create";
+
+    const child = launchRenameFiles(app, dir, "drags", "", wl) orelse return "files drag: the Files window never appeared";
+    defer if (renamefiles_pid > 0) reap(renamefiles_pid, c.SIGTERM, 3000);
+    const files = child.files;
+    if (files.row("ANVIL.txt", 40_000) == null) return "files drag: the listing never rendered";
+    const win = app.winById(child.win) orelse return "files drag: window vanished";
+    const h: f64 = @floatFromInt(win.h);
+
+    const Held = struct {
+        allocator: std.mem.Allocator,
+        app: *appdrive.App,
+        files: FilesPane,
+        shot: [*:0]const u8,
+        band: ?bool = null,
+        fn look(user: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(user));
+            self.band = self.files.banded();
+            viewerShot(self.allocator, self.app, self.files.win, self.shot);
+        }
+    };
+    const double_click_ms = 600;
+    var held: Held = .{ .allocator = allocator, .app = app, .files = files, .shot = "files-drag-list" };
+    for (rounds_of, 0..) |names, round| {
+        if (round == 1) {
+            app.pressKey(child.win, "ctrl+1") catch return "files drag: Ctrl+1 failed";
+            files.acted();
+        }
+        const first = files.row(names[0], 15_000) orelse return "files drag: the first file is not shown";
+        const second = files.row(names[1], 10_000) orelse return "files drag: the second file is not shown";
+        const third = files.row(names[2], 10_000) orelse return "files drag: the third file is not shown";
+        app.click(child.win, first.x, first.y, 1) catch return "files drag: click failed";
+        if (!files.selectedIs(names[0], 10_000)) return "files drag: a click did not select its file";
+        app.clickHolding(child.win, second.x, second.y, 1, "ctrl+a") catch return "files drag: Ctrl+click failed";
+        if (!files.selectsJust(names[0..2], 10_000)) return "files drag: Ctrl+click did not add a file";
+
+        // Quicker than GTK begins a drag, over files that are not selected, and let go on blank space. Two presses of
+        // one file that come this soon after each other are a double click.
+        pumpFor(app, double_click_ms);
+        held.shot = if (round == 0) "files-drag-list" else "files-drag-icons";
+        app.dragWhile(child.win, first.x, first.y, third.x + 30, h * 0.85, 1, &held, Held.look) catch return "files drag: the drag failed";
+        if (held.band orelse return "files drag: the window did not say whether it draws a band") return "files drag: a drag of selected files drew a rubber band";
+        files.acted();
+        if (!files.selectsJust(names[0..2], 5_000)) return "files drag: a drag of selected files changed what is selected";
+
+        // An unselected one too, and alone.
+        held.band = null;
+        app.dragWhile(child.win, third.x, third.y, third.x + 30, h * 0.85, 1, &held, Held.look) catch return "files drag: the drag of an unselected file failed";
+        if (held.band orelse true) return "files drag: a drag of an unselected file drew a rubber band";
+
+        // From blank space it is a band, right below a file too.
+        held.band = null;
+        held.shot = if (round == 0) "files-drag-list-band" else "files-drag-icons-band";
+        app.dragWhile(child.win, third.x + 20, h * 0.85, third.x, third.y - 2, 1, &held, Held.look) catch return "files drag: the band failed";
+        if (!(held.band orelse false)) return "files drag: a press on blank space drew no rubber band";
+        if (!files.selects(names[2], 10_000)) return "files drag: the band did not select what it is over";
+
+        app.click(child.win, first.x, first.y, 1) catch return "files drag: click failed";
+        if (!files.selectedIs(names[0], 10_000)) return "files drag: a click did not select its file alone again";
+        app.clickHolding(child.win, second.x, second.y, 1, "ctrl+a") catch return "files drag: Ctrl+click failed";
+        if (!files.selectsJust(names[0..2], 10_000)) return "files drag: Ctrl+click did not add a file again";
+        pumpFor(app, double_click_ms);
+        app.click(child.win, first.x, first.y, 1) catch return "files drag: click failed";
+        if (!files.selectedIs(names[0], 10_000)) return "files drag: a click on one of two selected files did not select it alone";
+        app.clickHolding(child.win, second.x, second.y, 1, "ctrl+a") catch return "files drag: Ctrl+click failed";
+        if (!files.selectsJust(names[0..2], 10_000)) return "files drag: Ctrl+click did not add the second file";
+
+        // Both arrive.
+        pumpFor(app, double_click_ms);
+        const dest = files.row("DEST", 10_000) orelse return "files drag: no folder to drop on";
+        app.dragDnd(child.win, first.x, first.y, dest.x, dest.y, 1) catch return "files drag: the drop failed";
+        for (names[0..2]) |name| {
+            var in: [64]u8 = undefined;
+            if (!waitPathState(File.path(&buf, dir, std.fmt.bufPrint(&in, "DEST/{s}", .{name}) catch unreachable), true, 15_000, app))
+                return "files drag: a selected file did not arrive where the selection was dropped";
+        }
+        if (c.access(File.path(&buf, dir, names[2]).ptr, c.F_OK) != 0) return "files drag: a file that was not selected went along";
+    }
+    if (!closeRenameFiles(app, child)) return "files drag: the Files window did not close cleanly";
     return null;
 }
 

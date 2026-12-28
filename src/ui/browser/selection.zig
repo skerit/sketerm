@@ -151,6 +151,55 @@ fn regButton(self: *BrowserView, box: *c.GtkWidget, icon: [*:0]const u8, tip: [*
     c.gtk_box_append(@ptrCast(box), btn);
 }
 
+/// GTK's own drag-to-select on the listing of `tab`, a gesture it gives no
+/// other way to: its band begins at the drag threshold, files are dragged only
+/// after a tenth of a second on top, so a quick hand got the band in place of
+/// its files and a slow one got both.
+fn bandGesture(tab: *BTab, grid: bool) ?*c.GtkGesture {
+    const widget: *c.GtkWidget = if (grid) @ptrCast(@alignCast(tab.flowbox orelse return null)) else colview.rowsWidget(tab) orelse return null;
+    const controllers = c.gtk_widget_observe_controllers(widget) orelse return null;
+    defer c.g_object_unref(controllers);
+    for (0..c.g_list_model_get_n_items(controllers)) |i| {
+        const controller = c.g_list_model_get_item(controllers, @intCast(i)) orelse continue;
+        // The widget keeps it.
+        defer c.g_object_unref(controller);
+        if (c.g_type_check_instance_is_a(@ptrCast(@alignCast(controller)), c.gtk_gesture_drag_get_type()) != 0) return @ptrCast(@alignCast(controller));
+    }
+    return null;
+}
+
+/// One press either drags files or draws the band: on a file it is never the band.
+fn onBandBegin(gesture: *c.GtkGestureDrag, x: f64, y: f64, user: ?*anyopaque) callconv(.c) void {
+    const tab = cast.userData(BTab, user);
+    if (!dnd.draggable(tab)) return;
+    const widget = c.gtk_event_controller_get_widget(@ptrCast(gesture)) orelse return;
+    const on_file = if (tab.flowbox != null and widget == @as(*c.GtkWidget, @ptrCast(@alignCast(tab.flowbox.?))))
+        c.gtk_flow_box_get_child_at_pos(tab.flowbox.?, @intFromFloat(x), @intFromFloat(y)) != null
+    else on: {
+        const from = c.graphene_point_t{ .x = @floatCast(x), .y = @floatCast(y) };
+        var at: c.graphene_point_t = undefined;
+        if (c.gtk_widget_compute_point(widget, @ptrCast(@alignCast(tab.colview)), &from, &at) == 0) return;
+        const picked = colview.pickItem(tab, at.x, at.y) orelse return;
+        break :on picked.data.kind == .entry;
+    };
+    if (on_file) _ = c.gtk_gesture_set_state(@ptrCast(gesture), c.GTK_EVENT_SEQUENCE_DENIED);
+}
+
+/// Forget the press of a file drag that begins: its release goes to the drop,
+/// so the gesture that `onBandBegin` refused never heard of it and took the
+/// next press, on blank space, for the same one.
+pub fn dropBand(tab: *BTab) void {
+    if (bandGesture(tab, tab.view_mode == .icons)) |gesture| c.gtk_event_controller_reset(@ptrCast(gesture));
+}
+
+/// Whether a rubber band is being drawn, for `browser-rows`.
+pub fn bandDrawn(tab: *BTab) bool {
+    const gesture = bandGesture(tab, tab.view_mode == .icons) orelse return false;
+    const sequence = c.gtk_gesture_get_last_updated_sequence(gesture);
+    return c.gtk_gesture_is_active(gesture) != 0 and
+        c.gtk_gesture_get_sequence_state(gesture, sequence) == c.GTK_EVENT_SEQUENCE_CLAIMED;
+}
+
 /// Install the per-tab selection controllers on a list or grid: the
 /// sticky click interceptor and the selection keys. Both run in the
 /// CAPTURE phase -- GtkListBox claims a plain click, the arrow keys
@@ -176,6 +225,8 @@ pub fn installSelectionGestures(self: *BrowserView, tab: *BTab, widget: *c.GtkWi
     c.gtk_event_controller_set_propagation_phase(@ptrCast(keys), c.GTK_PHASE_CAPTURE);
     _ = c.g_signal_connect_data(keys, "key-pressed", @ptrCast(&onSelectionKey), @ptrCast(tab), null, c.G_CONNECT_DEFAULT);
     c.gtk_widget_add_controller(widget, @ptrCast(keys));
+    if (bandGesture(tab, grid)) |band|
+        _ = c.g_signal_connect_data(band, "drag-begin", @ptrCast(&onBandBegin), @ptrCast(tab), null, c.G_CONNECT_DEFAULT);
 }
 
 fn onSelectionReleased(_: *c.GtkGestureClick, _: c_int, _: f64, _: f64, user: ?*anyopaque) callconv(.c) void {

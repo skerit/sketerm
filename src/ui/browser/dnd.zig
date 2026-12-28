@@ -196,10 +196,16 @@ fn onDragEnd(_: *c.GtkDragSource, _: ?*c.GdkDrag, _: c.gboolean, _: ?*anyopaque)
     clearOrigin();
 }
 
+/// Whether files of `tab` can be dragged at all: never while they are picked for a dialog.
+pub fn draggable(tab: *BTab) bool {
+    const pk = tab.view.picker orelse return true;
+    return !pk.suppress_ops;
+}
+
+/// What a drag of `dragged` carries. Every drag source of the browser asks here.
 pub fn provider(tab: *BTab, dragged: []const u8) ?*c.GdkContentProvider {
-    // Picker mode: no drag ever starts (every drag source funnels
-    // through here for its content).
-    if (tab.view.picker) |pk| if (pk.suppress_ops) return null;
+    if (!draggable(tab)) return null;
+    @import("selection.zig").dropBand(tab);
     const allocator = tab.view.allocator;
     const raw_paths = if (useSelection(tab.drag_selected.items, dragged))
         tab.drag_selected.items

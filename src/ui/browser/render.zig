@@ -1333,6 +1333,9 @@ pub fn appendTile(self: *BrowserView, tab: *BTab, fb: *c.GtkFlowBox, e: Entry) v
 
 fn insertTile(self: *BrowserView, tab: *BTab, fb: *c.GtkFlowBox, e: Entry, position: c_int) void {
     const child = c.gtk_flow_box_child_new().?;
+    // As high as what it shows: the space below it is blank, for a rubber
+    // band, and does not belong to a file.
+    c.gtk_widget_set_valign(child, c.GTK_ALIGN_START);
     addEntryDragSource(tab, child);
     fillTile(self, tab, fb, @ptrCast(child), e);
     c.gtk_flow_box_insert(fb, child, position);

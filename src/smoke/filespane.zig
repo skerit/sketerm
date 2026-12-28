@@ -61,6 +61,7 @@ const Listing = struct {
     sort: []const u8 = "",
     binds: u64 = 0,
     strayed: u64 = 0,
+    band: ?bool = null,
     controls: struct {
         back: ?Point = null,
         info: ?Point = null,
@@ -247,6 +248,37 @@ pub const FilesPane = struct {
             std.debug.print("smoke: pane {d} shows {s}, tab {d} of {d}, and not {s}, tab {d} of {d}\n", .{ self.pane, is.path, is.folder + 1, is.folders, name, at + 1, of });
             return false;
         }
+    }
+
+    /// Whether exactly `names` are selected before the deadline; what is selected instead is on stderr.
+    pub fn selectsJust(self: *const FilesPane, names: []const []const u8, timeout_ms: i64) bool {
+        const deadline = clock.nowMs() + patience.wait(timeout_ms);
+        while (true) {
+            if (self.report()) |rep| {
+                defer rep.deinit();
+                const selected = rep.value.listing.selected;
+                const all = for (selected) |path| {
+                    for (names) |name| {
+                        if (std.mem.eql(u8, std.fs.path.basename(path), name)) break;
+                    } else break false;
+                } else selected.len == names.len;
+                if (all) return true;
+                if (clock.nowMs() >= deadline) {
+                    std.debug.print("smoke: selected, and not {d} files:", .{names.len});
+                    for (selected) |path| std.debug.print(" {s}", .{std.fs.path.basename(path)});
+                    std.debug.print("\n", .{});
+                }
+            }
+            if (clock.nowMs() >= deadline) return false;
+            self.pump(30);
+        }
+    }
+
+    /// Whether a rubber band is being drawn now; null when the window does not say.
+    pub fn banded(self: *const FilesPane) ?bool {
+        const rep = self.report() orelse return null;
+        defer rep.deinit();
+        return rep.value.listing.band;
     }
 
     /// Wait until `which` is on screen and at rest. @return its centre.

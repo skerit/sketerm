@@ -466,6 +466,10 @@ Gotchas that bite:
   itself, so `termsinks.rememberFocusedPane` follows every move of the keyboard in the window. What
   selects in a listing by itself (a copy that ended) leaves the keyboard where it is when another
   pane is used (`render.usedElsewhere`).
+- **One press drags files or draws the rubber band, never both** (`selection.onBandBegin`). GTK's
+  band begins with the first motion and its drag source after a tenth of a second, so on a file the
+  band is refused, and the refused gesture is reset when the drag begins (`dropBand`), or it
+  swallows the next press.
 - **A tile gets the keyboard through `render.focusTile`.** GtkFlowBox (4.24) has a cursor of its own
   that a plain grab leaves behind and that goes on pointing at a tile that was taken out: the next
   arrow key read freed memory and crashed. `settleGridCursor` puts it right before GTK answers such

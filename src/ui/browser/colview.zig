@@ -293,6 +293,15 @@ fn rowOf(tagged: *c.GtkWidget) ?*c.GtkWidget {
     return null;
 }
 
+/// The GtkListView inside the column view, which holds the rows and draws the rubber band.
+pub fn rowsWidget(tab: *BTab) ?*c.GtkWidget {
+    var child = c.gtk_widget_get_first_child(@ptrCast(@alignCast(tab.colview)));
+    while (child) |w| : (child = c.gtk_widget_get_next_sibling(w)) {
+        if (c.g_type_check_instance_is_a(@ptrCast(@alignCast(w)), c.gtk_list_view_get_type()) != 0) return w;
+    }
+    return null;
+}
+
 /// A pending rubber band can cover the destination until GTK finishes the drop.
 fn pickItemRoot(tab: *BTab, x: f64, y: f64) ?*c.GtkWidget {
     const view: *c.GtkWidget = @ptrCast(@alignCast(tab.colview));
@@ -455,6 +464,14 @@ pub fn installColumnView(self: *BrowserView, tab: *BTab) *c.GtkWidget {
     _ = c.g_signal_connect_data(empty_click, "pressed", @ptrCast(&onEmptyPressed), @ptrCast(tab), null, c.G_CONNECT_DEFAULT);
     _ = c.g_signal_connect_data(empty_click, "released", @ptrCast(&onEmptyReleased), @ptrCast(tab), null, c.G_CONNECT_DEFAULT);
     c.gtk_widget_add_controller(cv, @ptrCast(empty_click));
+
+    // Any part of a row drags its file, the gaps between the cells
+    // included, as a drag that begins there draws no rubber band either
+    // (selection.zig `onBandBegin`).
+    const dsrc = c.gtk_drag_source_new();
+    dnd.configureSource(dsrc.?);
+    _ = c.g_signal_connect_data(dsrc, "prepare", @ptrCast(&onDragPrepare), @ptrCast(tab), null, c.G_CONNECT_DEFAULT);
+    c.gtk_widget_add_controller(cv, @ptrCast(dsrc));
 
     // Middle-click a folder row: open in a new tab.
     const mid = c.gtk_gesture_click_new();
@@ -1059,6 +1076,8 @@ pub const RowsReport = struct {
     render_waits: bool = false,
     /// The fixed column that sorts the rows.
     sort: []const u8 = "",
+    /// Whether a rubber band is being drawn.
+    band: bool = false,
     controls: Controls,
     selected: []const []u8,
     rows: []RowGeometry,
@@ -1098,6 +1117,7 @@ pub fn rowsReport(tab: *BTab, out: []RowGeometry) RowsReport {
     if (c.gtk_widget_get_visible(tab.empty_box) != 0) rep.instead = std.mem.span(c.gtk_label_get_text(tab.empty_title));
     rep.render_waits = tab.view.render_after_rename;
     rep.sort = @tagName(tab.sort_key);
+    rep.band = @import("selection.zig").bandDrawn(tab);
     if (tab.view.inline_rename) |edit| if (edit.tab == tab) {
         rep.renaming = std.mem.span(c.gtk_editable_get_text(@ptrCast(edit.text)));
     };
@@ -1461,13 +1481,6 @@ fn onNameSetup(_: *c.GtkSignalListItemFactory, obj: *c.GObject, user: ?*anyopaqu
     c.g_object_set_data_full(@ptrCast(@alignCast(root)), "sketerm-namecell", @ptrCast(nc), @ptrCast(cast.destroyCtx(NameCell)));
     c.g_object_set_data(@ptrCast(@alignCast(root)), "sketerm-cellobj", @ptrCast(cell));
 
-    // Any part of the row drags the file (spec string; terminals
-    // paste it, browser tabs move/copy).
-    const dsrc = c.gtk_drag_source_new();
-    dnd.configureSource(dsrc.?);
-    _ = c.g_signal_connect_data(dsrc, "prepare", @ptrCast(&onDragPrepare), @ptrCast(root), null, c.G_CONNECT_DEFAULT);
-    c.gtk_widget_add_controller(root, @ptrCast(dsrc));
-
     c.gtk_column_view_cell_set_child(cell, root);
 }
 
@@ -1512,11 +1525,11 @@ fn onCellExpandClicked(btn: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     tab.view.toggleExpand(tab, buf[0..d.path.len]);
 }
 
-fn onDragPrepare(_: *c.GtkDragSource, _: f64, _: f64, user: ?*anyopaque) callconv(.c) ?*c.GdkContentProvider {
-    const root = cast.userData(c.GtkWidget, user);
-    const d: *ItemData = @ptrCast(@alignCast(c.g_object_get_data(@ptrCast(@alignCast(root)), "sketerm-item") orelse return null));
-    if (d.kind != .entry) return null;
-    return dnd.provider(d.tab, d.path);
+fn onDragPrepare(_: *c.GtkDragSource, x: f64, y: f64, user: ?*anyopaque) callconv(.c) ?*c.GdkContentProvider {
+    const tab = cast.userData(BTab, user);
+    const p = pickItem(tab, x, y) orelse return null;
+    if (p.data.kind != .entry) return null;
+    return dnd.provider(tab, p.data.path);
 }
 
 const ListedRow = struct { dir: *Dir, entry: *Entry };
@@ -1805,12 +1818,6 @@ fn onCellSetup(_: *c.GtkSignalListItemFactory, obj: *c.GObject, user: ?*anyopaqu
             c.gtk_widget_add_css_class(label, "monospace"),
         else => {},
     }
-    // The drag source rides every cell, so a row drags from any
-    // column, not just the name.
-    const dsrc = c.gtk_drag_source_new();
-    dnd.configureSource(dsrc.?);
-    _ = c.g_signal_connect_data(dsrc, "prepare", @ptrCast(&onDragPrepare), @ptrCast(label), null, c.G_CONNECT_DEFAULT);
-    c.gtk_widget_add_controller(label, @ptrCast(dsrc));
     c.g_object_set_data(@ptrCast(@alignCast(label)), "sketerm-cellobj", @ptrCast(cell));
     c.gtk_column_view_cell_set_child(cell, label);
 }
