@@ -320,7 +320,7 @@ pub fn statEntryAttrs(arena: std.mem.Allocator, dir: []const u8, name: []const u
         .btime_ms = btimeMsOf(&st, full),
         .nlink = @intCast(st.st_nlink),
         .blocks = if (st.st_blocks > 0) @intCast(st.st_blocks) else 0,
-        .dev = @intCast(st.st_dev),
+        .dev = platform.devNumber(st.st_dev),
         .ino = @intCast(st.st_ino),
         .tdir = (st.st_mode & c.S_IFMT) == c.S_IFDIR,
     };
@@ -1412,6 +1412,21 @@ test "userDirPath: user-dirs.dirs value, else the freedesktop default; icons com
     try t.expectEqualStrings("/home/u/", userDirPath(body, user_dirs[0], "/home/u", &buf).?);
     try t.expectEqualStrings("folder-download-symbolic", userDirIcon("Downloads"));
     try t.expectEqualStrings("folder-symbolic", userDirIcon("Whatever"));
+}
+
+test "the entry of a mount point carries its device number, negative on macOS or not" {
+    // `/dev` is one there: listing `/` ended a checked build's daemon.
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var st: c.struct_stat = undefined;
+    if (c.lstat("/dev", &st) != 0) return error.SkipZigTest;
+    const e = statEntryAttrs(arena.allocator(), "/", "dev", &.{}, false) orelse return error.TestUnexpectedResult;
+    try t.expectEqual(platform.devNumber(st.st_dev), e.dev);
+    if (platform.is_macos) {
+        try t.expect(e.dev <= std.math.maxInt(u32));
+        try t.expectEqual(@as(u64, 3825316341), platform.devNumber(-469650955));
+    }
 }
 
 test "listDir: rich entries, dirs-first ci sort, symlink target" {

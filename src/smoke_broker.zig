@@ -8,15 +8,13 @@
 //!   - list reflects the workers' pushed metadata; rename + kill work;
 //!   - crash isolation: SIGSEGV to one worker → broker + the sibling survive,
 //!     the dead session drops from list, and no zombie is left behind.
-//!
-//! Linux-only (the worker-pid scan reads /proc); the broker is a Linux dev
-//! feature and this mirrors the manual validation.
 
 const std = @import("std");
 const reflect = @import("util/reflect.zig");
 const c = @import("c.zig").c;
 const lifetime = @import("util/lifetime.zig");
 const clock = @import("util/clock.zig");
+const platform = @import("util/platform.zig");
 const Daemon = @import("mux/daemon.zig").Daemon;
 const muxrig = @import("smoke/muxrig.zig");
 const wire = @import("mux/wire.zig");
@@ -92,42 +90,18 @@ fn expectSessions(sock_path: []const u8, allocator: std.mem.Allocator, names: []
     }
 }
 
-/// ppid of `pid` from /proc/<pid>/stat, or -1. comm (field 2) is wrapped in
-/// parens and may contain spaces, so parse after the last ')'.
-fn ppidOf(pid: c.pid_t) c.pid_t {
-    var path_buf: [64]u8 = undefined;
-    const sp = std.fmt.bufPrintSentinel(&path_buf, "/proc/{d}/stat", .{pid}, 0) catch return -1;
-    const fp = c.fopen(sp.ptr, "r") orelse return -1;
-    defer _ = c.fclose(fp);
-    var buf: [512]u8 = undefined;
-    const n = c.fread(&buf, 1, buf.len - 1, fp);
-    if (n == 0) return -1;
-    const stat = buf[0..n];
-    const rp = std.mem.lastIndexOfScalar(u8, stat, ')') orelse return -1;
-    if (rp + 1 >= stat.len) return -1;
-    var it = std.mem.tokenizeScalar(u8, stat[rp + 1 ..], ' ');
-    _ = it.next() orelse return -1; // state
-    const ppid_str = it.next() orelse return -1; // ppid
-    return std.fmt.parseInt(c.pid_t, ppid_str, 10) catch -1;
-}
-
-/// First child process of `ppid`, via /proc (Linux). -1 if none.
+/// First child process of `ppid`, or -1 if none.
 fn firstChildOf(ppid: c.pid_t) c.pid_t {
-    const dir = c.opendir("/proc") orelse return -1;
-    defer _ = c.closedir(dir);
-    while (true) {
-        const ent = c.readdir(dir);
-        if (ent == null) break;
-        const nm = std.mem.span(@as([*:0]const u8, @ptrCast(&ent.*.d_name)));
-        const pid = std.fmt.parseInt(c.pid_t, nm, 10) catch continue;
-        if (ppidOf(pid) == ppid) return pid;
+    var pids: [16384]c.pid_t = undefined;
+    for (platform.listPids(&pids)) |pid| {
+        if (platform.parentOf(pid) == ppid) return pid;
     }
     return -1;
 }
 
 /// A session's program starts as if no daemon had been there: nothing blocked, and no fatal signal ignored or caught.
 fn defaultSignals(pid: c.pid_t) void {
-    if (!@import("util/platform.zig").is_linux) return;
+    if (!platform.is_linux) return;
     if (pid <= 0) fail("the victim session has no program");
     var path_buf: [64]u8 = undefined;
     const path = std.fmt.bufPrintSentinel(&path_buf, "/proc/{d}/status", .{pid}, 0) catch unreachable;
@@ -283,7 +257,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     }
     const exited_seen_ms = clock.nowMs();
     if (sessionState(sock_path, allocator, "ephemeral") != .exited) fail("eph: clean-exited session dropped before its hold");
-    if (ppidOf(eph_pid) != bpid) fail("eph: worker of a held session is gone");
+    if (platform.parentOf(eph_pid) != bpid) fail("eph: worker of a held session is gone");
     while (sessionState(sock_path, allocator, "ephemeral") != .absent) {
         if (clock.nowMs() - exited_seen_ms > hold_ms + 3_000) fail("eph: clean-exited session not dropped from list after its hold");
         _ = c.usleep(100_000);
@@ -292,7 +266,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // happened, so a drop this early means the hold was not applied.
     if (clock.nowMs() - exited_seen_ms < hold_ms - 500) fail("eph: clean-exited session dropped before its hold ended");
     waited = 0;
-    while (ppidOf(eph_pid) == bpid) : (waited += 1) {
+    while (platform.parentOf(eph_pid) == bpid) : (waited += 1) {
         if (waited >= 200) fail("eph: clean-exited worker not reaped (still a child of the broker)");
         _ = c.usleep(50_000);
     }
@@ -344,8 +318,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // End its worker (a child of the broker) as a fault would: that also
     // leaves a record, and nothing that it started may have inherited how.
     const program = programOf(sock_path, allocator, "victim");
-    const victim_pid = ppidOf(program);
-    if (victim_pid <= 0 or ppidOf(victim_pid) != bpid) fail("could not find a worker process to crash");
+    const victim_pid = platform.parentOf(program) orelse fail("the victim session's program is gone");
+    if (platform.parentOf(victim_pid) != bpid) fail("could not find a worker process to crash");
     defaultSignals(program);
     muxrig.noCoreDumps(victim_pid);
     knowsProgram(allocator, sock_path);
@@ -364,7 +338,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     defer allocator.free(survivor);
     // No zombie left behind (the broker's waitpid reaping ran): a zombie
     // would still be a child of the broker.
-    while (ppidOf(victim_pid) == bpid) : (_ = c.usleep(20_000)) {
+    while (platform.parentOf(victim_pid) == bpid) : (_ = c.usleep(20_000)) {
         if (clock.nowMs() > isolated_by) fail("isolation: crashed worker still a child of the broker");
     }
     crashRecorded(victim_pid, "sketerm-mux session 'victim'");

@@ -628,6 +628,10 @@ pub const View = struct {
     /// is announced to the client. It has no frame buffer, so `onPaint`
     /// posts nothing for it.
     webext_bg: bool = false,
+    /// Its scripts have run, so their listeners are there (`ext-ready`).
+    webext_bg_up: bool = false,
+    /// Messages routed to it before that, in order (`sendToBackground`).
+    webext_held: std.ArrayList(Host.HeldMessage) = .empty,
 
     /// The page's current selection, UTF-8, gpa-owned. Kept because
     /// the client cannot ask the engine for it on demand: CEF's C API
@@ -1328,6 +1332,10 @@ pub const Host = struct {
         host: []const u8,
         css: []const u8,
     };
+    /// The command of a routed message, and the `PendingReply.gid` its
+    /// sender waits on.
+    pub const HeldMessage = struct { gid: u32, json: []u8 };
+
     /// One extension-API Promise parked on somebody else's answer.
     ///
     /// The two kinds are the same problem with different recipients — a
@@ -3203,6 +3211,8 @@ pub const Host = struct {
         if (v.sel_text.len != 0) self.gpa.free(v.sel_text);
         v.finding.deinit(self.gpa);
         v.icon.deinit(self.gpa);
+        for (v.webext_held.items) |m| self.gpa.free(m.json);
+        v.webext_held.deinit(self.gpa);
         v.cursor.deinit(self.gpa);
         v.pending.deinit(self.gpa);
         for (v.exec_at_start.items) |js| self.gpa.free(js);
@@ -3313,7 +3323,10 @@ pub const Host = struct {
             try self.allocBuffer(v);
         }
         if (scale_changed) applyZoom(v);
-        if (scale_changed) withHost(v, struct {
+        // Without a client report the window is the view (`onGetRootScreenRect`), and on a Mac the engine
+        // does not tell the page that it changed with it.
+        const window_changed = builtin.os.tag == .macos and v.screen == null;
+        if (scale_changed or window_changed) withHost(v, struct {
             fn f(host: *cef.cef_browser_host_t) void {
                 if (host.notify_screen_info_changed) |ns| ns(host);
             }
@@ -3967,13 +3980,20 @@ pub const Host = struct {
         if (mapped.keypad) ev.modifiers |= keymap.flag_is_key_pad;
         ev.windows_key_code = mapped.windows_key_code;
         ev.native_key_code = @bitCast(req.keycode);
-        if (req.keycode == 0) {
-            if (self.physKey(req.keyval)) |pk| ev.native_key_code = @intCast(pk.xkb);
-        }
+        const phys = if (req.keycode == 0) self.physKey(req.keyval) else null;
+        if (phys) |pk| ev.native_key_code = @intCast(pk.xkb);
         ev.character = mapped.character;
         ev.unmodified_character = mapped.character;
+        const up = @as(proto.KeyKind, @enumFromInt(req.kind)) == .up;
+        if (builtin.os.tag == .macos) {
+            const e = keymap.macEdge(mapped, req.keycode, phys, ev.modifiers, up);
+            ev.native_key_code = e.code;
+            ev.character = e.character;
+            ev.unmodified_character = e.unmodified;
+            ev.modifiers = e.flags;
+        }
 
-        if (@as(proto.KeyKind, @enumFromInt(req.kind)) == .up) {
+        if (up) {
             ev.type = cef.KEYEVENT_KEYUP;
             withHostArgs(v, sendKey, .{&ev});
             return;
@@ -4202,6 +4222,8 @@ pub const Host = struct {
     pub const postTabRemoved = host_webext.postTabRemoved;
     pub const postWebextState = host_webext.postWebextState;
     pub const ensureBackground = host_webext.ensureBackground;
+    pub const backgroundUp = host_webext.backgroundUp;
+    pub const sendToBackground = host_webext.sendToBackground;
     pub const backgroundUrl = host_webext.backgroundUrl;
     pub const spawnBackground = host_webext.spawnBackground;
     pub const teardownBackground = host_webext.teardownBackground;
@@ -4652,10 +4674,8 @@ const ViewConstructionTest = struct {
 
     fn expectReleased(self: *const ViewConstructionTest) !void {
         if (self.last_fd >= 0) try std.testing.expect(c.fcntl(self.last_fd, c.F_GETFD) < 0);
-        if (self.last_map) |mapping| {
-            var resident: u8 = 0;
-            try std.testing.expect(c.mincore(mapping.ptr, mapping.len, &resident) != 0);
-        }
+        // Not `mincore`, which answers 0 for unmapped memory on macOS.
+        if (self.last_map) |mapping| try std.testing.expect(c.msync(mapping.ptr, mapping.len, c.MS_ASYNC) != 0);
     }
 
     fn req(id: u32, context: u32) proto.ViewCreate {
@@ -6983,6 +7003,90 @@ test "a background page replacing its document drops its ports and returns every
     try std.testing.expectEqual(@as(usize, 2), CallbackArgTest.released);
 }
 
+test "a message for a background page waits until its document has loaded, at the latest" {
+    // The empty document a browser starts with drops one, and its sender
+    // then hung for `route_reply_timeout_ms`: any content script that
+    // spoke up while the extension was still starting.
+    var out = proto.Outbox.init(std.testing.allocator);
+    defer out.deinit();
+    defer ViewConstructionTest.closeOutboxFds(&out);
+    var host = Host.init(std.testing.allocator, &out);
+    defer host.deinit();
+    g_host = &host;
+    defer g_host = null;
+
+    const bg = try host.registerView(ViewConstructionTest.req(22, 0));
+    bg.webext_bg = true;
+    bg.cef_id = CallbackArgTest.cef_id;
+    host.sendToBackground(bg, 1, "first");
+    host.sendToBackground(bg, 2, "second");
+    try std.testing.expectEqual(@as(usize, 2), bg.webext_held.items.len);
+    try std.testing.expectEqualStrings("first", bg.webext_held.items[0].json);
+
+    CallbackArgTest.reset();
+    onLoadEnd(null, &CallbackArgTest.browser, &CallbackArgTest.frame, 200);
+    try std.testing.expectEqual(@as(usize, 0), bg.webext_held.items.len);
+    host.sendToBackground(bg, 3, "straight through");
+    try std.testing.expectEqual(@as(usize, 0), bg.webext_held.items.len);
+
+    // A replaced document starts empty too.
+    CallbackArgTest.reset();
+    onLoadStart(null, &CallbackArgTest.browser, &CallbackArgTest.frame, 0);
+    host.sendToBackground(bg, 4, "held again");
+    try std.testing.expectEqual(@as(usize, 1), bg.webext_held.items.len);
+}
+
+test "a background page says itself when it takes messages, and gets none whose sender was answered" {
+    const gpa = std.testing.allocator;
+    var out = proto.Outbox.init(gpa);
+    defer out.deinit();
+    defer ViewConstructionTest.closeOutboxFds(&out);
+    var host = Host.init(gpa, &out);
+    defer host.deinit();
+
+    const page = try host.registerView(ViewConstructionTest.req(21, 0));
+    const bg = try host.registerView(ViewConstructionTest.req(22, 0));
+    bg.webext_bg = true;
+    try host.webext.exts.append(gpa, .{
+        .id = try gpa.dupe(u8, "one@sketerm.test"),
+        .dir = try gpa.dupe(u8, "/one"),
+        .enabled = true,
+        .ok = true,
+        .capability = @splat('1'),
+        .capability_ok = true,
+        .bg_view = bg.id,
+    });
+    const wait = struct {
+        fn wait(h: *Host, from: *View, to: *View, gid: u32, deadline_ms: i64) !void {
+            const ext = try h.gpa.dupe(u8, "one@sketerm.test");
+            try std.testing.expect(h.pushReply(.{ .kind = .message, .gid = gid, .origin_view = from.id, .origin_req = gid, .reply_view = to.id, .ext = ext, .deadline_ms = deadline_ms }));
+            h.sendToBackground(to, gid, "a command");
+        }
+    }.wait;
+    try wait(&host, page, bg, 1, 100);
+    try wait(&host, page, bg, 2, 200);
+
+    // Its deadline passes: the sender hears that nobody answered, and may ask again.
+    host.semanticPump(150);
+    try std.testing.expectEqual(@as(usize, 1), host.webext_replies.items.len);
+    try std.testing.expectEqual(@as(usize, 1), bg.webext_held.items.len);
+    try std.testing.expectEqual(@as(u32, 2), bg.webext_held.items[0].gid);
+    // A sender that went away was told nothing, and has said what it said.
+    host.repliesAbandonView(page.id);
+    try std.testing.expectEqual(@as(usize, 1), bg.webext_held.items.len);
+
+    const ready = "{\"op\":\"ext-ready\",\"ext\":\"one@sketerm.test\",\"cap\":\"" ++ @as([32]u8, @splat('1')) ++ "\"}";
+    // Not the page's to say, nor a frame's inside the background page.
+    host.onScriptMessage(page, ready);
+    bg.cur_frame_id = 3;
+    host.onScriptMessage(bg, ready);
+    try std.testing.expect(!bg.webext_bg_up);
+    bg.cur_frame_id = 0;
+    host.onScriptMessage(bg, ready);
+    try std.testing.expect(bg.webext_bg_up);
+    try std.testing.expectEqual(@as(usize, 0), bg.webext_held.items.len);
+}
+
 /// A `cef_request_context_t` whose only live vtable slot counts releases.
 const ContextCreateTest = struct {
     var rc: cef.cef_request_context_t = undefined;
@@ -9271,7 +9375,10 @@ fn onLoadStart(
     // from the document itself). Its Ports still die with its document,
     // exactly as a page's do below.
     if (v.webext_bg or v.webext_popup) {
-        if (main) host.portsAbandonView(v.id);
+        if (main) {
+            host.portsAbandonView(v.id);
+            v.webext_bg_up = false;
+        }
         return;
     }
     const f = frame orelse return;
@@ -9358,7 +9465,10 @@ fn onLoadEnd(
         // The background page's document is up. On the origin path the
         // engine already loaded its scripts and `injectBackground` is a
         // no-op; on the fallback path it evaluates them here.
+        // Messages do not wait for this, see `ext-ready`: it comes after the
+        // last image. It is what lets them go on the fallback path.
         if (host.webext.findByBgView(v.id)) |e| host.injectBackground(v, e);
+        host.backgroundUp(v);
         return;
     }
     const f = frame orelse return;

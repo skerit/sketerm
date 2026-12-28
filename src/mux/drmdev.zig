@@ -50,7 +50,7 @@ fn deviceOf(path: [:0]const u8) ?u64 {
     if (c.stat(path.ptr, &st) != 0) return null;
     if (st.st_mode & c.S_IFMT != c.S_IFCHR) return null;
     if (c.access(path.ptr, c.R_OK | c.W_OK) != 0) return null;
-    return @intCast(st.st_rdev);
+    return @import("../util/platform.zig").devNumber(st.st_rdev);
 }
 
 const t = std.testing;

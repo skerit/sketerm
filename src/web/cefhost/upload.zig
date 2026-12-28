@@ -30,6 +30,7 @@ const host_mod = @import("../cefhost.zig");
 const devtools = @import("devtools_session.zig");
 const Host = host_mod.Host;
 const pathz = @import("../../util/pathz.zig");
+const platform = @import("../../util/platform.zig");
 const c = @import("cbindings");
 const View = host_mod.View;
 
@@ -206,7 +207,7 @@ fn sweepStale(root: []const u8) void {
         var st: c.struct_stat = undefined;
         // lstat: a planted symlink is never a tree of ours.
         if (c.lstat(path.ptr, &st) != 0 or st.st_uid != c.geteuid() or (st.st_mode & 0o170000) != 0o040000) continue;
-        if (now - @as(i64, @intCast(st.st_mtim.tv_sec)) < STALE_SECS) continue;
+        if (now - platform.mtimeSecs(&st) < STALE_SECS) continue;
         pathz.removeTree(path);
     }
 }

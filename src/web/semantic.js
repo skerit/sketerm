@@ -3713,6 +3713,30 @@
     window.addEventListener(name, onBoot, true);
   }
 
+  // Says when this document of the extension can take messages: once its
+  // scripts have run, for they add the listeners. Not at the load event,
+  // which waits for every image and frame. A script that never arrives holds
+  // DOMContentLoaded back for ever, so after 5 s a listener is enough, and
+  // after 10 s nothing is waited for. Runs before every author script, so
+  // these are the original functions and this listener is the first.
+  function extTellReady(extId, cap) {
+    var told = false;
+    var looks = 0;
+    function tell() {
+      if (told) return;
+      told = true;
+      send({ op: "ext-ready", ext: extId, cap: cap });
+    }
+    function look() {
+      var ctx = extCtx[extId];
+      if (++looks > 1 || (ctx && ctx.listeners._fns.length)) tell();
+      else setTimeout(look, 5000);
+    }
+    if (document.readyState !== "loading") return tell();
+    window.addEventListener("DOMContentLoaded", tell, true);
+    setTimeout(look, 5000);
+  }
+
   function extInject(m) {
     // The scripts this runs are handed `api`, a live `browser.*` bound
     // to `m.ext`, so whoever chooses the script text holds that
@@ -3734,6 +3758,7 @@
       }
     }
     var privileged = extPrivileged(m);
+    if (privileged) extTellReady(extId, m.cap);
     if (!m.scripts || !m.scripts.length) {
       // A background page with no scripts to run here, or css-only
       // content: still register the ctx so messages can be delivered.

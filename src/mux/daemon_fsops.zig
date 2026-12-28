@@ -485,10 +485,16 @@ pub fn handleFsOp(self: *Daemon, cl: *Client, payload: []const u8) void {
     } else if (std.mem.eql(u8, r.op, "mkdir")) {
         var z: [4096]u8 = undefined;
         const p = pathZ(&z, r.path) catch return fsReplyErr(cl, r.req, "path too long");
+        const mode: c.mode_t = @intCast((r.create_mode orelse 0o755) & 0o7777);
         const mask: Unmasked = .begin(r.create_mode);
-        const rc = c.mkdir(p, @intCast((r.create_mode orelse 0o755) & 0o7777));
+        const rc = c.mkdir(p, mode);
         mask.end();
         if (rc != 0) return fsReplyErr(cl, r.req, fsserve.errnoName(rc));
+        // Darwin's mkdir leaves the sticky bit out, and its chmod keeps the ACL that the folder handed down.
+        if (comptime platform.is_macos) if (mode & c.S_ISVTX != 0) {
+            const set = c.chmod(p, mode & 0o1777);
+            if (set != 0) return fsReplyErr(cl, r.req, fsserve.errnoName(set));
+        };
         if (!r.lazy) syncParentDir(r.path, "mkdir");
         cl.queueJson(.fs_reply, .{ .req = r.req, .ok = true });
     } else if (std.mem.eql(u8, r.op, "rename")) {
@@ -1120,7 +1126,7 @@ pub fn fsStartListing(self: *Daemon, cl: *Client, req: u32, dir_path: []const u8
     var dir_st: c.struct_stat = undefined;
     var z: [4096]u8 = undefined;
     const dev: u64 = if (pathZ(&z, dir_path)) |dz|
-        (if (c.stat(dz, &dir_st) == 0) @intCast(dir_st.st_dev) else 0)
+        (if (c.stat(dz, &dir_st) == 0) platform.devNumber(dir_st.st_dev) else 0)
     else |_|
         0;
 

@@ -74,7 +74,10 @@ pub const Hub = struct {
         // Private runtime dir for the bus processes' a11y socket.
         const rt_dir = std.fmt.allocPrintSentinel(allocator, "{s}/a11y-{s}", .{ dir, id }, 0) catch return null;
         var ok_rt = false;
-        defer if (!ok_rt) allocator.free(rt_dir);
+        defer if (!ok_rt) {
+            removeFolder(rt_dir);
+            allocator.free(rt_dir);
+        };
         _ = c.mkdir(rt_dir.ptr, 0o700);
 
         var zbuf: [4096]u8 = undefined;
@@ -130,6 +133,8 @@ pub const Hub = struct {
         }
         if (c.access(@ptrCast(&zbuf), c.F_OK) != 0) {
             _ = c.kill(pid, c.SIGTERM);
+            var st: c_int = 0;
+            _ = c.waitpid(pid, &st, 0);
             return null;
         }
 
@@ -1074,6 +1079,20 @@ fn appendAccessibleId(w: *std.ArrayList(u8), a: std.mem.Allocator, id: []const u
     if (id.len == 0) return;
     try w.appendSlice(a, ",\"accessible_id\":");
     try appendJsonString(a, w, id);
+}
+
+test "a bus that cannot start leaves no folder" {
+    const t = std.testing;
+    const td = pathz.TempDir.make("a11yhub") orelse return error.SkipZigTest;
+    defer td.remove();
+    var saved: env.SavedSet(&.{"PATH"}) = .{};
+    try saved.take();
+    defer saved.restore();
+    _ = c.setenv("PATH", td.pathZ(), 1);
+    try t.expect(Hub.setup(t.allocator, td.path(), "gone") == null);
+    var buf: [96]u8 = undefined;
+    const left = try std.fmt.bufPrintSentinel(&buf, "{s}/a11y-gone", .{td.path()}, 0);
+    try t.expect(c.access(left.ptr, c.F_OK) != 0);
 }
 
 test "AT-SPI AccessibleId is not promoted to a desktop app id" {

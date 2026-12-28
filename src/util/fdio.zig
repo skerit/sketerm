@@ -86,7 +86,8 @@ test "writeAll writes everything, and reports a closed fd" {
 
 test "bridge: the peer's last words get out past a request that came too late" {
     const t = std.testing;
-    @import("platform.zig").ignoreSigpipe();
+    const platform = @import("platform.zig");
+    platform.ignoreSigpipe();
     const last_words = @as([40_000]u8, @splat('g'));
     for ([_]bool{ false, true }) |unread| {
         var sock: [2]c_int = undefined;
@@ -94,6 +95,8 @@ test "bridge: the peer's last words get out past a request that came too late" {
         var out: [2]c_int = undefined;
         if (c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &sock) != 0) return error.SkipZigTest;
         if (c.pipe(&in) != 0 or c.pipe(&out) != 0) return error.SkipZigTest;
+        // Nobody reads until the peer has closed.
+        platform.roomyStream(sock[1]);
         // Closed over an unread request, the peer's end reads as a reset.
         if (unread) try t.expect(writeAll(sock[0], "asked before"));
         try t.expect(writeAll(sock[1], &last_words));

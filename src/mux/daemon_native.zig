@@ -1539,7 +1539,7 @@ test "a paste toward an unread app fd returns instead of parking the poll loop" 
 
 test "a shm fd is refused for a pool larger than its backing file" {
     const t = std.testing;
-    const fd = @import("../util/platform.zig").anonFileFd(4096);
+    const fd = @import("../util/platform.zig").testMemoryFd(4096);
     try t.expect(fd >= 0);
     defer _ = c.close(fd);
     try t.expect(fdBacksBytes(fd, 4096));
@@ -1616,7 +1616,7 @@ test "pool_create past the backing file is a readable protocol error and closes 
     var rig: ActionRig = undefined;
     try rig.init(t.allocator);
     defer rig.deinit();
-    const fd = @import("../util/platform.zig").anonFileFd(4096);
+    const fd = @import("../util/platform.zig").testMemoryFd(4096);
     try t.expect(fd >= 0);
     try rig.nv.fds.append(t.allocator, fd);
     try t.expectError(error.CloseAfterFlush, rig.act(.{ .pool_create = .{ .id = 3, .size = 8192, .serial = 1 } }));
@@ -1632,7 +1632,7 @@ test "pool_resize past the backing file is refused and the mirror keeps its last
     var rig: ActionRig = undefined;
     try rig.init(t.allocator);
     defer rig.deinit();
-    const fd = @import("../util/platform.zig").anonFileFd(4096);
+    const fd = @import("../util/platform.zig").testMemoryFd(4096);
     try t.expect(fd >= 0);
     try rig.nv.fds.append(t.allocator, fd);
     try rig.act(.{ .pool_create = .{ .id = 3, .size = 4096, .serial = 1 } });
@@ -1652,7 +1652,7 @@ test "a committed buffer's rows are copied out of the client fd, and a pool shru
     var rig: ActionRig = undefined;
     try rig.init(t.allocator);
     defer rig.deinit();
-    const fd = @import("../util/platform.zig").anonFileFd(4096);
+    const fd = @import("../util/platform.zig").testMemoryFd(4096);
     try t.expect(fd >= 0);
     var fill: [4096]u8 = undefined;
     @memset(&fill, 0xAB);
@@ -1698,7 +1698,7 @@ test "a committed buffer's rows are copied out of the client fd, and a pool shru
 
 test "pullPoolRows reports a shrunk object as PoolShrunk" {
     const t = std.testing;
-    const fd = @import("../util/platform.zig").anonFileFd(4096);
+    const fd = @import("../util/platform.zig").testMemoryFd(4096);
     try t.expect(fd >= 0);
     defer _ = c.close(fd);
     const mirror = mapMirror(4096) orelse return error.SkipZigTest;

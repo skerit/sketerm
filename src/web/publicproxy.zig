@@ -42,6 +42,9 @@ const HANDSHAKE_MS = 30_000;
 /// its way out. A server that never closes would otherwise keep the slot, and
 /// a page that gives up on enough of them would leave none for anybody.
 const LINGER_MS = if (@import("builtin").is_test) 300 else 2_000;
+/// Darwin's poll does not notice a hang-up that comes while it waits when
+/// bytes lie unread; the next poll sees it.
+const LOOK_AGAIN_MS = 500;
 /// The C library's resolver runs on it.
 const STACK = 1 << 20;
 
@@ -359,9 +362,11 @@ fn relay(browser: c_int, server: c_int) void {
             p.* = .{ .fd = if (events == 0 and !watched) -1 else fd, .events = events | (if (watched) publicdial.hung_up else 0), .revents = 0 };
         }
         if (ways[0].done() and ways[1].done()) return;
-        const wait: c_int = if (leave_by) |at| @intCast(std.math.clamp(at - clock.nowMs(), 0, LINGER_MS)) else -1;
+        const unheard = platform.is_macos and leave_by == null and fds[0].events & c.POLLIN == 0;
+        const wait: c_int = if (leave_by) |at| @intCast(std.math.clamp(at - clock.nowMs(), 0, LINGER_MS)) else if (unheard) LOOK_AGAIN_MS else -1;
         const r = c.poll(&fds, 2, wait);
         if (r < 0 and std.posix.errno(r) == .INTR) continue;
+        if (r == 0 and leave_by == null) continue;
         if (r <= 0) return;
         if (leave_by == null and fds[0].revents & (publicdial.hung_up | c.POLLHUP | c.POLLERR) != 0) leave_by = clock.nowMs() + LINGER_MS;
         for (&ways) |*w| if (!w.step()) return;
@@ -485,6 +490,7 @@ test "publicproxy: private names and addresses are refused, counted and named" {
 const TestNet = struct {
     var port: u16 = 0;
     var lookups: std.atomic.Value(u32) = .init(0);
+    var over: std.atomic.Value(bool) = .init(false);
 
     fn dial(host: []const u8, _: u16, _: i64, _: c_int) publicdial.Dialed {
         if (std.mem.eql(u8, host, "rebind.test") and lookups.fetchAdd(1, .acq_rel) > 0) return .{ .failed = .not_public };
@@ -497,13 +503,22 @@ const TestNet = struct {
         while (true) {
             const fd = c.accept(lfd, null, null);
             if (fd < 0) return;
+            defer _ = c.close(fd);
+            if (over.load(.acquire)) return;
             var buf: [256]u8 = undefined;
             while (true) {
                 const n = recvSome(fd, &buf, 5_000, -1);
                 if (n == 0 or !sendAll(fd, buf[0..n])) break;
             }
-            _ = c.close(fd);
         }
+    }
+
+    /// End `echo` with a connection: shutting a listener down wakes its
+    /// `accept` on Linux only.
+    fn stop(echoing: std.Thread) void {
+        over.store(true, .release);
+        if (connectTo("127.0.0.1", port)) |fd| _ = c.close(fd);
+        echoing.join();
     }
 };
 
@@ -513,10 +528,10 @@ test "publicproxy: every connection is judged anew, here and through an upstream
     try server.listen("");
     TestNet.port = server.port;
     TestNet.lookups.store(0, .release);
+    TestNet.over.store(false, .release);
     const echo = try std.Thread.spawn(.{}, TestNet.echo, .{server.lfd});
     defer {
-        _ = c.shutdown(server.lfd, c.SHUT_RDWR);
-        echo.join();
+        TestNet.stop(echo);
         _ = c.close(server.lfd);
     }
 

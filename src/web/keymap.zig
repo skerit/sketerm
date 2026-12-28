@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const xkblayout = @import("../ipc/xkblayout.zig");
+const cgkeys = @import("../winstream/keymap.zig");
 
 /// Windows virtual-key codes used below (winuser.h names).
 pub const VK_BACK: i32 = 0x08;
@@ -78,6 +79,15 @@ pub const Key = struct {
     character: u16 = 0,
     /// Keypad origin, for the IS_KEY_PAD event flag.
     keypad: bool = false,
+
+    /// Whether it can be a modifier: one that is known, or a key that has
+    /// neither a name here nor a character (AltGr).
+    fn modifier(self: Key) bool {
+        return self.character == 0 and switch (self.windows_key_code) {
+            0, VK_SHIFT, VK_CONTROL, VK_MENU, VK_CAPITAL, VK_LWIN, VK_RWIN => true,
+            else => false,
+        };
+    }
 };
 
 /// XKB keysym constants this table names (keysymdef.h).
@@ -310,6 +320,139 @@ test "physKey finds the US key and its Shift level, named keys included" {
     try t.expectEqual(PhysKey{ .xkb = 28 + XKB_OFFSET }, physKey(&us, XK_Return).?);
     try t.expectEqual(@as(?PhysKey, null), physKey(&us, keysymFromCodepoint(0x1f600)));
     try t.expectEqual(@as(?u32, 0xff0d), specialKeysym(28));
+}
+
+/// One key edge as CEF on a Mac needs it. There it makes an NSEvent of the
+/// native key code, the characters and the modifiers, and reads the whole key
+/// back from that: `windows_key_code` counts for nothing, and Tab under its
+/// XKB keycode is the 5 key.
+pub const MacEdge = struct {
+    /// kVK_*, HIToolbox/Events.h.
+    code: i32,
+    character: u16,
+    /// Never 0 except for a modifier: an edge with neither character is taken
+    /// for a modifier that changed, and the release of any other key then is
+    /// a second press of it.
+    unmodified: u16,
+    /// Event flags. A modifier's own flag is what tells its press from its
+    /// release.
+    flags: u32,
+};
+
+/// A key code no key of a Mac has.
+const kVK_none: i32 = 0xffff;
+
+/// The keycode of an `input_key` a helper on `os` may go by; 0 for none. GTK
+/// gives the code of the machine it runs on, and the frame does not say which
+/// that is: a Linux client's C is a Mac's Command. Only the client on this
+/// machine is known to have the same kind of keyboard. One from elsewhere
+/// (`remote`) has its frames inline.
+pub fn clientKeycode(os: std.Target.Os.Tag, remote: bool, keycode: u32) u32 {
+    return if (os == .macos and remote) 0 else keycode;
+}
+
+/// `keycode` is the client's (`clientKeycode`), 0 when it knows none, and
+/// `phys` the US key for that case. The A key of a Mac has code 0 too: with neither, a character is
+/// taken to come from that key of another layout.
+pub fn macEdge(key: Key, keycode: u32, phys: ?PhysKey, flags: u32, up: bool) MacEdge {
+    var code: i32 = if (keycode != 0)
+        @bitCast(keycode)
+    else if (phys) |p|
+        cgkeys.evdevToCgKeycode(p.xkb - XKB_OFFSET) orelse kVK_none
+    else if (key.character != 0) 0 else kVK_none;
+    const own: u32 = switch (code) {
+        0x36, 0x37 => flag_command,
+        0x38, 0x3C => flag_shift,
+        0x39 => flag_caps_lock,
+        0x3A, 0x3D => flag_alt,
+        0x3B, 0x3E => flag_control,
+        else => 0,
+    };
+    if (own != 0) {
+        if (key.modifier()) return .{ .code = code, .character = 0, .unmodified = 0, .flags = if (up) flags & ~own else flags | own };
+        // The keysym says otherwise, so the code is not this key's.
+        code = kVK_none;
+    }
+    const char = if (key.character != 0) key.character else macCharacter(key.windows_key_code);
+    return .{ .code = code, .character = char, .unmodified = if (char != 0) char else 0xfffd, .flags = flags };
+}
+
+/// What AppKit gives as the character of a key that types none (NSEvent.h,
+/// NSText.h); 0 for a key it has no name for.
+fn macCharacter(vk: i32) u16 {
+    return switch (vk) {
+        VK_BACK => 0x7f,
+        VK_TAB => '\t',
+        VK_UP => 0xf700,
+        VK_DOWN => 0xf701,
+        VK_LEFT => 0xf702,
+        VK_RIGHT => 0xf703,
+        VK_F1...VK_F1 + 11 => @intCast(0xf704 + vk - VK_F1),
+        VK_INSERT => 0xf727,
+        VK_DELETE => 0xf728,
+        VK_HOME => 0xf729,
+        VK_END => 0xf72b,
+        VK_PRIOR => 0xf72c,
+        VK_NEXT => 0xf72d,
+        VK_SCROLL => 0xf72f,
+        VK_PAUSE => 0xf730,
+        VK_CLEAR, VK_NUMLOCK => 0xf739,
+        else => 0,
+    };
+}
+
+test "a key edge on a Mac names the key, and only a modifier has no character" {
+    const t = std.testing;
+    var us = try xkblayout.parse(t.allocator, @import("../wlhost/keymaps.zig").us);
+    defer us.deinit(t.allocator);
+    const edge = struct {
+        fn edge(layout: *const xkblayout.Layout, keysym: u32, flags: u32, up: bool) MacEdge {
+            return macEdge(map(keysym), 0, physKey(layout, keysym), flags, up);
+        }
+    }.edge;
+    try t.expectEqual(MacEdge{ .code = 0x30, .character = '\t', .unmodified = '\t', .flags = 0 }, edge(&us, XK_Tab, 0, true));
+    try t.expectEqual(MacEdge{ .code = 0, .character = 'a', .unmodified = 'a', .flags = 0 }, edge(&us, 'a', 0, false));
+    try t.expectEqual(MacEdge{ .code = 0x7a, .character = 0xf704, .unmodified = 0xf704, .flags = flag_shift }, edge(&us, XK_F1, flag_shift, false));
+    // GTK reports a modifier's press without its flag and its release with it.
+    try t.expectEqual(MacEdge{ .code = 0x38, .character = 0, .unmodified = 0, .flags = flag_shift }, edge(&us, XK_Shift_L, 0, false));
+    try t.expectEqual(MacEdge{ .code = 0x38, .character = 0, .unmodified = 0, .flags = flag_alt }, edge(&us, XK_Shift_L, flag_shift | flag_alt, true));
+    // A client's own code stands. A key no Mac has, and no key at all.
+    try t.expectEqual(@as(i32, 0x7e), macEdge(map(XK_Up), 0x7e, null, 0, false).code);
+    try t.expectEqual(kVK_none, edge(&us, XK_Scroll_Lock, 0, false).code);
+    try t.expectEqual(MacEdge{ .code = kVK_none, .character = 0, .unmodified = 0xfffd, .flags = 0 }, edge(&us, keysymFromCodepoint(0x1f600), 0, true));
+}
+
+test "a Mac helper never reads the keycode of a client on another machine" {
+    const t = std.testing;
+    var us = try xkblayout.parse(t.allocator, @import("../wlhost/keymaps.zig").us);
+    defer us.deinit(t.allocator);
+    // Their X keycodes, 0x36 to 0x3D, are a Mac's Command, Shift, Caps Lock, Option and Control.
+    const keys = [_]struct { sym: u32, linux: u32, mac: i32 }{
+        .{ .sym = 'c', .linux = 54, .mac = 0x08 },
+        .{ .sym = 'v', .linux = 55, .mac = 0x09 },
+        .{ .sym = 'b', .linux = 56, .mac = 0x0B },
+        .{ .sym = 'n', .linux = 57, .mac = 0x2D },
+        .{ .sym = 'm', .linux = 58, .mac = 0x2E },
+        .{ .sym = ',', .linux = 59, .mac = 0x2B },
+        .{ .sym = '.', .linux = 60, .mac = 0x2F },
+        .{ .sym = '/', .linux = 61, .mac = 0x2C },
+    };
+    for (keys) |k| for ([_]bool{ false, true }) |up| {
+        const char: u16 = @intCast(k.sym);
+        const keycode = clientKeycode(.macos, true, k.linux);
+        const phys = if (keycode == 0) physKey(&us, k.sym) else null;
+        try t.expectEqual(MacEdge{ .code = k.mac, .character = char, .unmodified = char, .flags = 0 }, macEdge(map(k.sym), keycode, phys, 0, up));
+        // Even believed, the code makes no modifier of a key that types.
+        try t.expectEqual(MacEdge{ .code = kVK_none, .character = char, .unmodified = char, .flags = 0 }, macEdge(map(k.sym), k.linux, null, 0, up));
+    };
+    // Right Shift is 62 on Linux, a Mac's right Control.
+    try t.expectEqual(MacEdge{ .code = 0x3C, .character = 0, .unmodified = 0, .flags = flag_shift }, macEdge(map(XK_Shift_R), clientKeycode(.macos, true, 62), physKey(&us, XK_Shift_R), 0, false));
+    // The GUI on this Mac: its codes stand. GTK's name for Command is Meta.
+    try t.expectEqual(@as(u32, 0x08), clientKeycode(.macos, false, 0x08));
+    try t.expectEqual(MacEdge{ .code = 0x08, .character = 'c', .unmodified = 'c', .flags = 0 }, macEdge(map('c'), 0x08, null, 0, false));
+    try t.expectEqual(MacEdge{ .code = 0x37, .character = 0, .unmodified = 0, .flags = flag_command }, macEdge(map(XK_Meta_L), 0x37, null, 0, false));
+    // Linux helpers take what they took.
+    try t.expectEqual(@as(u32, 54), clientKeycode(.linux, true, 54));
 }
 
 /// Translate protocol modifier bits into Chromium event flags.

@@ -1706,9 +1706,11 @@ test "the root capture forwards only tab chords, never browser chords or type-ah
     try std.testing.expect(isTypeaheadKey(c.GDK_KEY_a, 0));
     try std.testing.expect(isTypeaheadKey(c.GDK_KEY_A, c.GDK_SHIFT_MASK));
     try std.testing.expect(!isTypeaheadKey(c.GDK_KEY_a, c.GDK_CONTROL_MASK));
-    // GtkNotebook binds these four; the capture must win them.
-    try std.testing.expectEqual(@as(?input.Action, .tab_tree_prev), treeChordAction(&.{}, c.GDK_KEY_Page_Up, c.GDK_CONTROL_MASK | c.GDK_ALT_MASK));
-    try std.testing.expectEqual(@as(?input.Action, .tab_tree_next), treeChordAction(&.{}, c.GDK_KEY_Page_Down, c.GDK_CONTROL_MASK | c.GDK_ALT_MASK));
+    // GtkNotebook binds these four; the capture must win them. Our macOS
+    // defaults walk the tree with Command where Linux has Control.
+    const tree_mods: c_uint = c.GDK_ALT_MASK | (if (@import("builtin").os.tag == .macos) c.GDK_META_MASK else c.GDK_CONTROL_MASK);
+    try std.testing.expectEqual(@as(?input.Action, .tab_tree_prev), treeChordAction(&.{}, c.GDK_KEY_Page_Up, tree_mods));
+    try std.testing.expectEqual(@as(?input.Action, .tab_tree_next), treeChordAction(&.{}, c.GDK_KEY_Page_Down, tree_mods));
     try std.testing.expectEqual(@as(?input.Action, .next_tab), treeChordAction(&.{}, c.GDK_KEY_Tab, c.GDK_CONTROL_MASK));
     try std.testing.expectEqual(@as(?input.Action, .prev_tab), treeChordAction(&.{}, c.GDK_KEY_ISO_Left_Tab, c.GDK_CONTROL_MASK | c.GDK_SHIFT_MASK));
     // A pane binding that is not a tree action still bubbles.

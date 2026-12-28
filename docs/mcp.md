@@ -399,7 +399,7 @@ destinations: SSH hosts, and local directories when `host` is omitted.
 It replaces the tar + `scp_put` per host + unpack per host loop.
 
 - **Method per target.** Each distinct host is probed once per call
-  (`rsync --version` and `tar`). When rsync works on BOTH ends the
+  (`rsync -s --version` and `tar`). When rsync works on BOTH ends the
   target syncs with `rsync -rlpt`, its `-e` built from the same ssh
   options every sketerm leg uses (ForwardX11=no, BatchMode, sketerm's
   ControlMaster, a forced Tor route). Otherwise a tar stream goes over

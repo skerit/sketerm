@@ -48,6 +48,8 @@ const reflect = @import("../util/reflect.zig");
 // 'W' what the session's peer runs besides its main turn, read off its
 // screen (`peermail.WorkReport`, `peerwork.zig`). 'L' asks the broker for
 // its list of the whole computer and 'l' brings it (`daemon_hostlist.zig`).
+// 'H' the oldest client handed over has arrived (only where
+// `platform.sockets_die_in_transit`).
 
 /// Longest control datagram a worker reads. An older worker reads 1024
 /// bytes, so only an answer to its own question may be longer.
@@ -81,6 +83,8 @@ pub fn workerOnControl(self: *Daemon) void {
     switch (buf[0]) {
         'A' => {
             if (passed < 0) return;
+            // The broker holds a copy of the socket until it hears this.
+            if (comptime platform.sockets_die_in_transit) _ = controlTrySend(self.control_fd, "H", -1);
             addPassedClient(self, passed, PassedClient.decode(buf[1..@intCast(n)]));
         },
         'K' => workerShutdown(self),
@@ -629,6 +633,7 @@ pub fn brokerOnWorkerControl(self: *Daemon, w: *Worker) void {
         'P' => daemon_peers.workerSubject(self, w, buf[1..@intCast(n)]),
         'W' => daemon_peers.workerWork(self, w, buf[1..@intCast(n)]),
         'L' => daemon_hostlist.answer(self, w, buf[0..@intCast(n)]),
+        'H' => w.landed(),
         else => {},
     }
 }
@@ -851,14 +856,17 @@ pub fn controlRecv(fd: c_int, buf: []u8, fd_out: *c_int) isize {
     mh.msg_controllen = cbuf.len;
     // Closing a SEQPACKET socket with unread worker metadata can report
     // ECONNRESET *before* the broker's queued 'K'. Drain that datagram
-    // before treating the reset as a handover. Never wait for a retry.
-    var flags: c_int = 0;
+    // before treating the reset as a handover. Never wait for a retry,
+    // nor for a peer that is gone.
+    var flags: c_int = if (platform.controlPeerGone(fd)) c.MSG_DONTWAIT else 0;
+    var reset = false;
     const n = while (true) {
         const got = c.recvmsg(fd, &mh, flags);
         if (got >= 0) break got;
         switch (std.posix.errno(got)) {
             .INTR => continue,
-            .CONNRESET => if (flags == 0) {
+            .CONNRESET => if (!reset) {
+                reset = true;
                 flags = c.MSG_DONTWAIT;
                 continue;
             },
@@ -1175,6 +1183,7 @@ test "a child that exits before the broker hands its spawner over still delivers
     record.ready = true;
     var conn: [2]c_int = undefined;
     try t.expectEqual(@as(c_int, 0), platform.socketpairCloexec(&conn));
+    platform.roomyStream(conn[0]); // nobody reads until the worker retired
     defer _ = c.close(conn[1]);
     const spawner = try testdaemon.client(broker, 1);
     spawner.fd = conn[0];
@@ -1303,6 +1312,56 @@ test "a broker that stops reading never blocks its worker, and hears everything 
     // The first push, then the one the full channel refused, then the end.
     try t.expectEqualStrings("MMT", seen.items);
     try t.expectEqual(@as(u16, 100), cols);
+}
+
+test "a client handed over survives other sockets closing before its worker reads" {
+    const t = std.testing;
+    var pair: [2]c_int = undefined;
+    const worker = try testWorker(&pair);
+    defer worker.deinit();
+    const broker = try testdaemon.bare(.broker);
+    defer broker.deinit();
+    const record = try testdaemon.hosted(broker, "s", pair[0]);
+    record.ready = true;
+    var conn: [2]c_int = undefined;
+    try t.expectEqual(@as(c_int, 0), platform.socketpairCloexec(&conn));
+    defer _ = c.close(conn[1]);
+    const cl = try testdaemon.client(broker, 1);
+    cl.fd = conn[0];
+    broker.handleAttach(cl, "{\"name\":\"s\"}");
+    try t.expect(cl.dead);
+    _ = c.close(conn[0]);
+    cl.fd = -1;
+
+    // Nobody but the queued datagram (and the broker's copy) holds the
+    // client now. Darwin collects sockets in transit on any such close.
+    var other: [2]c_int = undefined;
+    try t.expectEqual(@as(c_int, 0), platform.socketpairCloexec(&other));
+    for (other) |fd| _ = c.close(fd);
+    _ = c.usleep(20_000);
+
+    workerOnControl(worker);
+    try t.expectEqual(@as(usize, 1), worker.clients.items.len);
+    const taken = worker.clients.items[0].fd;
+    var byte: u8 = 0;
+    try t.expectEqual(@as(isize, -1), c.recv(taken, &byte, 1, c.MSG_DONTWAIT));
+    try t.expectEqual(@as(isize, 1), c.send(conn[1], "x", 1, 0));
+    try t.expectEqual(@as(isize, 1), c.recv(taken, &byte, 1, 0));
+
+    // Once the worker says so the broker lets go: it must not be what
+    // keeps the client from seeing the worker hang up.
+    if (comptime platform.sockets_die_in_transit) {
+        try t.expectEqual(@as(usize, 1), record.in_transit.items.len);
+        brokerOnWorkerControl(broker, record);
+    }
+    try t.expectEqual(@as(usize, 0), record.in_transit.items.len);
+
+    // A worker too old to say so costs a delay, not the hang-up.
+    record.holdInTransit(conn[1], -1);
+    record.settleInTransit(nowMs());
+    try t.expectEqual(@as(usize, if (platform.sockets_die_in_transit) 1 else 0), record.in_transit.items.len);
+    record.settleInTransit(nowMs() + 60_000);
+    try t.expectEqual(@as(usize, 0), record.in_transit.items.len);
 }
 
 test "control datagrams carry their bytes and at most one passed fd" {

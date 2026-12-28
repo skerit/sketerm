@@ -20,6 +20,7 @@ const launch = @import("../agent/launch.zig");
 const retry = @import("../agent/retry.zig");
 const xdg = @import("../util/xdg.zig");
 const pathz = @import("../util/pathz.zig");
+const platform = @import("../util/platform.zig");
 const readfile = @import("../util/readfile.zig");
 const atomicwrite = @import("../util/atomicwrite.zig");
 const idgen = @import("../util/ids.zig");
@@ -207,7 +208,7 @@ pub const Claim = struct {
         const p = pathz.pathZ(&z, lock_path) catch return false;
         var st: c.struct_stat = undefined;
         if (c.stat(p, &st) != 0) return false;
-        return @as(u64, @intCast(st.st_dev)) == self.dev and @as(u64, @intCast(st.st_ino)) == self.ino;
+        return platform.devNumber(st.st_dev) == self.dev and @as(u64, @intCast(st.st_ino)) == self.ino;
     }
 
     /// Let go of the agent; `forget` also removes the lock file (the agent
@@ -243,7 +244,7 @@ pub fn claim(lock_path: []const u8, takeover: bool) ClaimError!Claim {
         var fst: c.struct_stat = undefined;
         var pst: c.struct_stat = undefined;
         if (c.fstat(fd, &fst) == 0 and c.stat(p, &pst) == 0 and fst.st_dev == pst.st_dev and fst.st_ino == pst.st_ino)
-            return .{ .fd = fd, .dev = @intCast(fst.st_dev), .ino = @intCast(fst.st_ino) };
+            return .{ .fd = fd, .dev = platform.devNumber(fst.st_dev), .ino = @intCast(fst.st_ino) };
         // The file was replaced while we locked it: try the new one.
         _ = c.close(fd);
     }

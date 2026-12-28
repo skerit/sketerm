@@ -67,7 +67,16 @@ snapshot quadratic.
 `quietWorker`). Whatever `tick` or `reap` does by the CLOCK, rather than because a descriptor is
 ready, must be in `quietWorker`'s list or clamp the poll timeout itself as `castTick` and
 `framesTick` do; missing from both it runs up to 5 s late, and only on an idle session.
-
+**macOS: a closed peer of a control channel is reported ONCE**, to whichever call comes first, a
+send included. Whoever polls one also asks `platform.controlPeerGone`. The close does not wake a
+poll or recv that waits already, so a wait on one needs a timeout.
+**macOS: a passed socket can die unread** once its sender has closed its own copy
+(`platform.sockets_die_in_transit`). Keep one until the receiver has the socket:
+`Worker.holdInTransit`, or a pipe's end sent along as `daemon_stream.answer` does.
+**macOS: a poll that asks for nothing hears no hangup.** Ask for `POLLHUP`, never `events = 0`.
+**One socket has two spellings.** A daemon exports the resolved path, an environment gives the plain
+one, and on macOS they always differ (`$TMPDIR` is behind the `/var` link). Compare two of them
+with `sockpath.sameSocket`, never byte by byte.
 
 **A copy resumed by path is a NEW job** under the request's own policy, which takes over the
 failed job's stage (`<id>.copy`; `keep_partial` is what keeps one) and starts again when the

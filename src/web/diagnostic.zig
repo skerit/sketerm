@@ -4,6 +4,7 @@
 //! Only complete, sanitized lines enter the retained diagnostic.
 const std = @import("std");
 const c = @import("../c.zig").c;
+const platform = @import("../util/platform.zig");
 
 pub const LIMIT = 8192;
 pub const Stage = enum { launching_helper, connecting, creating_browser, navigating };
@@ -44,6 +45,12 @@ pub const Capture = struct {
                 return error.CaptureUnavailable;
             }
         }
+        // Darwin starts a pair at 2 KiB a message and 4 KiB in all, and what
+        // does not fit is dropped: what a dying helper says last.
+        if (platform.is_macos) for (fds, [_]c_int{ c.SO_RCVBUF, c.SO_SNDBUF }) |fd, which| {
+            const room: c_int = 64 << 10;
+            _ = c.setsockopt(fd, c.SOL_SOCKET, which, &room, @sizeOf(c_int));
+        };
         var out = record() catch {
             _ = c.close(fds[0]);
             _ = c.close(fds[1]);
@@ -209,6 +216,20 @@ test "helper diagnostics redact split secrets and retain fatal evidence with bou
     for (0..1000) |_| cap.feed("bounded log line\n");
     try std.testing.expect(cap.len <= LIMIT);
     try std.testing.expect(cap.truncated);
+}
+
+test "a burst on a helper's stderr is there to be read, long lines too" {
+    var cap = try Capture.init();
+    defer cap.deinit();
+    var line: [100]u8 = @splat('x');
+    line[line.len - 1] = '\n';
+    for (0..100) |_| try std.testing.expectEqual(@as(isize, line.len), c.write(cap.writer, &line, line.len));
+    const long: [3000]u8 = @splat('y');
+    try std.testing.expectEqual(@as(isize, long.len), c.write(cap.writer, &long, long.len));
+    try std.testing.expectEqual(@as(isize, 16), c.write(cap.writer, "\nFATAL: no luck\n", 16));
+    // One look is bounded, so a burst takes a few.
+    for (0..4) |_| cap.drain();
+    try std.testing.expect(std.mem.endsWith(u8, cap.excerpt(), "FATAL: no luck\n"));
 }
 
 test "helper stderr reader teardown cannot kill a lingering helper" {

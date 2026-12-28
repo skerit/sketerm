@@ -4,6 +4,7 @@ const std = @import("std");
 const c = @import("../c.zig").c;
 const launch_cleanup = @import("launch_cleanup.zig");
 const muxclient = @import("../mux/client.zig");
+const platform = @import("../util/platform.zig");
 const wire = @import("../mux/wire.zig");
 const snapshot = @import("../mux/snapshot.zig");
 const Screen = @import("../grid/screen.zig").Screen;
@@ -48,6 +49,8 @@ pub const Harness = struct {
         }
         var fresh: [2]c_int = undefined;
         try std.testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &fresh));
+        // Replies are queued before anybody reads them, with a blocking write.
+        for (primary ++ fresh) |fd| platform.roomyStream(fd);
         return .{
             .allocator = allocator,
             .primary_fd = primary[0],

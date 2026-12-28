@@ -6,6 +6,7 @@
 const std = @import("std");
 const c = @import("../../c.zig").c;
 const cast = @import("../../util/cast.zig");
+const platform = @import("../../util/platform.zig");
 const cmds = @import("../../web/commands.zig");
 const KeybindEntry = @import("../../config.zig").KeybindEntry;
 const classicmenu = @import("../browser/classicmenu.zig");
@@ -532,7 +533,8 @@ test "web keys: one the user gave to the window is the window's" {
     try t.expect(!window.works(.address, c.GDK_KEY_l, ctrl) and window.works(.address, c.GDK_KEY_F6, 0));
     try t.expect(window.claim(.reload_no_cache, c.GDK_KEY_F5, ctrl) == null);
     // A key of no command is the window's, or the page's.
-    try t.expectEqual(input.Action.close_tab, window.claim(null, c.GDK_KEY_W, ctrl | c.GDK_SHIFT_MASK).?);
+    const close_mods = if (platform.is_macos) c.GDK_META_MASK else ctrl | c.GDK_SHIFT_MASK;
+    try t.expectEqual(input.Action.close_tab, window.claim(null, c.GDK_KEY_W, close_mods) orelse return error.NoAction);
     try t.expect(window.claim(null, c.GDK_KEY_a, ctrl) == null);
 }
 

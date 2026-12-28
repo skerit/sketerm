@@ -1982,7 +1982,11 @@ fn addCef(
         .use_llvm = dev.use_llvm,
         .use_lld = dev.use_lld,
     });
-    test_web_step.dependOn(&b.addRunArtifact(web_tests).step);
+    const run_web_tests = b.addRunArtifact(web_tests);
+    // The framework's install name is relative to an app bundle, and a test
+    // binary is in none.
+    if (is_mac_cef) run_web_tests.setEnvironmentVariable("DYLD_FRAMEWORK_PATH", release_dir);
+    test_web_step.dependOn(&run_web_tests.step);
     // Installed by the `web` step only — never by `b.installArtifact`,
     // which would drag CEF into the default build.
     const web_install = b.addInstallArtifact(web_exe, .{});
@@ -2059,7 +2063,20 @@ fn addCef(
         mac_bundle.addArg(release_dir);
         mac_bundle.has_side_effects = true;
         web_step.dependOn(&mac_bundle.step);
+        for (helper_runs) |run| run.step.dependOn(&mac_bundle.step);
     }
+    // What a rig is handed as the helper: this build's own, in the form
+    // that runs here.
+    const helper = struct {
+        exe: *std.Build.Step.Compile,
+        bundle: ?*std.Build.Step.Run,
+
+        fn addArgTo(self: @This(), run: *std.Build.Step.Run) void {
+            const bundle = self.bundle orelse return run.addArtifactArg(self.exe);
+            run.addFileArg(compat.installedPath(run.step.owner, .prefix, "sketerm-webengine.app/Contents/MacOS/sketerm-webengine"));
+            run.step.dependOn(&bundle.step);
+        }
+    }{ .exe = web_exe, .bundle = if (is_mac_cef) mac_bundle else null };
 
     // Browser-helper smoke — `zig build smoke-web` (headless). Spawns
     // the helper on a private short socket and drives the v1 protocol
@@ -2075,13 +2092,7 @@ fn addCef(
     addVideo(b, smoke_web_mod);
     const smoke_web = dev.executable(b, "sketerm-smoke-web", smoke_web_mod);
     const smoke_web_run = b.addRunArtifact(smoke_web);
-    if (is_mac_cef) {
-        // The loose executable cannot run on macOS (no bundle, so no
-        // icudtl.dat and no helper for children) — the rig has to drive
-        // the assembled .app, and therefore has to wait for it.
-        smoke_web_run.addFileArg(compat.installedPath(b, .prefix, "sketerm-webengine.app/Contents/MacOS/sketerm-webengine"));
-        smoke_web_run.step.dependOn(&mac_bundle.step);
-    } else smoke_web_run.addArtifactArg(web_exe);
+    helper.addArgTo(smoke_web_run);
     // The remote-helper stage spawns a private sketerm-mux and asks IT
     // to launch the helper over a bridged byte channel.
     smoke_web_run.addArtifactArg(dev_mux_exe);
@@ -2100,10 +2111,7 @@ fn addCef(
     // smoke blames the client. Without CEF this function returns early
     // and the stage stays a clean SKIP.
     smoke_mcp_run.addArg("--web-bin");
-    if (is_mac_cef) {
-        smoke_mcp_run.addFileArg(compat.installedPath(b, .prefix, "sketerm-webengine.app/Contents/MacOS/sketerm-webengine"));
-        smoke_mcp_run.step.dependOn(&mac_bundle.step);
-    } else smoke_mcp_run.addArtifactArg(web_exe);
+    helper.addArgTo(smoke_mcp_run);
 
     // Blocking-webRequest latency benchmark — `zig build bench-webreq`.
     // Same shape as the smoke rig (a real helper on a private short
@@ -2123,7 +2131,7 @@ fn addCef(
         .use_lld = use_lld,
     });
     const bench_wreq_run = b.addRunArtifact(bench_wreq);
-    bench_wreq_run.addArtifactArg(web_exe);
+    helper.addArgTo(bench_wreq_run);
     bench_wreq_step.dependOn(&bench_wreq_run.step);
 }
 
@@ -2209,6 +2217,9 @@ fn guiRoster(b: *std.Build) []const []const u8 {
 fn guiPkgConfigGate(b: *std.Build, target: std.Build.ResolvedTarget) ?*std.Build.Step {
     if (!compat.separate_maker) return null;
     if (gui_pkgs.len > 1 and target.result.os.tag == .macos) {
+        // A cached failure would outlive the export that fixes it: the
+        // environment is no configure input, so nothing invalidates it.
+        compat.poisonCache(b);
         const fail = b.addFail(b.fmt(
             "Zig 0.17 runs pkg-config with zig build's own environment, so it cannot find " ++
                 "vendor/pkgconfig/{s}.pc, and linking its packages one by one makes dyld refuse the GUI " ++
@@ -2931,6 +2942,12 @@ const compat = struct {
             return b.root.openDir(io, sub_path, .{ .iterate = true });
         }
         return b.build_root.handle.openDir(io, sub_path, .{ .iterate = true });
+    }
+
+    /// Keep this configuration out of 0.17's configure cache, for a decision
+    /// that rests on something the cache cannot track.
+    fn poisonCache(b: *std.Build) void {
+        if (comptime @hasDecl(std.Build.Graph, "poisonCache")) b.graph.poisonCache();
     }
 
     /// Forward `zig build <step> -- args`; 0.17 removed `b.args`, so build

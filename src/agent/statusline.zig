@@ -339,7 +339,7 @@ test "the command saves the JSON atomically and chains the user's command with t
     const saved = try @import("../util/readfile.zig").cappedAlloc(a, out_file, 1 << 20);
     try t.expectEqualStrings(facts.CLAUDE_SAMPLE, saved);
     // The rename left no temp file, and the directory is private.
-    const listing = try launch.runSh(a, "", try std.fmt.allocPrint(a, "ls -A '{s}/run/sketerm/agent-facts'; stat -c %a '{s}/run/sketerm/agent-facts' '{s}'", .{ dir, dir, out_file }));
+    const listing = try launch.runSh(a, "", try std.fmt.allocPrint(a, "ls -A '{s}/run/sketerm/agent-facts'; for p in '{s}/run/sketerm/agent-facts' '{s}'; do stat -c %a \"$p\" 2>/dev/null || stat -f %Lp \"$p\"; done", .{ dir, dir, out_file }));
     try t.expectEqualStrings("claude-ab12.json\n700\n600\n", listing);
 
     // No user command: the file is written and nothing is printed.

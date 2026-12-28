@@ -89,6 +89,15 @@ next broker on the same socket adopts the running workers
   broker's child: it is never `waitpid`ed (init reaps it) and control
   EOF alone retires its record. A refused connect removes a listener
   file older than 10 s (its worker is gone).
+- **Sockets in transit (macOS).** Darwin shuts down a socket that only a
+  queued message still holds as soon as any `AF_UNIX` socket on the
+  machine is closed (`platform.sockets_die_in_transit`). There the broker
+  keeps its own copy of a client it handed over until the worker answers
+  `'H'`, and of an offered control channel until the worker hangs up the
+  doorbell. A worker built before `'H'` never answers; its copies are
+  dropped after 10 s. A worker refuses an offer that arrives dead (from an
+  older broker, which keeps no copy); the next scan offers again. Linux
+  needs none of this and sends no `'H'`.
 - **Graceful upgrade.** `quit_idle` with `{"handover":true}` (welcome
   flag `worker_handover`) retires a broker that holds sessions: it
   refuses only while something the BROKER itself holds would be lost
@@ -178,8 +187,7 @@ change (`src/mux/relisten.zig`; the module header is the reference):
   not re-created: running apps keep their connections, a NEW Wayland or
   audio client started from a recovered shell finds no display. A
   private instance socket nested deeper (`sketerm/mcp-tmp-<pid>/`) waits
-  until something re-creates `sketerm/`. macOS has no process inventory,
-  so clients there never prompt; the daemon's own re-bind still runs.
+  until something re-creates `sketerm/`.
 
 `zig build smoke-mux` runs the stage (`src/smoke_relisten.zig`,
 `SKETERM_SMOKE_MUX_RELISTEN_ONLY=1` alone): removal + immediate
@@ -631,7 +639,9 @@ A forked child is not recorded until it says what it is
 its exec does not look like a crash of its parent; the exec resets the
 handlers, and a session's program starts with default signal handling. After
 the record the signal strikes again with the default action: same exit
-status, and a core dump of the place itself.
+status, and a core dump (on macOS Apple's crash report) of the place itself.
+macOS gives a `SIGSEGV` or `SIGBUS` that `kill` sent the code of a fault and no
+sender, so the record of one at address 0 says "at 0x0 or sent" there.
 
 Daemon (`src/mux_main.zig`): `SIGTERM`/`SIGINT` set the run loop's
 `running = false` for a clean shutdown (socket unlink, child reap);

@@ -83,8 +83,8 @@ pub fn install(comptime who: []const u8) void {
     platform.setSigAction(&sa, &onFatal);
     // RESETHAND: entering the handler restores the default disposition, so
     // the second strike dumps core and a fault INSIDE the handler cannot
-    // loop forever. SA_RESETHAND does not fit a positive c_int, so the
-    // flags are assembled unsigned.
+    // loop forever (`onFatal` completes it on Darwin). SA_RESETHAND does not
+    // fit a positive c_int, so the flags are assembled unsigned.
     const flags: u32 = @as(u32, @intCast(c.SA_SIGINFO)) |
         @as(u32, @intCast(c.SA_NODEFER)) |
         @as(u32, @intCast(c.SA_ONSTACK)) |
@@ -131,20 +131,35 @@ pub fn breadcrumb() []const u8 {
 }
 
 fn onFatal(sig: c_int, info: [*c]c.siginfo_t, context: ?*anyopaque) callconv(.c) void {
+    // Darwin leaves SIGILL and SIGTRAP out of SA_RESETHAND: this would be entered again without end.
+    if (comptime builtin.os.tag == .macos) _ = c.signal(sig, platform.sig_dfl);
     const code: c_int = if (info != null) info.*.si_code else 0;
-    if (c.getpid() == g.pid) record(sig, code, faultAddr(info), context);
-    // SA_RESETHAND already restored the default action. What the processor refused it refuses again, and then the core
-    // dump shows the place itself; what was sent, and a breakpoint that is behind us, has to be sent again.
-    if (!wasSent(code) and sig != c.SIGTRAP) return;
+    if (c.getpid() == g.pid) record(sig, code, info, context);
+    if (comptime builtin.os.tag == .macos) {
+        // A SIGSEGV that `kill` sent has the code of a fault there, so every signal is sent again. It waits until this
+        // handler has returned, and Apple's crash report then shows the place where it struck.
+        var only: c.sigset_t = undefined;
+        _ = c.sigemptyset(&only);
+        _ = c.sigaddset(&only, sig);
+        _ = c.pthread_sigmask(c.SIG_BLOCK, &only, null);
+    } else {
+        // SA_RESETHAND already restored the default action. What the processor refused it refuses again, and then the
+        // core dump shows the place itself; what was sent, and a breakpoint that is behind us, has to be sent again.
+        if (code > 0 and sig != c.SIGTRAP) return;
+    }
     _ = c.raise(sig);
 }
 
-/// By `kill`, `raise` or `abort`, not by a fault. Darwin's codes for that are large numbers.
-fn wasSent(code: c_int) bool {
-    return code <= 0 or (builtin.os.tag == .macos and code >= 0x10001);
+/// The process that sent the signal, by `kill`, `raise` or `abort`; null for a fault. Darwin tells it of SIGABRT and
+/// SIGTRAP only.
+fn sender(info: [*c]c.siginfo_t, code: c_int) ?c_int {
+    if (info == null or code > 0) return null;
+    if (comptime builtin.os.tag == .macos) return if (info.*.si_pid != 0) info.*.si_pid else null;
+    // It is where a fault has its address.
+    return @truncate(@as(isize, @bitCast(faultAddr(info))));
 }
 
-fn record(sig: c_int, code: c_int, addr: usize, context: ?*const anyopaque) void {
+fn record(sig: c_int, code: c_int, info: [*c]c.siginfo_t, context: ?*const anyopaque) void {
     var buf: [1024]u8 = undefined;
     const rec = formatRecord(&buf, .{
         .at_s = @divTrunc(wallMs(), 1000),
@@ -152,7 +167,8 @@ fn record(sig: c_int, code: c_int, addr: usize, context: ?*const anyopaque) void
         .who = g.who[0..g.who_len],
         .sig = sig,
         .code = code,
-        .addr = addr,
+        .addr = faultAddr(info),
+        .from = sender(info, code),
         .pid = g.pid,
         .uptime_ms = nowMs() - g.start_ms,
         .crumb = g.crumb[0..g.crumb_len],
@@ -416,7 +432,8 @@ pub const Record = struct {
     who: []const u8 = "sketerm",
     sig: c_int,
     code: c_int,
-    addr: usize,
+    addr: usize = 0,
+    from: ?c_int = null,
     pid: c_int,
     uptime_ms: i64,
     crumb: []const u8 = "",
@@ -448,13 +465,13 @@ pub fn formatRecord(buf: []u8, r: Record) []const u8 {
 fn writeRecord(w: *std.Io.Writer, r: Record) std.Io.Writer.Error!void {
     try writeTime(w, r.at_s, r.utc_offset_s);
     try w.print(" [{d}] {s}" ++ FATAL ++ "{s} (signal {d} code {d}) ", .{ r.pid, r.who, signalName(r.sig), r.sig, r.code });
-    if (!wasSent(r.code)) {
-        try w.print("at 0x{x}", .{r.addr});
-    } else if (builtin.os.tag == .linux) {
-        // The sender's pid is where a fault has its address.
-        const from: c_int = @truncate(@as(isize, @bitCast(r.addr)));
+    if (r.from) |from| {
         if (from == r.pid) try w.writeAll("from itself") else try w.print("from pid {d}", .{from});
-    } else try w.writeAll("from a process");
+    } else {
+        try w.print("at 0x{x}", .{r.addr});
+        // What Darwin says of a SIGSEGV or SIGBUS that was sent.
+        if (builtin.os.tag == .macos and r.addr == 0) try w.writeAll(" or sent");
+    }
     const minutes = @divTrunc(r.uptime_ms, 60_000);
     if (minutes < 60) try w.print(" after {d}ms", .{r.uptime_ms}) else try w.print(" after {d}h{d}m", .{ @divTrunc(minutes, 60), @mod(minutes, 60) });
     try w.print(", build {s}", .{build_options.commit});
@@ -753,15 +770,10 @@ test "crashlog: a record says who, when, where, which build and what was going o
 
 test "crashlog: a signal that was sent has a sender and no address, and a long life is told in hours" {
     var buf: [512]u8 = undefined;
-    const of = 1000 << 32;
-    var r: Record = .{ .sig = c.SIGABRT, .code = -6, .addr = of | 77, .pid = 77, .uptime_ms = 3 * 60 * 60_000 + 61_000 };
-    if (builtin.os.tag == .linux) {
-        try t.expect(std.mem.indexOf(u8, formatRecord(&buf, r), "SIGABRT (signal 6 code -6) from itself after 3h1m,") != null);
-        r.addr = of | 78;
-        try t.expect(std.mem.indexOf(u8, formatRecord(&buf, r), " from pid 78 ") != null);
-    } else {
-        try t.expect(std.mem.indexOf(u8, formatRecord(&buf, r), " from a process ") != null);
-    }
+    var r: Record = .{ .sig = c.SIGABRT, .code = -6, .from = 77, .pid = 77, .uptime_ms = 3 * 60 * 60_000 + 61_000 };
+    try t.expect(std.mem.indexOf(u8, formatRecord(&buf, r), "SIGABRT (signal 6 code -6) from itself after 3h1m,") != null);
+    r.from = 78;
+    try t.expect(std.mem.indexOf(u8, formatRecord(&buf, r), " from pid 78 ") != null);
 }
 
 test "crashlog: a time is read back as it was, on either side of UTC and round a leap day" {
@@ -790,6 +802,8 @@ const Dying = struct {
             const RLimit = extern struct { cur: u64, max: u64 };
             const setrlimit = @extern(*const fn (c_int, *const RLimit) callconv(.c) c_int, .{ .name = "setrlimit" });
             _ = setrlimit(4, &.{ .cur = 1, .max = 1 });
+            // RLIMIT_CPU: one that does not die of its signal may enter the handler for ever.
+            _ = setrlimit(0, &.{ .cur = 2, .max = 2 });
             g = .{};
             log_fd = -1;
             const null_fd = c.open("/dev/null", c.O_WRONLY);
@@ -813,33 +827,60 @@ const Dying = struct {
         return buf[0..@intCast(@max(0, n))];
     }
 
-    fn segfault(self: *const Dying) !void {
+    fn died(self: *const Dying, sig: c_int) !void {
         try t.expect(c.WIFSIGNALED(self.end));
-        try t.expectEqual(@as(c_int, c.SIGSEGV), c.WTERMSIG(self.end));
+        try t.expectEqual(sig, c.WTERMSIG(self.end));
     }
 
-    fn forked(comptime identified: bool) void {
+    /// Ends with 3 when a child of its own died of `sig` in `body`.
+    fn forked(comptime identified: bool, body: *const fn () void, sig: c_int) void {
         const pid = c.fork();
         if (pid == 0) {
             if (identified) identify("sketerm-mux session '{s}'", .{"two\nlines"});
-            Crash.outer(0x50);
+            body();
+            c._exit(0);
         }
         var status: c_int = 0;
         _ = c.waitpid(pid, &status, 0);
-        // The end of the child is the end of its parent, so that the test sees it.
-        if (c.WIFSIGNALED(status) and c.WTERMSIG(status) == c.SIGSEGV) c._exit(3);
+        if (c.WIFSIGNALED(status) and c.WTERMSIG(status) == sig) c._exit(3);
     }
 
     fn worker() void {
-        forked(true);
+        forked(true, &broker, c.SIGSEGV);
     }
 
     fn onItsWayToExec() void {
-        forked(false);
+        forked(false, &broker, c.SIGSEGV);
+    }
+
+    fn sentOnItsWayToExec() void {
+        forked(false, &send, sent);
     }
 
     fn broker() void {
         Crash.outer(0x50);
+    }
+
+    var sent: c_int = 0;
+
+    fn send() void {
+        _ = c.raise(sent);
+    }
+
+    fn trap() void {
+        @trap();
+    }
+
+    fn breakpoint() void {
+        @breakpoint();
+    }
+
+    fn onThread(comptime body: fn () void) *const fn () void {
+        return &struct {
+            fn run() void {
+                (std.Thread.spawn(.{}, body, .{}) catch return).join();
+            }
+        }.run;
     }
 
     fn overflow() void {
@@ -884,7 +925,7 @@ test "crashlog: the broker, its workers and an overflowing stack leave a record,
     const before = first.len;
 
     const broker = try Dying.run(dir, &Dying.broker);
-    try broker.segfault();
+    try broker.died(c.SIGSEGV);
     const both = broker.text(&buf);
     const second = parseRecord(std.mem.sliceTo(both[before..], '\n')).?;
     try t.expectEqualStrings("sketerm-mux broker", second.who);
@@ -893,10 +934,54 @@ test "crashlog: the broker, its workers and an overflowing stack leave a record,
     const twice = both.len;
 
     const deep = try Dying.run(dir, &Dying.overflow);
-    try deep.segfault();
+    try deep.died(c.SIGSEGV);
     const all = deep.text(&buf);
     try t.expect(std.mem.indexOf(u8, all[twice..], "sketerm-mux broker: FATAL SIGSEGV") != null);
     try t.expect(std.mem.indexOf(u8, all[twice..], "\n  #2 ") != null);
+}
+
+test "crashlog: a process dies of its signal, sent or not, on any thread, and leaves one record" {
+    if (interruptedIsUnknown()) return error.SkipZigTest;
+    var td = @import("pathz.zig").TempDir.make("crash-dies") orelse return error.SkipZigTest;
+    defer td.remove();
+    const dir = std.mem.span(td.pathZ());
+    var log_buf: [128]u8 = undefined;
+    const log = try std.fmt.bufPrintSentinel(&log_buf, "{s}/sketerm/crash.log", .{dir}, 0);
+    var buf: [32768]u8 = undefined;
+
+    const Case = struct { sig: c_int, body: *const fn () void };
+    // A trap is an instruction that does not exist on the one, a breakpoint on the other.
+    const trapped = if (builtin.cpu.arch == .x86_64) c.SIGILL else c.SIGTRAP;
+    var cases: [2 * fatal_signals.len + 4]Case = undefined;
+    for (fatal_signals, 0..) |sig, i| {
+        cases[2 * i] = .{ .sig = sig, .body = &Dying.send };
+        cases[2 * i + 1] = .{ .sig = sig, .body = Dying.onThread(Dying.send) };
+    }
+    cases[2 * fatal_signals.len ..].* = .{
+        .{ .sig = trapped, .body = &Dying.trap },
+        .{ .sig = trapped, .body = Dying.onThread(Dying.trap) },
+        .{ .sig = c.SIGTRAP, .body = &Dying.breakpoint },
+        .{ .sig = c.SIGSEGV, .body = Dying.onThread(Dying.broker) },
+    };
+    for (cases, 0..) |case, i| {
+        errdefer std.debug.print("case {d}, {s}\n", .{ i, signalName(case.sig) });
+        Dying.sent = case.sig;
+        const dead = try Dying.run(dir, case.body);
+        try dead.died(case.sig);
+        const text = dead.text(&buf);
+        try t.expectEqual(@as(usize, 1), std.mem.count(u8, text, FATAL));
+        const seen = parseRecord(std.mem.sliceTo(text, '\n')).?;
+        try t.expectEqual(case.sig, seen.sig);
+        const was_sent = i < 2 * fatal_signals.len;
+        const says_so = std.mem.indexOf(u8, seen.what, " from itself after ") != null;
+        if (builtin.os.tag == .linux or case.sig == c.SIGABRT or case.sig == c.SIGTRAP) try t.expectEqual(was_sent, says_so);
+        _ = c.unlink(log.ptr);
+    }
+    for (fatal_signals) |sig| {
+        Dying.sent = sig;
+        try t.expectEqual(@as(c_int, 3 << 8), (try Dying.run(dir, &Dying.sentOnItsWayToExec)).end);
+    }
+    try t.expect(c.access(log.ptr, c.F_OK) != 0);
 }
 
 test "crashlog: a too-small buffer still reports the signal" {

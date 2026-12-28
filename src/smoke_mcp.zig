@@ -35,6 +35,7 @@ const platform = @import("util/platform.zig");
 const testserver = @import("agent/testserver.zig");
 const facts = @import("agent/facts.zig");
 const rigparts = @import("smoke/parts.zig");
+const leftovers = @import("smoke/leftovers.zig");
 const readfile = @import("util/readfile.zig");
 const SpinLock = @import("util/spinlock.zig").SpinLock;
 const termdrive = @import("ipc/termdrive.zig");
@@ -44,6 +45,8 @@ fn say(msg: []const u8) void {
     _ = c.write(2, msg.ptr, msg.len);
     _ = c.write(2, "\n", 1);
 }
+
+const RT_PREFIX = "/tmp/sketerm-smoke-mcp-";
 
 /// The isolated runtime dir of this run, once main has minted it: the
 /// handle `fail` needs to retire the daemons `exit` would otherwise
@@ -65,14 +68,14 @@ var g_web_bin: ?[*:0]const u8 = null;
 /// The helper to drive, or null when none is built.
 fn resolveWebBin(buf: *[4096:0]u8) ?[*:0]const u8 {
     if (g_web_bin) |p| return if (c.access(p, c.X_OK) == 0) p else null;
-    const p = c.realpath("zig-out/bin/sketerm-webengine", buf) orelse return null;
+    const p = c.realpath(@import("web/findbin.zig").CHECKOUT_BIN, buf) orelse return null;
     return if (c.access(p, c.X_OK) == 0) p else null;
 }
 
 fn fail(comptime msg: []const u8) noreturn {
     say("smoke-mcp: FAIL " ++ msg);
     if (g_rt) |rt| {
-        killDaemonsUnderRt(rt, std.heap.page_allocator);
+        leftovers.end(RT_PREFIX, rt);
         say("smoke-mcp: runtime dir kept for inspection:");
         say(rt);
     }
@@ -80,6 +83,13 @@ fn fail(comptime msg: []const u8) noreturn {
 }
 
 const nowMs = @import("util/clock.zig").nowMs;
+/// A bash whose prompt sketerm's integration can mark: macOS's own is too old
+/// for that (no PS0), so there it is the first one on PATH.
+const BASH = if (platform.is_macos) "bash" else "/bin/bash";
+/// Where sshd looks for a command.
+const SSHD_PATH = "/usr/bin:/bin:/usr/sbin:/sbin";
+/// A program that succeeds and does nothing else.
+const TRUE_BIN = if (platform.is_macos) "/usr/bin/true" else "/bin/true";
 const repeat = @import("util/repeat.zig").repeat;
 
 /// A running `sketerm mcp` subprocess plus its stdio pipes.
@@ -181,72 +191,27 @@ fn findCast(state_dir: []const u8, name: []const u8, buf: []u8) ?[]const u8 {
     return null;
 }
 
-/// PIDs of sketerm-mux daemons whose /proc environ carries `rt`.
-fn daemonUnderRt(allocator: std.mem.Allocator, rt: []const u8) bool {
-    const d = c.opendir("/proc") orelse return false;
-    defer _ = c.closedir(d);
-    var needle_buf: [4096]u8 = undefined;
-    const needle = std.fmt.bufPrint(&needle_buf, "XDG_RUNTIME_DIR={s}", .{rt}) catch return false;
-    while (c.readdir(d)) |ent| {
-        const name = std.mem.span(@as([*:0]const u8, @ptrCast(&ent.*.d_name)));
-        if (name.len == 0 or name[0] < '0' or name[0] > '9') continue;
-        var path_buf: [256]u8 = undefined;
-        const path = std.fmt.bufPrintSentinel(&path_buf, "/proc/{s}/environ", .{name}, 0) catch continue;
-        const f = c.fopen(path.ptr, "rb") orelse continue;
-        defer _ = c.fclose(f);
-        var content: std.ArrayList(u8) = .empty;
-        defer content.deinit(allocator);
-        var tmp: [4096]u8 = undefined;
-        while (true) {
-            const n = c.fread(&tmp, 1, tmp.len, f);
-            if (n == 0) break;
-            content.appendSlice(allocator, tmp[0..n]) catch break;
-        }
-        // environ is NUL-separated; search the raw bytes.
-        if (std.mem.indexOf(u8, content.items, needle) != null) {
-            // Confirm it's a sketerm-mux by comm.
-            var comm_buf: [256]u8 = undefined;
-            const comm_path = std.fmt.bufPrintSentinel(&comm_buf, "/proc/{s}/comm", .{name}, 0) catch continue;
-            const cf = c.fopen(comm_path.ptr, "rb") orelse continue;
-            defer _ = c.fclose(cf);
-            var cb: [64]u8 = undefined;
-            const cn = c.fread(&cb, 1, cb.len, cf);
-            if (std.mem.indexOf(u8, cb[0..cn], "sketerm-mux") != null) return true;
-        }
+/// How a daemon names its socket: by the resolved path. macOS keeps /tmp
+/// behind a link. Valid until the process ends.
+fn daemonOrigin(sock: []const u8) []const u8 {
+    var z: [4096]u8 = undefined;
+    const sock_z = pathz.pathZ(&z, sock) catch fail("a daemon's socket path is too long");
+    const real: [*:0]const u8 = @ptrCast(c.realpath(sock_z, null) orelse fail("a daemon's socket has no real path"));
+    return std.mem.span(real);
+}
+
+fn isMuxDaemon(pid: c.pid_t) bool {
+    const brief = platform.briefOf(pid) orelse return false;
+    return std.mem.indexOf(u8, brief.name(), "sketerm-mux") != null;
+}
+
+/// Whether a sketerm-mux daemon runs under `rt`.
+fn daemonUnderRt(rt: []const u8) bool {
+    var pids: [16384]c.pid_t = undefined;
+    for (platform.listPids(&pids)) |pid| {
+        if (isMuxDaemon(pid) and leftovers.startedIn(pid, rt)) return true;
     }
     return false;
-}
-
-fn killDaemonsUnderRt(rt: []const u8, allocator: std.mem.Allocator) void {
-    killUnderRt(rt, allocator, c.SIGTERM);
-}
-
-/// Signal every process whose XDG_RUNTIME_DIR starts with `rt`.
-fn killUnderRt(rt: []const u8, allocator: std.mem.Allocator, sig: c_int) void {
-    const d = c.opendir("/proc") orelse return;
-    defer _ = c.closedir(d);
-    var needle_buf: [4096]u8 = undefined;
-    const needle = std.fmt.bufPrint(&needle_buf, "XDG_RUNTIME_DIR={s}", .{rt}) catch return;
-    while (c.readdir(d)) |ent| {
-        const name = std.mem.span(@as([*:0]const u8, @ptrCast(&ent.*.d_name)));
-        if (name.len == 0 or name[0] < '0' or name[0] > '9') continue;
-        var path_buf: [256]u8 = undefined;
-        const path = std.fmt.bufPrintSentinel(&path_buf, "/proc/{s}/environ", .{name}, 0) catch continue;
-        const f = c.fopen(path.ptr, "rb") orelse continue;
-        defer _ = c.fclose(f);
-        var content: std.ArrayList(u8) = .empty;
-        defer content.deinit(allocator);
-        var tmp: [4096]u8 = undefined;
-        while (true) {
-            const n = c.fread(&tmp, 1, tmp.len, f);
-            if (n == 0) break;
-            content.appendSlice(allocator, tmp[0..n]) catch break;
-        }
-        if (std.mem.indexOf(u8, content.items, needle) != null) {
-            const pid = std.fmt.parseInt(c.pid_t, name, 10) catch continue;
-            _ = c.kill(pid, sig);
-        }
-    }
 }
 
 /// A stand-in for the GUI's control socket: one JSON line in, one
@@ -447,7 +412,7 @@ const SUITE = rigparts.Suite{
     .rig = "smoke-mcp",
     .env = "SKETERM_SMOKE_MCP",
     .mark = "smoke-mcp: FAIL ",
-    .parts = &.{
+    .parts = partsHere(&.{
         "WEBPAGE",    "BASE",       "AGENT",         "AGENTSSH",     "APP",
         "WEBENGINE",  "WEBSHARED",  "WEBPOLICYREAL", "WEBPRESENTER", "WEBTABS",
         "WEBPERSIST", "WEBCAPTURE", "WEBLOST",       "HANGUP",       "WEBPERF",
@@ -455,7 +420,36 @@ const SUITE = rigparts.Suite{
         "WEBCONC",    "WEBREAD",    "WEBSCRIPTLESS", "HEADFUL",      "ROUTE",
         "MOTION",     "WEBSESSION", "WEBPROFILE",    "WEBPOLICY",    "WEBGUI",
         "WEBSTARTUP",
-    },
+    }),
+};
+
+/// Why the part `name` cannot run on this system.
+fn cannotRun(comptime name: []const u8) ?[]const u8 {
+    if (!platform.is_macos) return null;
+    for (PARTS) |p| if (std.mem.eql(u8, p.name, name)) return p.not_on_macos;
+    return null;
+}
+
+/// `all` without the parts that cannot run here.
+fn partsHere(comptime all: []const [:0]const u8) []const [:0]const u8 {
+    comptime {
+        @setEvalBranchQuota(100_000);
+        var names: []const [:0]const u8 = &.{};
+        for (all) |name| if (cannotRun(name) == null) {
+            names = names ++ &[_][:0]const u8{name};
+        };
+        return names;
+    }
+}
+
+/// The parts that cannot run here and why, for the line that says so.
+const LEFT_OUT = names: {
+    @setEvalBranchQuota(100_000);
+    var names: []const u8 = "";
+    for (PARTS) |p| if (cannotRun(p.name)) |why| {
+        names = names ++ " " ++ p.name ++ " (" ++ why ++ ")";
+    };
+    break :names names;
 };
 
 /// One part of the rig. BASE has no row: main itself is that part.
@@ -468,8 +462,11 @@ const Part = struct {
     /// Who starts that browser helper: the MCP server, or the daemon's broker as
     /// in a default run.
     helper_of: enum { server, broker } = .server,
+    /// Why macOS cannot run it.
+    not_on_macos: ?[]const u8 = null,
 
     fn run(comptime part: Part, allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
+        if (platform.is_macos) if (part.not_on_macos) |why| return say("smoke-mcp: SKIP " ++ part.name ++ " (" ++ why ++ ")");
         if (part.no_browser != .unused) {
             var bin_buf: [4096:0]u8 = undefined;
             const web_bin = resolveWebBin(&bin_buf) orelse {
@@ -484,15 +481,17 @@ const Part = struct {
     }
 };
 
+const NO_DISPLAY = "no display session on this system";
+
 const PARTS = [_]Part{
     .{ .name = "WEBPAGE", .stages = &.{ webStage, webStreamStage, webglPolicyStage, webScreenStage, webScrollbarStage, webLocaleStage }, .no_browser = .skip },
     .{ .name = "AGENT", .stages = &.{agentStage}, .no_browser = .unused, .helper_of = .broker },
     .{ .name = "AGENTSSH", .stages = &.{agentSshStage}, .no_browser = .unused, .helper_of = .broker },
-    .{ .name = "APP", .stages = &.{appToolsStage}, .no_browser = .unused, .helper_of = .broker },
+    .{ .name = "APP", .stages = &.{appToolsStage}, .no_browser = .unused, .helper_of = .broker, .not_on_macos = NO_DISPLAY },
     .{ .name = "WEBENGINE", .stages = &.{webEngineLifecycleStage}, .no_browser = .skip, .helper_of = .broker },
     .{ .name = "WEBSHARED", .stages = &.{webSharedProfileStage}, .no_browser = .skip, .helper_of = .broker },
     .{ .name = "WEBPOLICYREAL", .stages = &.{webPolicyStage}, .no_browser = .skip },
-    .{ .name = "WEBPRESENTER", .stages = &.{webPresenterStage}, .no_browser = .skip, .helper_of = .broker },
+    .{ .name = "WEBPRESENTER", .stages = &.{webPresenterStage}, .no_browser = .skip, .helper_of = .broker, .not_on_macos = NO_DISPLAY },
     .{ .name = "WEBTABS", .stages = &.{webTabsStage} },
     .{ .name = "WEBPERSIST", .stages = &.{webPersistStage} },
     .{ .name = "WEBCAPTURE", .stages = &.{webCaptureStage} },
@@ -507,10 +506,10 @@ const PARTS = [_]Part{
     .{ .name = "WEBCONC", .stages = &.{webConcStage} },
     .{ .name = "WEBREAD", .stages = &.{webReadStage} },
     .{ .name = "WEBSCRIPTLESS", .stages = &.{webScriptlessStage} },
-    .{ .name = "HEADFUL", .stages = &.{headfulAuditStage}, .helper_of = .broker },
+    .{ .name = "HEADFUL", .stages = &.{headfulAuditStage}, .helper_of = .broker, .not_on_macos = "the reference is a browser on Linux" },
     .{ .name = "ROUTE", .stages = &.{routeStage}, .no_browser = .unused, .helper_of = .broker },
     .{ .name = "MOTION", .stages = &.{webMotionStage} },
-    .{ .name = "WEBSESSION", .stages = &.{webSessionFakeStage}, .no_browser = .unused },
+    .{ .name = "WEBSESSION", .stages = &.{webSessionFakeStage}, .no_browser = .unused, .not_on_macos = NO_DISPLAY },
     .{ .name = "WEBPROFILE", .stages = &.{webProfileFakeStage}, .no_browser = .unused },
     .{ .name = "WEBPOLICY", .stages = &.{webPolicyFakeStage}, .no_browser = .unused },
     .{ .name = "WEBGUI", .stages = &.{webGuiGrantStage}, .no_browser = .unused, .helper_of = .broker },
@@ -594,7 +593,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     }
     // `--bin-dir <dir>`: where build.zig installed the GUI and sketerm-mux.
     if (!bindir.init(init.args.vector)) return 1;
-    if (rigparts.wanted(SUITE)) return rigparts.run(SUITE, init.args.vector);
+    if (rigparts.wanted(SUITE)) {
+        if (LEFT_OUT.len > 0) std.debug.print("smoke-mcp: SKIP on this system:{s}\n", .{LEFT_OUT});
+        return rigparts.run(SUITE, init.args.vector);
+    }
 
     // Every daemon below this process -- the ones `sketerm mcp` autostarts,
     // named/durable ones included, and their workers -- dies with it, by
@@ -604,7 +606,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
     // Isolated runtime dir so nothing touches the user's real daemon.
     var rt_buf: [256]u8 = undefined;
-    const rt = std.fmt.bufPrintSentinel(&rt_buf, "/tmp/sketerm-smoke-mcp-{d}", .{c.getpid()}, 0) catch return 1;
+    const rt = std.fmt.bufPrintSentinel(&rt_buf, RT_PREFIX ++ "{d}", .{c.getpid()}, 0) catch return 1;
     _ = c.mkdir(rt.ptr, 0o700);
     _ = c.setenv("XDG_RUNTIME_DIR", rt.ptr, 1);
     // Auto asciicast recordings must land under the isolated state
@@ -647,8 +649,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // A run that passes, or a part of one, leaves nothing in /tmp; a failing
     // one exits without this and keeps it, see `fail`.
     defer {
-        killDaemonsUnderRt(rt, allocator);
-        _ = c.usleep(500_000);
+        leftovers.end(RT_PREFIX, rt);
         pathz.removeTree(rt);
     }
 
@@ -719,7 +720,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             std.mem.indexOf(u8, tools, "\"count\":0") == null)
             fail("term_list did not return an empty structured list");
 
-        const open = m.callTool("term_open", "{\"command\":[\"/bin/bash\"],\"cols\":80,\"rows\":24}");
+        const open = m.callTool("term_open", "{\"command\":[\"" ++ BASH ++ "\"],\"cols\":80,\"rows\":24}");
         if (std.mem.indexOf(u8, open, "opened headless terminal") == null) fail("term_open failed");
         if (std.mem.indexOf(u8, open, "recording: ") == null or
             std.mem.indexOf(u8, open, "term-1.cast") == null)
@@ -782,9 +783,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             std.mem.indexOf(u8, silent_ok, "shell_integration") == null)
             fail("silent successful command did not complete via OSC 133");
 
-        const status_124 = m.callTool("term_run", "{\"command\":\"timeout 0.1 sh -c 'sleep 1' >/dev/null 2>&1\",\"wait_for\":\"command\",\"output_only\":true}");
+        const status_124 = m.callTool("term_run", "{\"command\":\"sh -c 'sleep 0.1; exit 124' >/dev/null 2>&1\",\"wait_for\":\"command\",\"output_only\":true}");
         if (std.mem.indexOf(u8, status_124, "\"exit_status\":124") == null)
-            fail("silent timeout command did not return status 124");
+            fail("silent command did not return its own status 124");
 
         const delayed = m.callTool("term_run", "{\"command\":\"sleep 0.2; printf 'MCP-DELAYED-OUTPUT\\\\n'\",\"wait_for\":\"command\",\"output_only\":true}");
         if (std.mem.indexOf(u8, delayed, "MCP-DELAYED-OUTPUT") == null or
@@ -822,7 +823,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         // Command mode straight after term_open: the first prompt mark
         // may not have rendered yet — the bounded wait must cover the
         // race instead of misreporting "unsupported".
-        const fresh = m.callTool("term_open", "{\"command\":[\"/bin/bash\"],\"cols\":80,\"rows\":24}");
+        const fresh = m.callTool("term_open", "{\"command\":[\"" ++ BASH ++ "\"],\"cols\":80,\"rows\":24}");
         if (std.mem.indexOf(u8, fresh, "opened headless terminal 3") == null) fail("fresh bash terminal failed");
         const fresh_run = m.callTool("term_run", "{\"term\":3,\"command\":\"true\",\"wait_for\":\"command\"}");
         if (std.mem.indexOf(u8, fresh_run, "\"state\":\"completed") == null or
@@ -1084,7 +1085,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         var dir_buf: [512]u8 = undefined;
         const dir = std.fmt.bufPrint(&dir_buf, "{s}/sketerm/mcp-smoke1", .{rt}) catch unreachable;
         if (!fileExists(dir)) fail("durable instance dir removed (should persist)");
-        if (!daemonUnderRt(allocator, rt)) fail("durable daemon did not survive MCP exit");
+        if (!daemonUnderRt(rt)) fail("durable daemon did not survive MCP exit");
 
         // Reconnect: a fresh MCP with the same name reaches the SAME
         // daemon (no new daemon spawned, the socket already exists).
@@ -1405,7 +1406,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         // preflight deliberately does not probe it: `capabilities` must stay
         // cheap and must not create or write anything.
         const origin_scope = panelstore.Scope{ .origin = .{
-            .daemon_origin = origin_sock,
+            .daemon_origin = daemonOrigin(origin_sock),
             .origin_id = origin_id,
         } };
         const capability_dir = panelstore.scopeDir(allocator, origin_scope) catch
@@ -1722,7 +1723,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (reincarnated_id.len != 32 or std.mem.eql(u8, reincarnated_id, origin_id))
             fail("same-name reincarnation reused its panel origin_id");
         const reincarnated_scope = panelstore.Scope{ .origin = .{
-            .daemon_origin = origin_sock,
+            .daemon_origin = daemonOrigin(origin_sock),
             .origin_id = reincarnated_id,
         } };
         if (panelstore.existsScoped(allocator, reincarnated_scope, "relayed"))
@@ -1983,11 +1984,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         // Identical `(session,name)` values on two exact daemons are distinct
         // persistence scopes and cannot read or overwrite one another.
         const exact_scope = panelstore.Scope{ .origin = .{
-            .daemon_origin = exact_sock,
+            .daemon_origin = daemonOrigin(exact_sock),
             .origin_id = exact_identity.panelOriginId(),
         } };
         const default_scope = panelstore.Scope{ .origin = .{
-            .daemon_origin = default_sock,
+            .daemon_origin = daemonOrigin(default_sock),
             .origin_id = default_identity.panelOriginId(),
         } };
         var exact_doc = panelstore.loadScoped(allocator, exact_scope, "same-name", null) catch
@@ -2461,15 +2462,12 @@ fn webGuiOpenThroughGui(m: *Mcp, rt: []const u8, gui_pid: c.pid_t, source: []con
 }
 
 fn webGuiGrantStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
-    var self_buf: [4096]u8 = undefined;
-    const self_n = c.readlink("/proc/self/exe", &self_buf, self_buf.len - 1);
-    if (self_n <= 0) fail("readlink /proc/self/exe");
-    self_buf[@intCast(self_n)] = 0;
-    const self_exe: [*:0]const u8 = @ptrCast(&self_buf);
+    var self_buf: [4096:0]u8 = undefined;
+    const self_exe = platform.exePathZ(&self_buf) orelse fail("cannot resolve the smoke binary path");
     // The web tools need a helper PATH to report a backend at all;
     // nothing here runs it (the GUI is what would), so any executable
     // stands in and no CEF is needed.
-    _ = c.setenv("SKETERM_WEB_BIN", "/bin/true", 1);
+    _ = c.setenv("SKETERM_WEB_BIN", TRUE_BIN, 1);
     defer _ = unsetEnv("SKETERM_WEB_BIN");
     defer _ = unsetEnv(mcpWebGuiEnv());
     defer _ = unsetEnv("SKETERM_GUI_BIN");
@@ -2629,7 +2627,7 @@ fn webGuiGrantStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]co
     // D: granted, no GUI, and none can be started -> the call fails
     // CLOSED with the described 'unavailable' error; no headless view.
     {
-        _ = c.setenv("SKETERM_GUI_BIN", "/bin/true", 1);
+        _ = c.setenv("SKETERM_GUI_BIN", TRUE_BIN, 1);
         var m = Mcp.spawn(allocator, exe, &.{"--web-gui"});
         m.initialize();
         m.sendTool("web_open", "{\"url\":\"http://grant.example/never\",\"snapshot\":\"none\"}");
@@ -3360,7 +3358,10 @@ fn webHandStage(m: *Mcp, rt: []const u8) void {
         seen = std.mem.indexOf(u8, title, "down 50,40 shift trusted up|released") != null;
         if (!seen) _ = c.usleep(50_000);
     }
-    if (!seen) fail("the page did not observe a trusted shift-click at 50,40 and the Shift release");
+    if (!seen) {
+        say(m.callTool("web_eval", "{\"code\":\"document.title + '|' + document.body.dataset.shift\"}"));
+        fail("the page did not observe a trusted shift-click at 50,40 and the Shift release");
+    }
 
     // 4. The click repainted the pad: the next frame is newer than the still one.
     const after = m.callTool("web_frame", std.fmt.bufPrint(&args, "{{\"since\":{d},\"timeout_ms\":3000,\"format\":\"png\",\"max_width\":400}}", .{serial}) catch unreachable);
@@ -4253,7 +4254,8 @@ fn webScreenStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]cons
     say("smoke-mcp: headless pages report the configured screen, a 32x129 window at 10,10 pulled onto it, resize and ladder, profile and config facts; an old helper keeps view == screen");
 }
 
-/// The page's `[innerWidth, documentElement.clientWidth]`, polled until it is `want` (or, with null, until they differ).
+/// The page's `[innerWidth, documentElement.clientWidth]`, polled until it is `want` (or, with null, until they
+/// differ). A Mac without a mouse draws scrollbars over the page, so there null takes the full width too.
 fn expectLayoutWidths(m: *Mcp, arena: std.mem.Allocator, want: ?[]const u8, comptime what: []const u8) void {
     const deadline = nowMs() + 10_000;
     while (true) {
@@ -4262,7 +4264,7 @@ fn expectLayoutWidths(m: *Mcp, arena: std.mem.Allocator, want: ?[]const u8, comp
             var it = std.mem.splitScalar(u8, got, ',');
             const inner = std.fmt.parseInt(u32, it.next() orelse "", 10) catch 0;
             const client = std.fmt.parseInt(u32, it.next() orelse "", 10) catch 0;
-            break :blk inner == 640 and client > 0 and client < inner;
+            break :blk inner == 640 and client > 0 and (client < inner or platform.is_macos and client == inner);
         };
         if (ok) return;
         if (nowMs() > deadline) {
@@ -4324,7 +4326,7 @@ fn webScrollbarStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]c
         const caps = capSc(arena, m.callTool("capabilities", "{}"), "scrollbar stage withheld capabilities", false);
         if (caps.get("web_hide_scrollbars").? != .bool or caps.get("web_hide_scrollbars").?.bool) fail("a withheld hide-scrollbars was still reported");
     }
-    say("smoke-mcp: hide_scrollbars lays a tall 640x360 page out at clientWidth 640 (and keeps it across a navigation), a plain view loses the scrollbar width, and a helper without hide-scrollbars refuses");
+    say("smoke-mcp: hide_scrollbars lays a tall 640x360 page out at clientWidth 640 (and keeps it across a navigation), a plain view " ++ (if (platform.is_macos) "has either width" else "loses the scrollbar width") ++ ", and a helper without hide-scrollbars refuses");
 }
 
 /// Pages that report what each kind of script sees of the language and the time zone, over loopback HTTP. The page
@@ -5159,7 +5161,10 @@ fn streamFpsStage(allocator: std.mem.Allocator, arena: std.mem.Allocator, m: *Mc
         }
         const actual = @as(f64, @floatFromInt(count)) * 1000 / @as(f64, @floatFromInt(nowMs() - start));
         std.debug.print("smoke-mcp: CSS stream view {d}: cap {d}, measured {d:.2} FPS\n", .{ views[i], fps, actual });
-        if (actual < @as(f64, @floatFromInt(fps)) * 0.75 or actual > @as(f64, @floatFromInt(fps)) * 1.2) fail("CSS stream FPS does not match the per-view CEF cap");
+        // At a cap that equals the screen's refresh rate the engine on a Mac skips every second frame for
+        // stretches: 60 came as 30 to 60 there, and at a cap of 120 always as 60 (docs/macos.md).
+        const least: f64 = if (platform.is_macos and fps == 60) 0.45 else 0.75;
+        if (actual < @as(f64, @floatFromInt(fps)) * least or actual > @as(f64, @floatFromInt(fps)) * 1.2) fail("CSS stream FPS does not match the per-view CEF cap");
         rig.deinit();
     }
     for (views) |view| _ = capSc(arena, m.callTool("web_close", std.fmt.bufPrint(&args, "{{\"pane\":{d}}}", .{view}) catch unreachable), "FPS view close", false);
@@ -7054,11 +7059,7 @@ fn webSharedProfileStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [
         const text = std.mem.trim(u8, readSmall(lock_path, &content), " \t\r\n");
         const holder = std.fmt.parseInt(c.pid_t, text, 10) catch fail("the profile store lock file does not name a pid");
         if (holder == a.pid) fail("the profile store flock is held by client A, not the broker");
-        var comm_buf: [256]u8 = undefined;
-        var comm_data: [8192]u8 = undefined;
-        const comm_path = std.fmt.bufPrint(&comm_buf, "/proc/{d}/comm", .{holder}) catch unreachable;
-        if (std.mem.indexOf(u8, readSmall(comm_path, &comm_data), "sketerm-mux") == null)
-            fail("the profile store flock holder is not the mux daemon");
+        if (!isMuxDaemon(holder)) fail("the profile store flock holder is not the mux daemon");
     }
 
     // Client B, SAME instance, while A is live: profiles must work (the
@@ -7074,14 +7075,14 @@ fn webSharedProfileStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [
 
     // One engine serves both: exactly one primary sketerm-webengine
     // (the --socket owner; CEF's own subprocesses carry --type=).
-    if (countPrimaryWebengines(allocator, rt) != 1)
+    if (countPrimaryWebengines(rt) != 1)
         fail("the two clients are not sharing one webengine process");
 
     // A leaves; B keeps its live session AND the engine.
     a.closeStdinWait();
     if (std.mem.indexOf(u8, b.callTool("web_eval", "{\"code\":\"document.cookie\"}"), "shared=acrossclients") == null)
         fail("client A's exit broke client B's live profile context");
-    if (countPrimaryWebengines(allocator, rt) != 1)
+    if (countPrimaryWebengines(rt) != 1)
         fail("the engine did not survive client A's exit");
 
     // B leaves; the broker-owned engine LINGERS past its last client
@@ -7089,11 +7090,11 @@ fn webSharedProfileStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [
     // path that runs cef_shutdown and flushes the jar).
     b.closeStdinWait();
     _ = c.usleep(700_000);
-    if (countPrimaryWebengines(allocator, rt) != 1)
+    if (countPrimaryWebengines(rt) != 1)
         fail("the broker-owned engine did not linger past its last client");
     var tries: u32 = 0;
     while (tries < 400) : (tries += 1) {
-        if (countPrimaryWebengines(allocator, rt) == 0) break;
+        if (countPrimaryWebengines(rt) == 0) break;
         _ = c.usleep(50_000);
     }
     if (tries >= 400) fail("the lingering engine never reaped itself after its TTL");
@@ -7244,13 +7245,13 @@ fn webEngineLifecycleStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt:
     const cold_ms = nowMs() - cold_t0;
     if (std.mem.indexOf(u8, a.callTool("web_eval", "{\"code\":\"document.cookie='gen=alpha; max-age=86400; path=/'; document.cookie\"}"), "gen=alpha") == null)
         fail("generation A could not write its cookie");
-    const engine_a = primaryWebenginePid(allocator, rt);
+    const engine_a = primaryWebenginePid(rt);
     if (engine_a == 0) fail("no engine serving generation A");
     a.closeStdinWait();
 
     // The engine outlives the whole CLIENT GENERATION.
     _ = c.usleep(700_000);
-    if (primaryWebenginePid(allocator, rt) != engine_a)
+    if (primaryWebenginePid(rt) != engine_a)
         fail("the engine did not survive generation A's exit");
 
     // Generation B: same engine (warm), same live jar.
@@ -7261,7 +7262,7 @@ fn webEngineLifecycleStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt:
     if (std.mem.indexOf(u8, b.recvLine(60_000), "isError") != null)
         fail("generation B could not open the surviving profile");
     const warm_ms = nowMs() - warm_t0;
-    if (primaryWebenginePid(allocator, rt) != engine_a)
+    if (primaryWebenginePid(rt) != engine_a)
         fail("generation B was served by a different engine (no warm adoption)");
     if (std.mem.indexOf(u8, b.callTool("web_eval", "{\"code\":\"document.cookie\"}"), "gen=alpha") == null)
         fail("generation B does not see generation A's live session");
@@ -7272,7 +7273,7 @@ fn webEngineLifecycleStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt:
     // Nobody comes back: TTL reap (graceful by construction).
     var tries: u32 = 0;
     while (tries < 400) : (tries += 1) {
-        if (countPrimaryWebengines(allocator, rt) == 0) break;
+        if (countPrimaryWebengines(rt) == 0) break;
         _ = c.usleep(50_000);
     }
     if (tries >= 400) fail("the engine never reaped itself after its TTL");
@@ -7289,74 +7290,42 @@ fn webEngineLifecycleStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt:
     cgen.closeStdinWait();
     tries = 0;
     while (tries < 400) : (tries += 1) {
-        if (countPrimaryWebengines(allocator, rt) == 0) break;
+        if (countPrimaryWebengines(rt) == 0) break;
         _ = c.usleep(50_000);
     }
     if (tries >= 400) fail("generation C's engine never reaped itself");
 }
 
 /// Pid of the single primary webengine under `rt`, or 0.
-fn primaryWebenginePid(allocator: std.mem.Allocator, rt: []const u8) c.pid_t {
+fn primaryWebenginePid(rt: []const u8) c.pid_t {
     var pid: c.pid_t = 0;
     var count: usize = 0;
-    scanPrimaryWebengines(allocator, rt, &pid, &count);
+    scanPrimaryWebengines(rt, &pid, &count);
     return if (count == 1) pid else 0;
 }
 
 /// Primary webengine processes under `rt`: cmdline names the binary
 /// AND `--socket` (CEF's zygote/renderer subprocesses carry --type=
 /// and must not count).
-fn countPrimaryWebengines(allocator: std.mem.Allocator, rt: []const u8) usize {
+fn countPrimaryWebengines(rt: []const u8) usize {
     var pid: c.pid_t = 0;
     var count: usize = 0;
-    scanPrimaryWebengines(allocator, rt, &pid, &count);
+    scanPrimaryWebengines(rt, &pid, &count);
     return count;
 }
 
-fn scanPrimaryWebengines(allocator: std.mem.Allocator, rt: []const u8, first_pid: *c.pid_t, count_out: *usize) void {
+fn scanPrimaryWebengines(rt: []const u8, first_pid: *c.pid_t, count_out: *usize) void {
     first_pid.* = 0;
     count_out.* = 0;
-    const d = c.opendir("/proc") orelse return;
-    defer _ = c.closedir(d);
-    var needle_buf: [4096]u8 = undefined;
-    const needle = std.fmt.bufPrint(&needle_buf, "XDG_RUNTIME_DIR={s}", .{rt}) catch return;
-    while (c.readdir(d)) |ent| {
-        const name = std.mem.span(@as([*:0]const u8, @ptrCast(&ent.*.d_name)));
-        if (name.len == 0 or name[0] < '0' or name[0] > '9') continue;
-        var path_buf: [256]u8 = undefined;
-        var data: std.ArrayList(u8) = .empty;
-        defer data.deinit(allocator);
-        {
-            const path = std.fmt.bufPrintSentinel(&path_buf, "/proc/{s}/cmdline", .{name}, 0) catch continue;
-            const f = c.fopen(path.ptr, "rb") orelse continue;
-            defer _ = c.fclose(f);
-            var tmp: [4096]u8 = undefined;
-            while (true) {
-                const n = c.fread(&tmp, 1, tmp.len, f);
-                if (n == 0) break;
-                data.appendSlice(allocator, tmp[0..n]) catch break;
-            }
-        }
-        if (std.mem.indexOf(u8, data.items, "sketerm-webengine") == null) continue;
-        if (std.mem.indexOf(u8, data.items, "--socket") == null) continue;
-        if (std.mem.indexOf(u8, data.items, "--type=") != null) continue;
-        var env_data: std.ArrayList(u8) = .empty;
-        defer env_data.deinit(allocator);
-        {
-            const path = std.fmt.bufPrintSentinel(&path_buf, "/proc/{s}/environ", .{name}, 0) catch continue;
-            const f = c.fopen(path.ptr, "rb") orelse continue;
-            defer _ = c.fclose(f);
-            var tmp: [4096]u8 = undefined;
-            while (true) {
-                const n = c.fread(&tmp, 1, tmp.len, f);
-                if (n == 0) break;
-                env_data.appendSlice(allocator, tmp[0..n]) catch break;
-            }
-        }
-        if (std.mem.indexOf(u8, env_data.items, needle) == null) continue;
-        if (count_out.* == 0) {
-            first_pid.* = std.fmt.parseInt(c.pid_t, name, 10) catch 0;
-        }
+    var pids: [16384]c.pid_t = undefined;
+    for (platform.listPids(&pids)) |pid| {
+        var argv_buf: [16384]u8 = undefined;
+        const argv = platform.argvOfPid(pid, &argv_buf) orelse continue;
+        if (std.mem.indexOf(u8, argv, "sketerm-webengine") == null) continue;
+        if (std.mem.indexOf(u8, argv, "--socket") == null) continue;
+        if (std.mem.indexOf(u8, argv, "--type=") != null) continue;
+        if (!leftovers.startedIn(pid, rt)) continue;
+        if (count_out.* == 0) first_pid.* = pid;
         count_out.* += 1;
     }
 }
@@ -7586,10 +7555,8 @@ fn webSessionFakeStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0
     // Resolve OUR OWN binary here: "/proc/self/exe" would resolve in
     // the MCP process and hand webdrive `sketerm` as its "helper".
     var self_buf: [4096:0]u8 = undefined;
-    const self_len = c.readlink("/proc/self/exe", &self_buf, self_buf.len - 1);
-    if (self_len <= 0) fail("cannot resolve the smoke binary path");
-    self_buf[@intCast(self_len)] = 0;
-    _ = c.setenv("SKETERM_WEB_BIN", &self_buf, 1);
+    const self_exe = platform.exePathZ(&self_buf) orelse fail("cannot resolve the smoke binary path");
+    _ = c.setenv("SKETERM_WEB_BIN", self_exe.ptr, 1);
     defer _ = unsetEnv("SKETERM_WEB_BIN");
     _ = c.setenv("SKETERM_FAKE_WEBENGINE", "1", 1);
     defer _ = unsetEnv("SKETERM_FAKE_WEBENGINE");
@@ -7722,10 +7689,8 @@ fn webSessionFakeStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0
 /// setup `webSessionFakeStage` establishes.
 fn webProfileFakeStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
     var self_buf: [4096:0]u8 = undefined;
-    const self_len = c.readlink("/proc/self/exe", &self_buf, self_buf.len - 1);
-    if (self_len <= 0) fail("cannot resolve the smoke binary path");
-    self_buf[@intCast(self_len)] = 0;
-    _ = c.setenv("SKETERM_WEB_BIN", &self_buf, 1);
+    const self_exe = platform.exePathZ(&self_buf) orelse fail("cannot resolve the smoke binary path");
+    _ = c.setenv("SKETERM_WEB_BIN", self_exe.ptr, 1);
     defer _ = unsetEnv("SKETERM_WEB_BIN");
     _ = c.setenv("SKETERM_FAKE_WEBENGINE", "1", 1);
     defer _ = unsetEnv("SKETERM_FAKE_WEBENGINE");
@@ -7931,10 +7896,8 @@ fn webPolicyFakeStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var self_buf: [4096:0]u8 = undefined;
-    const self_len = c.readlink("/proc/self/exe", &self_buf, self_buf.len - 1);
-    if (self_len <= 0) fail("cannot resolve the smoke binary path");
-    self_buf[@intCast(self_len)] = 0;
-    _ = c.setenv("SKETERM_WEB_BIN", &self_buf, 1);
+    const self_exe = platform.exePathZ(&self_buf) orelse fail("cannot resolve the smoke binary path");
+    _ = c.setenv("SKETERM_WEB_BIN", self_exe.ptr, 1);
     defer _ = unsetEnv("SKETERM_WEB_BIN");
     _ = c.setenv("SKETERM_FAKE_WEBENGINE", "1", 1);
     defer _ = unsetEnv("SKETERM_FAKE_WEBENGINE");
@@ -9163,7 +9126,7 @@ fn webLostHelperStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]
     // before them.
     http.awaitHeld(3);
 
-    const helper = primaryWebenginePid(allocator, rt);
+    const helper = primaryWebenginePid(rt);
     if (helper <= 0) fail("lh: not exactly one browser helper to kill");
     const download = m.id + 1;
     const next = m.id + 2;
@@ -9224,7 +9187,7 @@ fn webHangup(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8)
     const PAGE = "{\"url\":\"data:text/html,<title>hu</title>still here\",\"snapshot\":\"none\"}";
     // Exit after the hangup, generously above the ~0.2s it takes.
     const EXIT_MS: i64 = 1_500;
-    const engines_before = countPrimaryWebengines(allocator, rt);
+    const engines_before = countPrimaryWebengines(rt);
 
     // (1) web_eval past its timeout, then a hangup while a text wait is
     // blocked on that page's first snapshot (the main thread is busy).
@@ -9286,8 +9249,8 @@ fn webHangup(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8)
     // No browser of either server is left behind (the broker-owned helper
     // exits with its daemon a moment after the server).
     var waited: u32 = 0;
-    while (countPrimaryWebengines(allocator, rt) > engines_before and waited < 50) : (waited += 1) _ = c.usleep(100_000);
-    if (countPrimaryWebengines(allocator, rt) > engines_before) fail("hu: a browser helper outlived the server whose stdin closed");
+    while (countPrimaryWebengines(rt) > engines_before and waited < 50) : (waited += 1) _ = c.usleep(100_000);
+    if (countPrimaryWebengines(rt) > engines_before) fail("hu: a browser helper outlived the server whose stdin closed");
 }
 
 /// Stage wf's loopback site. Every connection is served on its own
@@ -10865,10 +10828,8 @@ fn routeExitChecks(m: *Mcp, arena: std.mem.Allocator) void {
 /// through the real tool paths (a daemon terminal running `ssh`/`scp`),
 /// with THIS binary standing in for both on PATH.
 fn sshToolsStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
-    var self_buf: [4096]u8 = undefined;
-    const self_n = c.readlink("/proc/self/exe", &self_buf, self_buf.len - 1);
-    if (self_n <= 0) fail("readlink /proc/self/exe");
-    self_buf[@intCast(self_n)] = 0;
+    var self_buf: [4096:0]u8 = undefined;
+    const self_exe = platform.exePathZ(&self_buf) orelse fail("cannot resolve the smoke binary path");
     var bin_buf: [512]u8 = undefined;
     const bin = std.fmt.bufPrintSentinel(&bin_buf, "{s}/fakebin", .{rt}, 0) catch fail("fakebin path");
     _ = c.mkdir(bin.ptr, 0o700);
@@ -10876,7 +10837,7 @@ fn sshToolsStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const
         var link_buf: [600]u8 = undefined;
         const link = std.fmt.bufPrintSentinel(&link_buf, "{s}/{s}", .{ bin, name }, 0) catch fail("fakebin link");
         _ = c.unlink(link.ptr);
-        if (c.symlink(@ptrCast(&self_buf), link.ptr) != 0) fail("could not link the fake ssh/scp");
+        if (c.symlink(self_exe.ptr, link.ptr) != 0) fail("could not link the fake ssh/scp");
     }
     const old_path: []const u8 = if (c.getenv("PATH")) |p| std.mem.span(@as([*:0]const u8, @ptrCast(p))) else "/usr/bin:/bin";
     var saved_path_buf: [4096]u8 = undefined;
@@ -12814,9 +12775,9 @@ fn agentStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8
         const bt = agentCall(&m, arena, "term_open", "{\"exec_shell\":\"bash\"}", "term_open exec_shell", false, 30_000);
         expectFact(bt, "exec_shell", "bash", "term_open: exec_shell fact");
         const bt_id = bt.get("term").?.integer;
-        const by_default = agentCall(&m, arena, "term_exec", std.fmt.allocPrint(arena, "{{\"term\":{d},\"command\":\"cat /proc/$$/comm\",\"timeout_ms\":20000}}", .{bt_id}) catch fail("oom"), "term_exec exec_shell", false, 45_000);
+        const by_default = agentCall(&m, arena, "term_exec", std.fmt.allocPrint(arena, "{{\"term\":{d},\"command\":\"echo $BASH\",\"timeout_ms\":20000}}", .{bt_id}) catch fail("oom"), "term_exec exec_shell", false, 45_000);
         if (std.mem.indexOf(u8, scStr(by_default, "output", "term_exec exec_shell"), "bash") == null) fail("term_exec: the terminal's exec_shell was not used");
-        const named = agentCall(&m, arena, "term_exec", std.fmt.allocPrint(arena, "{{\"term\":{d},\"command\":\"cat /proc/$$/comm\",\"shell\":\"sh\",\"timeout_ms\":20000}}", .{bt_id}) catch fail("oom"), "term_exec shell sh", false, 45_000);
+        const named = agentCall(&m, arena, "term_exec", std.fmt.allocPrint(arena, "{{\"term\":{d},\"command\":\"echo $BASH\",\"shell\":\"sh\",\"timeout_ms\":20000}}", .{bt_id}) catch fail("oom"), "term_exec shell sh", false, 45_000);
         if (std.mem.indexOf(u8, scStr(named, "output", "term_exec shell sh"), "bash") != null) fail("term_exec: a call's own shell did not win over exec_shell");
         const tl = agentCall(&m, arena, "term_list", "{}", "term_list exec_shell", false, 15_000);
         const tl_json = std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = tl }, .{}) catch fail("oom");
@@ -13122,35 +13083,25 @@ fn expectBrief(arena: std.mem.Allocator, o: std.json.ObjectMap, answer: []const 
 
 // ── sub-agents on an SSH host: both transports, a faked remote ──────
 
-/// Read `/proc/<pid>/<file>` into `out` (bounded); "" when unreadable.
-fn procRead(pid: []const u8, file: []const u8, out: []u8) []const u8 {
-    var path_buf: [128]u8 = undefined;
-    const path = std.fmt.bufPrintSentinel(&path_buf, "/proc/{s}/{s}", .{ pid, file }, 0) catch return "";
-    const f = c.fopen(path.ptr, "rb") orelse return "";
-    defer _ = c.fclose(f);
-    return out[0..c.fread(out.ptr, 1, out.len, f)];
-}
-
 /// The pids whose argv contains every one of `needles` and whose
-/// environment carries `env_needle` (this run's isolated dirs).
-fn findProcs(needles: []const []const u8, env_needle: []const u8, out: []c.pid_t) []c.pid_t {
+/// $XDG_RUNTIME_DIR is `dir`, which has to be this run's own: they are
+/// signalled.
+fn findProcs(needles: []const []const u8, dir: []const u8, out: []c.pid_t) []c.pid_t {
+    if (!leftovers.belongsTo(RT_PREFIX, c.getpid(), dir)) fail("processes were looked for outside this run's directory");
     var n: usize = 0;
-    const d = c.opendir("/proc") orelse return out[0..0];
-    defer _ = c.closedir(d);
-    while (c.readdir(d)) |ent| {
-        const name = std.mem.span(@as([*:0]const u8, @ptrCast(&ent.*.d_name)));
-        if (name.len == 0 or name[0] < '0' or name[0] > '9') continue;
+    var pids: [16384]c.pid_t = undefined;
+    for (platform.listPids(&pids)) |pid| {
         var cbuf: [16384]u8 = undefined;
-        const cmd = procRead(name, "cmdline", &cbuf);
-        var ok = cmd.len > 0;
-        for (needles) |x| {
-            if (std.mem.indexOf(u8, cmd, x) == null) ok = false;
-        }
+        const cmd = platform.argvOfPid(pid, &cbuf) orelse continue;
+        const ok = for (needles) |x| {
+            if (std.mem.indexOf(u8, cmd, x) == null) break false;
+        } else true;
         if (!ok) continue;
-        var ebuf: [65536]u8 = undefined;
-        if (std.mem.indexOf(u8, procRead(name, "environ", &ebuf), env_needle) == null) continue;
+        var ebuf: [256 * 1024]u8 = undefined;
+        const env = platform.environOfPid(pid, &ebuf) orelse continue;
+        if (!std.mem.eql(u8, platform.environBlockValue(env, "XDG_RUNTIME_DIR") orelse continue, dir)) continue;
         if (n == out.len) break;
-        out[n] = std.fmt.parseInt(c.pid_t, name, 10) catch continue;
+        out[n] = pid;
         n += 1;
     }
     return out[0..n];
@@ -13158,18 +13109,14 @@ fn findProcs(needles: []const []const u8, env_needle: []const u8, out: []c.pid_t
 
 /// Fail when any process this user can see carries `secret` on its argv.
 fn expectNoArgvCarries(secret: []const u8, comptime what: []const u8) void {
-    const d = c.opendir("/proc") orelse fail("cannot list /proc");
-    defer _ = c.closedir(d);
+    var pids: [16384]c.pid_t = undefined;
     var seen: usize = 0;
-    while (c.readdir(d)) |ent| {
-        const name = std.mem.span(@as([*:0]const u8, @ptrCast(&ent.*.d_name)));
-        if (name.len == 0 or name[0] < '0' or name[0] > '9') continue;
+    for (platform.listPids(&pids)) |pid| {
         var cbuf: [65536]u8 = undefined;
-        const cmd = procRead(name, "cmdline", &cbuf);
-        if (cmd.len == 0) continue;
+        const cmd = platform.argvOfPid(pid, &cbuf) orelse continue;
         seen += 1;
         if (std.mem.indexOf(u8, cmd, secret) != null) {
-            say(name);
+            std.debug.print("pid {d}\n", .{pid});
             fail(what ++ ": a password is on a process argv");
         }
     }
@@ -13420,7 +13367,7 @@ fn routeStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8
     const old_path: []const u8 = if (c.getenv("PATH")) |p| std.mem.span(@as([*:0]const u8, @ptrCast(p))) else "/usr/bin:/bin";
     const saved_path = arena.dupeSentinel(u8, old_path, 0) catch fail("oom");
     const saved_rt = arena.dupeSentinel(u8, std.mem.span(@as([*:0]const u8, @ptrCast(c.getenv("XDG_RUNTIME_DIR").?))), 0) catch fail("oom");
-    _ = c.setenv("PATH", (std.fmt.allocPrintSentinel(arena, "{s}:/usr/bin:/bin", .{fakebin}, 0) catch fail("oom")).ptr, 1);
+    _ = c.setenv("PATH", (std.fmt.allocPrintSentinel(arena, "{s}:" ++ SSHD_PATH, .{fakebin}, 0) catch fail("oom")).ptr, 1);
     _ = c.setenv(FAKE_SSH_ENV, "1", 1);
     _ = c.setenv(FAKE_AGENT_ENV, "1", 1);
     _ = c.setenv("SKETERM_SSH", ssh_script.ptr, 1);
@@ -13589,11 +13536,11 @@ fn startRemoteDaemon(rrt: [:0]const u8, rsock: []const u8) c.pid_t {
 
 /// Cut the agents' link to the fake host and make it refuse until `down`
 /// is removed.
-fn cutRemoteLink(down: [:0]const u8, rt_env: []const u8) void {
+fn cutRemoteLink(down: [:0]const u8, rrt: []const u8) void {
     const f = c.fopen(down.ptr, "w") orelse fail("flag");
     _ = c.fclose(f);
     var pids_buf: [32]c.pid_t = undefined;
-    const proxies = findProcs(&.{"--proxy"}, rt_env, &pids_buf);
+    const proxies = findProcs(&.{"--proxy"}, rrt, &pids_buf);
     if (proxies.len == 0) fail("no ssh bridge to the remote daemon to cut");
     for (proxies) |p| _ = c.kill(p, c.SIGKILL);
 }
@@ -13604,8 +13551,8 @@ fn syncWrite(arena: std.mem.Allocator, path: []const u8, body: []const u8, mtime
     _ = c.fwrite(body.ptr, 1, body.len, f);
     _ = c.fclose(f);
     if (mtime) |t| {
-        const cmd = std.fmt.allocPrintSentinel(arena, "touch -m -d @{d} '{s}'", .{ t, path }, 0) catch fail("oom");
-        if (c.system(cmd.ptr) != 0) fail("file_sync: touch failed");
+        const at: c.struct_timeval = .{ .tv_sec = @intCast(t), .tv_usec = 0 };
+        if (c.utimes(z.ptr, &[2]c.struct_timeval{ at, at }) != 0) fail("file_sync: could not set a file's time");
     }
 }
 
@@ -13675,7 +13622,9 @@ fn fileSyncStage(m: *Mcp, arena: std.mem.Allocator, rt: []const u8) void {
         const r = syncCall(m, arena, std.fmt.allocPrint(arena, "{{\"local_dir\":\"{s}\",\"exclude\":[\"*.tmp\"],\"targets\":{s},{{\"host\":\"fakehost\",\"path\":\"{s}\"}}]}}", .{ src, targets_json, bad }) catch fail("oom"), "first sync");
         if (capInt(r, "total") != 4 or capInt(r, "succeeded") != 3 or capInt(r, "failed") != 1) fail("file_sync: expected 3 ok and the not-a-directory target failed");
         const items = syncTargets(r);
-        for (items[0..3], [_][]const u8{ "rsync", "tar", "rsync" }) |item, want| {
+        // macOS's own rsync refuses an option file_sync needs, so there every target takes tar.
+        const by_rsync: []const u8 = if (c.system("rsync -s --version </dev/null >/dev/null 2>&1") == 0) "rsync" else "tar";
+        for (items[0..3], [_][]const u8{ by_rsync, "tar", by_rsync }) |item, want| {
             if (!std.mem.eql(u8, syncField(item, "method").string, want)) {
                 say(want);
                 fail("file_sync: a target used the wrong method");
@@ -13689,7 +13638,7 @@ fn fileSyncStage(m: *Mcp, arena: std.mem.Allocator, rt: []const u8) void {
             syncExpect(arena, syncPath(arena, d, "sub/deep/c.txt"), "C1\n", "the nested file did not arrive");
             syncExpect(arena, syncPath(arena, d, "skip.tmp"), null, "an excluded file was synced");
         }
-        say("smoke-mcp: file_sync: rsync, tar and local targets synced; the broken one failed alone");
+        std.debug.print("smoke-mcp: file_sync: {s}, tar and local targets synced; the broken one failed alone\n", .{by_rsync});
     }
 
     // 2. keep_newer: a.txt changed here, keep.txt changed LATER on every target.
@@ -13780,7 +13729,7 @@ fn agentSshStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const
     const saved_path = arena.dupeSentinel(u8, old_path, 0) catch fail("oom");
     // A system PATH only: the developer's own ~/.local/bin holds a REAL
     // claude the candidates must never find in this stage.
-    _ = c.setenv("PATH", (std.fmt.allocPrintSentinel(arena, "{s}:/usr/bin:/bin", .{bin}, 0) catch fail("oom")).ptr, 1);
+    _ = c.setenv("PATH", (std.fmt.allocPrintSentinel(arena, "{s}:" ++ SSHD_PATH, .{bin}, 0) catch fail("oom")).ptr, 1);
     _ = c.setenv(FAKE_SSH_ENV, "1", 1);
     _ = c.setenv(FAKE_AGENT_ENV, "1", 1);
     _ = c.setenv(FAKE_OC_DEAF_ENV, "3000", 1);
@@ -13829,7 +13778,6 @@ fn agentSshStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const
         if (c.chmod(bridge.ptr, 0o755) != 0) fail("chmod fake mux ssh");
     }
     _ = c.setenv("SKETERM_SSH", bridge.ptr, 1);
-    const rt_env = std.fmt.allocPrint(arena, "XDG_RUNTIME_DIR={s}", .{rrt}) catch fail("oom");
 
     // ── the host's own daemon (transport sketerm-mux) ───────────────
     {
@@ -13917,7 +13865,7 @@ fn agentSshStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const
             _ = c.fclose(f);
         }
         var pids_buf: [32]c.pid_t = undefined;
-        const proxies = findProcs(&.{"--proxy"}, rt_env, &pids_buf);
+        const proxies = findProcs(&.{"--proxy"}, rrt, &pids_buf);
         if (proxies.len == 0) fail("no ssh bridge to the remote daemon to cut");
         for (proxies) |p| _ = c.kill(p, c.SIGKILL);
         const lost = agentCall(&m, arena, "agent_wait", "{\"agent\":\"claude-1\",\"timeout_ms\":20000}", "agent_wait lost", false, 45_000);
@@ -13960,7 +13908,7 @@ fn agentSshStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const
         expectFact(oc_sent, "outcome", "done", "agent_send opencode on the host: outcome");
         expectPasswordsHidden(arena, &.{}, "opencode on the host's daemon");
         // The forward dies: it is re-established and the API comes back.
-        const fwd = findProcs(&.{ "-N", "-L" }, std.fmt.allocPrint(arena, "XDG_RUNTIME_DIR={s}\x00", .{rt}) catch fail("oom"), &pids_buf);
+        const fwd = findProcs(&.{ "-N", "-L" }, rt, &pids_buf);
         if (fwd.len == 0) fail("no port forward process to kill");
         for (fwd) |p| _ = c.kill(-p, c.SIGKILL);
         _ = c.usleep(5_000_000);
@@ -13999,13 +13947,12 @@ fn agentSshStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const
         expectFact(sent, "message", "echo: plain hello", "agent_send claude over plain ssh");
         // ssh loses the connection: the remote process is gone with it.
         var pids_buf: [32]c.pid_t = undefined;
-        const env_rt = std.fmt.allocPrint(arena, "XDG_RUNTIME_DIR={s}\x00", .{rt}) catch fail("oom");
         // The closed opencode agent's ssh sessions may take a moment to go.
-        var sshs = findProcs(&.{"-tt"}, env_rt, &pids_buf);
+        var sshs = findProcs(&.{"-tt"}, rt, &pids_buf);
         const until = nowMs() + 5_000;
         while (sshs.len != 1 and nowMs() < until) {
             _ = c.usleep(100_000);
-            sshs = findProcs(&.{"-tt"}, env_rt, &pids_buf);
+            sshs = findProcs(&.{"-tt"}, rt, &pids_buf);
         }
         if (sshs.len != 1) fail("expected exactly the claude agent's ssh -tt");
         _ = c.kill(sshs[0], c.SIGTERM);
@@ -14081,7 +14028,7 @@ fn agentSshStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const
         const opened = agentCall(&m, arena, "agent_open", "{\"app\":\"claude\",\"name\":\"claude-gone\",\"host\":\"fakehost\",\"prompt\":\"before the loss\",\"timeout_ms\":45000}", "gone: agent_open", false, 60_000);
         expectFact(opened, "transport", "sketerm-mux", "gone: transport");
         const session = arena.dupe(u8, scStr(opened, "session", "gone: agent_open")) catch fail("oom");
-        cutRemoteLink(down, rt_env);
+        cutRemoteLink(down, rrt);
         const lost = agentCall(&m, arena, "agent_wait", "{\"agent\":\"claude-gone\",\"timeout_ms\":20000}", "gone: agent_wait lost", false, 45_000);
         expectFact(lost, "outcome", "connection_lost", "gone: the lost link is connection_lost");
         // An unreachable host: still disconnected (every call retries it at once).
@@ -14141,10 +14088,10 @@ fn agentSshStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const
 
         // The host reboots while the link is down: a fresh daemon that has
         // neither the session nor a record of it.
-        cutRemoteLink(down, rt_env);
+        cutRemoteLink(down, rrt);
         const lost2 = agentCall(&m, arena, "agent_wait", "{\"agent\":\"claude-gone\",\"timeout_ms\":20000}", "gone: agent_wait lost again", false, 45_000);
         expectFact(lost2, "outcome", "connection_lost", "gone: lost again");
-        killUnderRt(rrt, allocator, c.SIGKILL);
+        _ = leftovers.signal(RT_PREFIX, rrt, c.SIGKILL);
         _ = c.waitpid(rpid, null, 0);
         _ = c.usleep(500_000);
         _ = c.unlink((std.fmt.allocPrintSentinel(arena, "{s}", .{rsock}, 0) catch fail("oom")).ptr);

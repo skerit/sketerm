@@ -2668,8 +2668,11 @@ test "mcp isolation dir: durable is named, ephemeral is pid-based" {
 
 test "mcp log: entries and screenshot files land in the dir" {
     const t = std.testing;
+    // The log resolves its directory, and macOS keeps /tmp behind a link.
+    var tmp_buf: [c.PATH_MAX + 1]u8 = undefined;
+    const tmp = std.mem.span(@as([*:0]const u8, @ptrCast(c.realpath("/tmp", &tmp_buf) orelse return error.SkipZigTest)));
     var dbuf: [256]u8 = undefined;
-    const dir = try std.fmt.bufPrint(&dbuf, "/tmp/sketerm-mcplog-test-{d}", .{c.getpid()});
+    const dir = try std.fmt.bufPrint(&dbuf, "{s}/sketerm-mcplog-test-{d}", .{ tmp, c.getpid() });
 
     var log = McpLog.open(t.allocator, dir) orelse return error.OpenFailed;
     // Per-session subfolder: <dir>/YYYYMMDD-HHMMSS.

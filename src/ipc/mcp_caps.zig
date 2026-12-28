@@ -526,12 +526,13 @@ pub fn capabilitiesTool(arena: std.mem.Allocator, backend: Backend) ![]const u8 
     try res.fact("ssh_connect_timeout_s", @import("../mux/sshroute.zig").CONNECT_TIMEOUT_SECS);
     try res.fact("scp_put_targets", @as(u32, mcp_term.MAX_TARGETS));
     try res.fact("file_sync", headless_terms);
-    try res.fact("file_sync_local_rsync", pathz.executableOnPath("rsync"));
+    const local_rsync = @import("filesync.zig").probeHere().rsync;
+    try res.fact("file_sync_local_rsync", local_rsync);
     try res.fact("mux_tor", true);
     try res.textf("ssh {s}, scp {s}, local rsync for file_sync {s}; tor:<ssh-alias> transport with forced SOCKS5 remote DNS, no UDP or direct fallback", .{
         yesNo(pathz.executableOnPath("ssh")),
         yesNo(pathz.executableOnPath("scp")),
-        yesNo(pathz.executableOnPath("rsync")),
+        yesNo(local_rsync),
     });
     if (mcp_term.rec_state.enabled) {
         if (recDir()) |d| {

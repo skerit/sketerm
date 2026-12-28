@@ -1,7 +1,7 @@
 //! `file_sync`'s engine: path and exclude rules, the local walk, the
 //! remote manifest and its diff, the tar stream with its control file, and
-//! every script and argv the tool runs. No I/O beyond the local tree and
-//! the scratch files, so it is unit-tested in both roots; the MCP handler
+//! every script and argv the tool runs. No I/O beyond the local tree, the
+//! scratch files and `probeHere`, so it is unit-tested in both roots; the MCP handler
 //! (`mcp_term.fileSyncTool`) only runs what this builds.
 
 const std = @import("std");
@@ -530,9 +530,10 @@ const HASH_FN =
     \\
 ;
 
-/// Once per host: does it have a working rsync, and tar?
+/// Once per host: does it have a working rsync, and tar? Working means that it
+/// takes the `-s` of `rsyncArgv`, which macOS's own rsync (openrsync) refuses.
 pub const PROBE_SCRIPT =
-    \\if rsync --version 2>/dev/null | grep 'rsync *version' >/dev/null 2>&1; then echo SKP_RSYNC=1; else echo SKP_RSYNC=0; fi
+    \\if rsync -s --version 2>/dev/null </dev/null | grep 'rsync *version' >/dev/null 2>&1; then echo SKP_RSYNC=1; else echo SKP_RSYNC=0; fi
     \\if command -v tar >/dev/null 2>&1; then echo SKP_TAR=1; else echo SKP_TAR=0; fi
     \\echo SKP_DONE
     \\
@@ -546,6 +547,14 @@ pub fn parseProbe(out: []const u8) Probe {
         .rsync = std.mem.indexOf(u8, out, "SKP_RSYNC=1") != null,
         .tar = std.mem.indexOf(u8, out, "SKP_TAR=1") != null,
     };
+}
+
+/// `PROBE_SCRIPT`'s answer for this host.
+pub fn probeHere() Probe {
+    const pipe = c.popen(PROBE_SCRIPT, "r") orelse return .{};
+    defer _ = c.pclose(pipe);
+    var out: [256]u8 = undefined;
+    return parseProbe(out[0..c.fread(&out, 1, out.len, pipe)]);
 }
 
 /// Per target: refuse `/` and the home as resolved on the host, report
@@ -954,6 +963,38 @@ test "rsync argv: the options home rides -e, keep_newer and delete map to flags,
     try t.expect(std.mem.indexOf(u8, sj, "-e") == null);
 }
 
+test "only an rsync that takes -s counts as one" {
+    const pathz = @import("../util/pathz.zig");
+    const env = @import("../util/env.zig");
+    const td = pathz.TempDir.make("syncprobe") orelse return error.SkipZigTest;
+    defer td.remove();
+    // Before `take`, which removes it: `sh` and `grep` have to be found too.
+    var path_buf: [8192]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buf, "{s}:{s}", .{ td.path(), std.mem.span(c.getenv("PATH").?) }, 0);
+    var saved: env.SavedSet(&.{"PATH"}) = .{};
+    try saved.take();
+    defer saved.restore();
+    _ = c.setenv("PATH", path.ptr, 1);
+    var file_buf: [96]u8 = undefined;
+    const file = try std.fmt.bufPrintSentinel(&file_buf, "{s}/rsync", .{td.path()}, 0);
+    const cases = [_]struct { script: []const u8, usable: bool }{
+        .{ .usable = true, .script = "#!/bin/sh\necho 'rsync  version 3.1.3  protocol version 31'\n" },
+        // macOS's /usr/bin/rsync.
+        .{ .usable = false, .script = "#!/bin/sh\n[ \"$1\" = -s ] && { echo 'rsync: invalid option -- s' >&2; exit 1; }\n" ++
+            "echo 'openrsync: protocol version 29'\necho 'rsync version 2.6.9 compatible'\n" },
+        .{ .usable = false, .script = "#!/bin/sh\nexit 127\n" },
+    };
+    for (cases) |case| {
+        const f = c.fopen(file.ptr, "w") orelse return error.TestUnexpectedResult;
+        try fwriteAll(f, case.script);
+        try t.expectEqual(@as(c_int, 0), c.fclose(f));
+        try t.expectEqual(@as(c_int, 0), c.chmod(file.ptr, 0o755));
+        const here = probeHere();
+        try t.expect(here.ok);
+        try t.expectEqual(case.usable, here.rsync);
+    }
+}
+
 test "rsync output: sent, deleted, regular count and bytes" {
     var a = std.heap.ArenaAllocator.init(t.allocator);
     defer a.deinit();
@@ -1065,7 +1106,8 @@ test "redirectArgv and remoteFileLine keep the script off the remote shell's par
 
 test "the apply script replaces a link to a directory, never writes through it" {
     const pathz = @import("../util/pathz.zig");
-    if (!pathz.executableOnPath("tar") or !pathz.executableOnPath("sha256sum")) return error.SkipZigTest;
+    if (!pathz.executableOnPath("tar")) return error.SkipZigTest;
+    if (!pathz.executableOnPath("sha256sum") and !pathz.executableOnPath("shasum")) return error.SkipZigTest;
     var a = std.heap.ArenaAllocator.init(t.allocator);
     defer a.deinit();
     const ar = a.allocator();

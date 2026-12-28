@@ -156,9 +156,11 @@ fn dialJudged(host: []const u8, port: u16, timeout_ms: i64, asker: c_int, judge:
     return race(tries[0..n], timeout_ms, asker);
 }
 
-/// Linux only tells a peer's half-close apart when asked; elsewhere the
-/// hang-up that poll always reports has to do.
-pub const hung_up: c_short = if (platform.is_linux) 0x2000 else 0;
+/// What to ask of a poll to hear that a peer hung up, a half-close
+/// included. Linux tells that one only when asked; Darwin says POLLHUP for
+/// it, but nothing at all to a poll that asks for nothing. One that comes
+/// while a poll waits over unread bytes is heard by the next poll there.
+pub const hung_up: c_short = if (platform.is_linux) 0x2000 else c.POLLHUP;
 
 /// The first of `tries` to connect; the others are closed.
 fn race(tries: []const *c.struct_addrinfo, timeout_ms: i64, asker: c_int) Dialed {
@@ -318,7 +320,8 @@ test "publicdial: gives up when whoever asked has hung up" {
     sa.sin_addr.s_addr = std.mem.nativeToBig(u32, c.INADDR_LOOPBACK);
     var len: c.socklen_t = @sizeOf(c.struct_sockaddr_in);
     try t.expectEqual(@as(c_int, 0), c.bind(lfd, @ptrCast(&sa), len));
-    try t.expectEqual(@as(c_int, 0), c.listen(lfd, 0));
+    // Darwin takes 0 for the longest queue it has.
+    try t.expectEqual(@as(c_int, 0), c.listen(lfd, 1));
     try t.expectEqual(@as(c_int, 0), c.getsockname(lfd, @ptrCast(&sa), &len));
     const port = std.mem.bigToNative(u16, sa.sin_port);
     var filler: [4]c_int = @splat(-1);

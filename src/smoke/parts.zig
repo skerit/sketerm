@@ -139,7 +139,9 @@ fn start(comptime suite: Suite, part: usize, argv: []const [*:0]const u8) ?Runni
         _ = c.signal(c.SIGINT, null);
         _ = c.signal(c.SIGTERM, null);
         // The process's own argv: a null follows the last one.
-        _ = c.execv("/proc/self/exe", @ptrCast(@constCast(argv.ptr)));
+        var self_buf: [4096:0]u8 = undefined;
+        const self = platform.selfExecPathZ(&self_buf) orelse c._exit(126);
+        _ = c.execv(self.ptr, @ptrCast(@constCast(argv.ptr)));
         c._exit(127);
     }
     return .{ .part = part, .pid = pid, .started = clock.nowMs() };

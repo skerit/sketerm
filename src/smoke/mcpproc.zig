@@ -9,7 +9,12 @@ const c = @import("../c.zig").c;
 const unsetEnv = @import("../util/env.zig").unset;
 const version = @import("../version.zig");
 const nowMs = @import("../util/clock.zig").nowMs;
+const platform = @import("../util/platform.zig");
+const patience = @import("patience.zig");
 
+/// How long a server gets to end once its stdin closed. It gives its browser
+/// helper up to 6 s to go by itself, which a helper on a busy Mac uses.
+const EXIT_MS: i64 = if (platform.is_macos) patience.wait(6_000) else 5_000;
 /// Room for the binary, `mcp` and the extra arguments.
 const ARGV_MAX = 16;
 /// The server flag the rigs run with unless `Options.structured` is false.
@@ -82,8 +87,9 @@ pub fn Mcp(comptime fail: anytype) type {
                 // its flags ride $MCPPROC_FLAGS (set in `spawnArgv`).
                 argv_buf[2] = if (opts.runs_dir != null)
                     // In the background with its stdin kept (an async list
-                    // otherwise reads /dev/null), polling the drop directory.
-                    "\"$0\" mcp $MCPPROC_FLAGS <&0 & s=$!; while kill -0 $s 2>/dev/null; do for f in \"$MCPPROC_RUNS\"/*.sh; do [ -f \"$f\" ] && mv \"$f\" \"$f.run\" && sh \"$f.run\"; done; sleep 0.05; done; wait $s"
+                    // otherwise reads /dev/null, in dash even after `<&0`),
+                    // polling the drop directory.
+                    "exec 3<&0; \"$0\" mcp $MCPPROC_FLAGS <&3 3<&- & s=$!; exec 3<&-; while kill -0 $s 2>/dev/null; do for f in \"$MCPPROC_RUNS\"/*.sh; do [ -f \"$f\" ] && mv \"$f\" \"$f.run\" && sh \"$f.run\"; done; sleep 0.05; done; wait $s"
                 else
                     "\"$0\" mcp $MCPPROC_FLAGS; :";
                 argv_buf[3] = exe;
@@ -229,13 +235,10 @@ pub fn Mcp(comptime fail: anytype) type {
         pub fn closeStdinWait(self: *Self) void {
             _ = c.close(self.to_child);
             var st: c_int = 0;
-            // Give teardown a moment; then reap.
-            var tries: u32 = 0;
-            while (tries < 100) : (tries += 1) {
-                if (c.waitpid(self.pid, &st, c.WNOHANG) == self.pid) break;
+            const until = nowMs() + EXIT_MS;
+            while (c.waitpid(self.pid, &st, c.WNOHANG) != self.pid) {
                 _ = c.usleep(50_000);
-            }
-            if (tries >= 100) {
+                if (nowMs() < until) continue;
                 _ = c.kill(self.pid, c.SIGKILL);
                 _ = c.waitpid(self.pid, &st, 0);
                 fail("mcp did not exit after stdin close");

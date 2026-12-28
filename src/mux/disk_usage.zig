@@ -169,7 +169,7 @@ fn observationOf(st: *const c.struct_stat, kind: @FieldType(Observation, "kind")
         .kind = kind,
         .size = apparentOfStat(st),
         .allocated = allocatedOfStat(st),
-        .dev = @intCast(st.st_dev),
+        .dev = platform.devNumber(st.st_dev),
         .ino = @intCast(st.st_ino),
         .nlink = @intCast(st.st_nlink),
     };
@@ -431,7 +431,7 @@ pub fn scan(allocator: std.mem.Allocator, root: []const u8, all_filesystems: boo
     var top_files = TopDetails.init(allocator, MAX_DETAIL_EVENTS, DETAIL_PATH_BYTES);
     defer top_files.deinit();
     const root_direct = accountant.account(observationOf(&opened_root.stat, .dir)) catch return error.OutOfMemory;
-    const root_dev: u64 = @intCast(opened_root.stat.st_dev);
+    const root_dev = platform.devNumber(opened_root.stat.st_dev);
     _ = accountant.visitDirectory(root_dev, @intCast(opened_root.stat.st_ino)) catch return error.OutOfMemory;
 
     var progress = ScanProgress{ .last_emit_ms = nowMs() };
@@ -506,7 +506,7 @@ pub fn scan(allocator: std.mem.Allocator, root: []const u8, all_filesystems: boo
             continue;
         }
 
-        const child_dev: u64 = @intCast(st.st_dev);
+        const child_dev = platform.devNumber(st.st_dev);
         if (shouldSkipDevice(root_dev, child_dev, all_filesystems)) {
             const skipped = accountant.account(.{ .kind = .mount }) catch return error.OutOfMemory;
             stack.items[parent_index].totals.add(skipped);
@@ -534,7 +534,7 @@ pub fn scan(allocator: std.mem.Allocator, root: []const u8, all_filesystems: boo
                     top_dirs.take(.{ .path = child_path, .kind = .dir, .totals = failed_dir, .mtime_ms = fsserve.mtimeMs(&st) }) catch return error.OutOfMemory;
                     continue;
                 };
-                if (shouldSkipDevice(root_dev, @intCast(opened.stat.st_dev), all_filesystems)) {
+                if (shouldSkipDevice(root_dev, platform.devNumber(opened.stat.st_dev), all_filesystems)) {
                     _ = c.closedir(opened.dir);
                     const skipped = accountant.account(.{ .kind = .mount }) catch return error.OutOfMemory;
                     stack.items[parent_index].totals.add(skipped);
@@ -543,7 +543,7 @@ pub fn scan(allocator: std.mem.Allocator, root: []const u8, all_filesystems: boo
                     top_dirs.take(.{ .path = child_path, .kind = .mount, .totals = skipped, .mtime_ms = fsserve.mtimeMs(&opened.stat) }) catch return error.OutOfMemory;
                     continue;
                 }
-                const fresh = accountant.visitDirectory(@intCast(opened.stat.st_dev), @intCast(opened.stat.st_ino)) catch {
+                const fresh = accountant.visitDirectory(platform.devNumber(opened.stat.st_dev), @intCast(opened.stat.st_ino)) catch {
                     _ = c.closedir(opened.dir);
                     return error.OutOfMemory;
                 };

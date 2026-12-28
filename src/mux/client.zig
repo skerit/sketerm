@@ -2842,6 +2842,7 @@ test "a bounded connect gives up on a daemon that stopped accepting" {
         _ = c.fcntl(waiting[n - 1], c.F_SETFL, c.O_NONBLOCK);
         if (c.connect(waiting[n - 1], @ptrCast(&addr), @sizeOf(c.struct_sockaddr_un)) != 0) break;
     } else return error.SkipZigTest; // no full backlog to wait on here
+    if (std.c._errno().* == c.ECONNREFUSED) return error.SkipZigTest; // Darwin refuses at once: no wait to bound
 
     // Makes room late, so an unbounded connect fails here instead of hanging.
     const Relief = struct {

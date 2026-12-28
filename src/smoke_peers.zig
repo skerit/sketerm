@@ -1367,7 +1367,7 @@ fn stopFedDaemon(pid: c.pid_t) void {
     _ = c.waitpid(pid, &st, 0);
 }
 
-fn writeFileOrFail(path: [:0]const u8, body: []const u8, mode: c_uint) void {
+fn writeFileOrFail(path: [:0]const u8, body: []const u8, mode: c.mode_t) void {
     atomicwrite.writeFile(path, body, 0o600) catch fail("write a federation file");
     if (c.chmod(path.ptr, mode) != 0) fail("chmod a federation file");
 }

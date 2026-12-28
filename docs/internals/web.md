@@ -352,7 +352,13 @@ dispatch, and the blocking half is documented in its own section below).
   If a future CEF grows an isolated-world capi, move injection onto it;
   until then this is the ceiling, pinned by smoke-web stage 33.
 - **Background pages are hidden 1x1 windowless browsers** (`View.webext_bg`):
-  no frame buffer, never announced to the client, marked `was_hidden`.
+  no frame buffer, never announced to the client, marked `was_hidden`
+  except on macOS. There Chromium runs the process of a hidden page at
+  background priority (`ps -o pri`: 4 instead of 37), and with the machine
+  busy (load 40 on 8 cores) it got 0.04 s of processor time in 20 s:
+  messages went unanswered (smoke-web stages 33 and 35a, 3 runs of 3
+  hidden, none of 3 unhidden) and requests passed a blocker undecided
+  (stage 34a, once).
   They are navigated TO THE EXTENSION'S OWN ORIGIN — the author's
   `background.page` document, or a generated one listing
   `background.scripts` — so the ENGINE loads the scripts in document
@@ -379,6 +385,26 @@ dispatch, and the blocking half is documented in its own section below).
     enabled, listening, filtering NOTHING, no error anywhere. It is
     performed on the next poll turn (`Host.webextPump`), never inside
     the call, because it destroys the page whose script is mid-call.
+  - **A message for a background page waits until its scripts have run**
+    (`sendToBackground`, held from load start to `ext-ready`). The
+    empty document a browser starts with takes the command and drops it,
+    and the sender's Promise then sat out `route_reply_timeout_ms`: a
+    content script that asked its background page something while the
+    extension was still starting hung for 30 seconds. smoke-web's stage
+    33 lost that race in half its runs on a busy machine. The page says
+    `ext-ready` itself, at DOMContentLoaded (`extTellReady` in
+    semantic.js): the load event also waits for the last image, and one on
+    a host that never answers left every message unanswered (stage 33d).
+    A script that never arrives holds DOMContentLoaded back as well, so
+    after 5 s a message listener is enough, and after 10 s nothing is
+    waited for. A held message whose sender was told that nobody answered
+    is dropped (`failReply`), for senders ask again. Events
+    (`tabs.on*`, `webNavigation.*`, a click on the action) go out at once
+    all the same: nobody waits for one, and the tabs a starting page
+    missed the events of are in what its `tabs.query` answers. Ports have
+    no such queue. One opened before the load start is closed by it, and
+    its page told; one opened between the load start and the background
+    page's `onConnect.addListener` reaches nobody, and nothing says so.
 - **A browser process that hosted a background page must `_exit`, not
   return through libc.** MEASURED: after `cef_shutdown` returns cleanly
   (openBrowsers == 0), the normal return-through-`main` exit HANGS
@@ -1723,6 +1749,10 @@ Facts that bound the design, each measured:
   - *A page may be hostile.* A tunnel ends at most `LINGER_MS` after the
     browser's side of it, and a connection still being made ends with it:
     a server that never closes would otherwise hold its slot for ever.
+    macOS's `poll` misses a hang-up that comes while it waits if bytes lie
+    unread in the socket (measured, unix and TCP, close and half-close);
+    a new `poll` sees it. So while the browser's end is watched but not
+    read, `relay` looks again every `LOOK_AGAIN_MS` there.
   - End to end: `dist/test-web-public.py` (`zig build smoke-web-public`),
     three network namespaces with their own name server and a sniffer on
     each LAN. Chromium's own Local Network Access check is off there: it
@@ -2479,7 +2509,9 @@ half in `cefhost/stream.zig`.
   refocuses it first (`focusForInput`). KEY frames are typing: a key with
   no client keycode gets the US-keyboard XKB keycode of its keysym
   (`keymap.physKey` over the embedded US keymap), so `KeyboardEvent.code`
-  is `KeyA`, never empty. TEXT stays the paste path (`typeText`, CHAR
+  is `KeyA`, never empty. On macOS it gets the Mac's key code instead, and
+  more than that (`keymap.macEdge`, see *Keys* in docs/cef-macos.md).
+  TEXT stays the paste path (`typeText`, CHAR
   events only); MCP `set_value` types through `Host.typeKeys`, a down/up
   per character inside a Shift press where the level needs one.
 - **Popups follow a stream that asked** (`stream_open.popups`, capability

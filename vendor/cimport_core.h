@@ -53,9 +53,11 @@ int forkpty(int *amaster, char *name,
             struct termios *termp, struct winsize *winp);
 int login_tty(int fd);
 #include <sys/random.h>  /* macOS: getentropy lives here */
-/* platform.parentOf: kinfo_proc.kp_eproc.e_ppid (Zig's bundled Darwin
- * headers ship it, unlike <sys/xattr.h>). */
+/* platform.zig's process inspection: kinfo_proc, and the program a pid
+ * runs from (Zig's bundled Darwin headers ship both, unlike
+ * <sys/xattr.h>). */
 #include <sys/sysctl.h>
+#include <sys/proc_info.h> /* not <libproc.h>: its Mach headers do not translate */
 /* Extended attributes (fsserve: user.sketerm.tags file tags). Same
  * story as util.h above: <sys/xattr.h> ships with the Xcode SDK, NOT
  * with Zig's bundled Darwin headers, so including it breaks

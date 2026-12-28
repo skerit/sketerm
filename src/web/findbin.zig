@@ -9,6 +9,20 @@ const platform = @import("../util/platform.zig");
 
 pub const HELPER_NAME = "sketerm-webengine";
 
+/// The helper to run in a source checkout after `zig build web`. A Mac runs
+/// only the bundle (docs/cef-macos.md), not the loose binary in `zig-out/bin`.
+pub const CHECKOUT_BIN = if (platform.is_macos) "zig-out/" ++ BUNDLED else "zig-out/bin/" ++ HELPER_NAME;
+const BUNDLED = HELPER_NAME ++ ".app/Contents/MacOS/" ++ HELPER_NAME;
+
+/// Where it is looked for, relative to the directory of our own executable:
+/// the installed layout and a `zig build` tree, then a dev run straight out
+/// of a source checkout, where the GUI was started from somewhere else in
+/// the tree.
+const beside_exe = if (platform.is_macos)
+    [_][]const u8{ "../lib/sketerm/" ++ BUNDLED, "../" ++ BUNDLED, "../" ++ CHECKOUT_BIN }
+else
+    [_][]const u8{ HELPER_NAME, "../" ++ CHECKOUT_BIN };
+
 /// Switch Chromium puts on every subprocess it launches from the helper image.
 pub const SUBPROCESS_SWITCH = "--type=";
 
@@ -24,14 +38,10 @@ pub fn find(buf: *[4096:0]u8) ?[*:0]const u8 {
     if (platform.exePathZ(buf)) |exe_path| {
         if (std.mem.lastIndexOfScalar(u8, exe_path, '/')) |slash| {
             const dir = exe_path[0 .. slash + 1];
-            // Installed / `zig build` layout: a sibling of the GUI.
-            if (writeCandidate(buf, dir, HELPER_NAME)) |p| return p;
-            // A dev run straight out of a source checkout, where the
-            // GUI was started from somewhere else in the tree.
-            if (writeCandidate(buf, dir, "../zig-out/bin/" ++ HELPER_NAME)) |p| return p;
+            for (beside_exe) |rel| if (writeCandidate(buf, dir, rel)) |p| return p;
         }
     }
-    if (c.access("zig-out/bin/" ++ HELPER_NAME, c.X_OK) == 0) return "zig-out/bin/" ++ HELPER_NAME;
+    if (c.access(CHECKOUT_BIN, c.X_OK) == 0) return CHECKOUT_BIN;
     return null;
 }
 

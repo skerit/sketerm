@@ -1,21 +1,16 @@
 # The CEF browser helper on macOS
 
-Status: **last verified on macOS on 2026-08-20**, when the full
-`zig build smoke-web` suite passed there — exit 0, every stage green
-(Apple Silicon, macOS 26, CEF 151.3.16, including an eyeballed
-screenshot of a real rendered page). Everything the helper gained since
-has been verified on Linux only; the parts with a platform surface are
-the broker-owned helper lifetime (2026-08-21), per-route helper
-instances started with `--proxy` (Tor's SOCKS5 endpoint, or the loopback
-bridge a `via:` route dials its host through), helper-side staging files
-under `/tmp` for remote downloads and prints, and the removal of
-client-driven begin frames (the engine paces itself; the CFRunLoop
-lifeline below is unchanged). Re-run smoke-web on a Mac before trusting
-any of them there. The one known red is `zig build test-web`: the unit
-test binary links the framework directly and dyld cannot resolve
-`@executable_path/../Frameworks/…` from `.zig-cache/o/<hash>/test` —
-the fix is staging (or symlinking) the framework next to the test
-binary in build.zig, and it has never worked on macOS.
+Status: **last verified on macOS on 2026-12-28**: all 18 parts of
+`zig build smoke-web` and `zig build test-web` (Apple Silicon, macOS 26,
+CEF 151.3.16, Zig 0.16). A page opened by hand with `sketerm web <url>`
+was last looked at on 2026-12-23; what that took is in docs/macos.md, *The
+browser, from the GUI*. The browser stages of `smoke-e2e` need the Linux
+display driver and do not run here. The restricted helper (`--untrusted`)
+has a Linux-only native half and refuses to start.
+
+A helper takes 0.2 s to go on a quiet Mac. At a load average above 100 it
+took over 30 s, and at 140 three times over the two minutes `smoke-web`
+allows here, all of it inside `cef_shutdown`. Not explained yet.
 
 Read `src/web/CLAUDE.md` first. This file is only what differs here.
 
@@ -56,6 +51,14 @@ documentation:
    appends `--use-mock-keychain` on macOS. Diagnosed with a netlog
    (only a speculative preconnect ever reached the network service)
    plus a client cookie enumeration that never answered.
+
+   `--noerrdialogs` goes in beside it. A profile database Chromium cannot
+   open is a modal `NSAlert` on the desktop (`ShowProfileErrorDialog`),
+   and the helper's one thread stops in it (provoked with a directory in
+   the place of "Web Data"; a database another process holds locked should
+   be the same). With the switch it goes on without that database. While
+   another helper lives on the same `--cache-dir`, `cef_initialize` fails
+   and the second one exits.
 
 4. **A `uchar.h` shim to translate the headers.** CEF's
    `cef_string_types.h` guards `#include <uchar.h>` behind
@@ -137,9 +140,57 @@ the more conventional one and would remove the `install_name_tool` step.
 - **Ozone.** `--ozone-platform=` is not a switch on macOS; Chromium
   uses its own windowing layer. `buildCefArgv` returns early rather
   than probing for a compositor that cannot exist.
+- **Sleeping until the engine has work.** `enginewake.zig` asks GLib what
+  the engine waits for, and there is no GLib loop in it here: while a view
+  exists the server turns every 5 ms.
+- **`--languages` and `--timezone`** (`PageLanguage.supported`): Chromium
+  takes its language from the environment on Linux only. The helper
+  refuses both arguments and does not advertise `page-locale`.
+- **`zig build smoke-web-untrusted` and `smoke-web-public`** need Linux
+  namespaces. `--public-only` itself does run here, but only its unit
+  tests (`publicproxy.zig`, in `test-web`) say so.
 - **The `LD_PRELOAD` re-exec.** There is no zygote on macOS and dyld
   binds the framework through its install name, so there is no load
   order to fix. Do not "port" it.
+
+## Hidden pages
+
+Chromium runs the process of a hidden page at background priority here
+(`ps -o pri`: 4 instead of 37; Linux was not looked at). That is right for a
+tab nobody looks at, and wrong for an extension's background page, which
+others wait for. So that page is not marked hidden on a Mac
+(`spawnBackground`; docs/internals/web.md, *Background pages*).
+
+## Keys
+
+CEF on a Mac makes an `NSEvent` of the key event it is given and reads the
+key back from that (`TranslateWebKeyEvent` in
+`browser_platform_delegate_native_mac.mm`, branch 7922). Three things
+follow, all in `keymap.macEdge`:
+
+- `windows_key_code` counts for nothing. `native_key_code` must be a Mac
+  key code (`kVK_*`). Tab came with its XKB keycode, 23, which is a Mac's 5
+  key, and moved no focus. Letters worked regardless, because the character
+  decides those.
+- A key event without any character becomes a "modifiers changed" event,
+  and the release of a key that is no modifier then is a second PRESS: one
+  Tab moved the focus by two fields. So keys that type nothing carry the
+  character AppKit gives them (`NSUpArrowFunctionKey` and the like).
+- For a real modifier it is its own flag that tells press from release.
+  GTK reports the state from before the event, so `macEdge` sets it.
+
+Only the GUI on the same Mac sends such key codes. A client on another
+machine sends its own kind, and nothing in the frame says which: a Linux C
+is 54, a Mac's Command. A connection with inline frames comes from another
+machine, so its key codes are not used (`keymap.clientKeycode`) and the key
+is found by its character, as for MCP. A second Mac's are not either: its
+non-US layouts report the US key in `KeyboardEvent.code`.
+
+The A key of a Mac has key code 0, which on the wire means "no key code
+known". It then gets the key a US keyboard has for its character, so on a
+layout where another letter is there (AZERTY), `KeyboardEvent.code` names
+that letter's US key for this one key. A character no US key types, with no
+key code either (`é` from MCP), reads as `KeyA`.
 
 ## Bugs this port surfaced that were NOT macOS-specific
 

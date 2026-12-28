@@ -160,7 +160,7 @@ fn installStage(path: [:0]const u8, dst: []const u8, no_replace: bool, durable: 
             .failed => return .{ .err = "install destination failed" },
         }
     } else if (c.rename(path, dp) != 0) return .{ .errno = "rename" };
-    if (marked) |owned| stages.unmark(dp, path, .{ .dev = @intCast(owned.st_dev), .ino = @intCast(owned.st_ino) });
+    if (marked) |owned| stages.unmark(dp, path, .{ .dev = platform.devNumber(owned.st_dev), .ino = @intCast(owned.st_ino) });
     if (durable and !(fsyncParent(dst) and platform.syncRenamedOnFat(dp))) return .{ .errno = "fsync destination parent" };
     return .ok;
 }
@@ -656,7 +656,7 @@ fn unchanged(was: Stamp, is: ?Stamp) bool {
 fn sizeTree(allocator: std.mem.Allocator, dir_path: []const u8, root: usize, inodes: bool, total: *u64, files: *u64, hash: *Sha256) bool {
     var dir_st: c.struct_stat = undefined;
     if (!statOf(dir_path, &dir_st, false)) return false;
-    stampEntry(hash, dir_path[root..], "dir", 0, @intCast(dir_st.st_mode & 0o7777), fsserve.mtimeNs(&dir_st), if (dir_path.len == root) 0 else fsserve.ctimeNs(&dir_st), @intCast(dir_st.st_dev), if (inodes or dir_path.len == root) @intCast(dir_st.st_ino) else 0, "");
+    stampEntry(hash, dir_path[root..], "dir", 0, @intCast(dir_st.st_mode & 0o7777), fsserve.mtimeNs(&dir_st), if (dir_path.len == root) 0 else fsserve.ctimeNs(&dir_st), platform.devNumber(dir_st.st_dev), if (inodes or dir_path.len == root) @intCast(dir_st.st_ino) else 0, "");
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     for (fsserve.listWhole(arena_state.allocator(), dir_path) catch return false) |e| {
@@ -714,7 +714,7 @@ fn uniqueInDir(dir: []const u8, base: []const u8, is_dir: bool, buf: []u8) ?[]co
 }
 
 fn numbersOf(st: *const c.struct_stat) [2]u64 {
-    return .{ @intCast(st.st_dev), @intCast(st.st_ino) };
+    return .{ platform.devNumber(st.st_dev), @intCast(st.st_ino) };
 }
 
 fn copyTreeDir(allocator: std.mem.Allocator, src_dir: []const u8, dst_dir: []const u8, above: CopyOpts, progress: *Progress, root: bool) CopyResult {

@@ -921,6 +921,7 @@ pub fn brokerAttach(self: *Daemon, cl: *Client, payload: []const u8) void {
         cl.queueErr("session worker did not accept the client handoff");
         return;
     }
+    w.holdInTransit(cl.fd, -1);
     // Handed off: the kernel duplicated the fd into the worker. Drop our
     // copy + the Client (reap closes the broker's fd; the worker's stays).
     //

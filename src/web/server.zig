@@ -29,6 +29,8 @@ const proto = @import("protocol.zig");
 const cefhost = @import("cefhost.zig");
 const clock = @import("../util/clock.zig");
 const enginewake = @import("enginewake.zig");
+const keymap = @import("keymap.zig");
+const platform = @import("../util/platform.zig");
 const streamsrv = @import("streamsrv.zig");
 
 /// Poll timeout while something is going on — CEF wants to be
@@ -623,6 +625,9 @@ pub const Server = struct {
             _ = c.close(fd);
             return null;
         };
+        // An observer's frames travel through here, and a turn of this
+        // loop is an engine turn.
+        platform.roomyStream(fd);
         cn.* = .{
             .id = self.next_conn_id,
             .fd = fd,
@@ -1167,7 +1172,11 @@ pub const Server = struct {
             .set_zoom => self.host.setZoom(try self.dec(cn, proto.SetZoom, frame.payload)),
             .input_pointer => self.host.pointer(try self.dec(cn, proto.InputPointer, frame.payload)),
             .input_scroll => self.host.scroll(try self.dec(cn, proto.InputScroll, frame.payload)),
-            .input_key => self.host.key(try self.dec(cn, proto.InputKey, frame.payload)),
+            .input_key => {
+                var req = try self.dec(cn, proto.InputKey, frame.payload);
+                req.keycode = keymap.clientKeycode(builtin.os.tag, cn.inline_mode, req.keycode);
+                self.host.key(req);
+            },
             .input_ime => self.host.ime(try self.dec(cn, proto.InputIme, frame.payload)),
             .input_paste => self.host.paste(try self.dec(cn, proto.InputPaste, frame.payload)),
             .popup_policy_set => self.host.popupPolicySet(try self.dec(cn, proto.PopupPolicySet, frame.payload)),

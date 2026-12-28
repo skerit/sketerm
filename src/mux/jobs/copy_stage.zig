@@ -79,7 +79,7 @@ pub const Journal = struct {
         try self.write(try self.treePath(&buf), .{
             .dst = dst,
             .nonce = stage[stage.len - 32 ..],
-            .dev = @intCast(st.st_dev),
+            .dev = platform.devNumber(st.st_dev),
             .ino = @intCast(st.st_ino),
         });
     }
@@ -219,7 +219,7 @@ pub const Journal = struct {
         const receipt = Receipt{
             .dst = dst,
             .nonce = nonce,
-            .dev = @intCast(st.st_dev),
+            .dev = platform.devNumber(st.st_dev),
             .ino = @intCast(st.st_ino),
             .marked = mark and platform.lsetxattr(stage, marker, nonce),
         };
@@ -292,7 +292,7 @@ pub const Numbers = struct { dev: u64, ino: u64 };
 fn numbersOf(p: [*:0]const u8) !?Numbers {
     var st: c.struct_stat = undefined;
     const rc = c.lstat(p, &st);
-    if (rc == 0) return .{ .dev = @intCast(st.st_dev), .ino = @intCast(st.st_ino) };
+    if (rc == 0) return .{ .dev = platform.devNumber(st.st_dev), .ino = @intCast(st.st_ino) };
     return switch (std.posix.errno(rc)) {
         .NOENT, .NOTDIR => null,
         else => error.StatStage,
@@ -312,7 +312,7 @@ const Receipt = struct {
 
     fn owns(self: Receipt, path: [:0]const u8, st: *const c.struct_stat, link: bool) bool {
         const kind: c_uint = if (link) c.S_IFLNK else c.S_IFREG;
-        if (st.st_mode & c.S_IFMT != kind or st.st_dev != self.dev or st.st_ino != self.ino or st.st_nlink != 1) return false;
+        if (st.st_mode & c.S_IFMT != kind or platform.devNumber(st.st_dev) != self.dev or st.st_ino != self.ino or st.st_nlink != 1) return false;
         // Where supported, reject even immediate reuse of a deleted inode.
         if (!self.marked) return true;
         var value: [32]u8 = undefined;

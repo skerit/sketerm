@@ -21,6 +21,7 @@ const builtin = @import("builtin");
 const c = @import("cbindings");
 const st = @import("stream.zig");
 const frameflow = @import("frameflow.zig");
+const platform = @import("../util/platform.zig");
 const Rect = frameflow.Rect;
 const opus = @import("../mux/opuscodec.zig");
 const proto = @import("protocol.zig");
@@ -413,6 +414,7 @@ pub const Stream = struct {
         if (fd < 0) return;
         _ = c.fcntl(fd, c.F_SETFD, c.FD_CLOEXEC);
         _ = c.fcntl(fd, c.F_SETFL, c.O_NONBLOCK);
+        platform.roomyStream(fd);
         self.fd = fd;
     }
 
@@ -795,6 +797,7 @@ fn connectTo(path: []const u8) !c_int {
         return error.Connect;
     }
     _ = c.fcntl(fd, c.F_SETFL, c.O_NONBLOCK);
+    platform.roomyStream(fd);
     return fd;
 }
 

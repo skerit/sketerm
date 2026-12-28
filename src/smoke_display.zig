@@ -1230,7 +1230,7 @@ fn handoverStage(allocator: std.mem.Allocator, sock_path: []const u8) void {
     a.kill();
     {
         const deadline = nowMs() + 5_000;
-        while (!b.has_control and nowMs() < deadline) {
+        while ((!b.has_control or !std.mem.eql(u8, ro.label(), b.label())) and nowMs() < deadline) {
             _ = ro.pump();
             _ = b.pump();
             _ = c.usleep(20_000);
@@ -1246,7 +1246,7 @@ fn handoverStage(allocator: std.mem.Allocator, sock_path: []const u8) void {
     b.requestControl("release");
     {
         const deadline = nowMs() + 5_000;
-        while (b.has_control and nowMs() < deadline) {
+        while ((b.has_control or ro.holder_len != 0) and nowMs() < deadline) {
             _ = ro.pump();
             _ = b.pump();
             _ = c.usleep(20_000);

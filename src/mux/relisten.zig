@@ -27,8 +27,7 @@
 //! whose record proves support, and waits `RECLAIM_WAIT_MS` for the path to answer.
 //! `PROMPT_SIGNAL` is SIGURG, whose default disposition is to ignore it, so even a misdirected
 //! prompt cannot end an old daemon's shells; the record gate is what keeps an old orphan from
-//! costing every client that wait. Linux only: elsewhere `procinv` cannot scan and `reclaim`
-//! returns at once, while the daemon side works everywhere.
+//! costing every client that wait.
 
 const std = @import("std");
 const c = @import("../c.zig").c;
@@ -66,7 +65,7 @@ pub const Identity = struct {
     }
 
     fn fromStat(st: *const c.struct_stat) Identity {
-        return .{ .dev = @intCast(st.st_dev), .ino = @intCast(st.st_ino) };
+        return .{ .dev = platform.devNumber(st.st_dev), .ino = @intCast(st.st_ino) };
     }
 
     pub fn eql(a: Identity, b: Identity) bool {
@@ -500,7 +499,7 @@ pub fn reclaim(allocator: std.mem.Allocator, path: []const u8) bool {
         const environ = platform.environOfPid(p.pid, env_buf);
         const sock = (procinv.daemonSocket(allocator, p, environ) catch null) orelse continue;
         defer allocator.free(sock);
-        if (!std.mem.eql(u8, sock, path)) continue;
+        if (!sockpath.sameSocket(sock, path)) continue;
         if (!prompt(p.pid, environ)) continue;
         prompted[n] = p.pid;
         n += 1;

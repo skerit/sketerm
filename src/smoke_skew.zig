@@ -29,6 +29,17 @@
 //! caps what it negotiates to its own build; how an old client parses
 //! this build's worker's frames is what stays uncovered.
 //!
+//! On macOS the old builds have two faults of their own, fixed since, and
+//! the rig lives with exactly those. Their broker loses most of the sockets
+//! it hands over (`platform.sockets_die_in_transit`): a client is dropped,
+//! and a worker refuses the offer, which comes again 2 s later. So a client
+//! dropped on its way through an old broker is sent again (`Retry`), and an
+//! old broker's adoption may take `OLD_ADOPT_MS`; what either needed is
+//! printed. Nothing else is tried twice: a refusal, silence, or anything
+//! this build's broker does counts at once. Their worker can miss its
+//! broker's exit while it reports something (`platform.controlPeerGone`),
+//! so nothing is left to report when the handover starts (`OLD_QUIET_MS`).
+//!
 //! Every daemon is exec'd by explicit path (never the installed one) and
 //! fenced by `lifetime`, so all of them retire with this process; the
 //! only kills are of brokers this process started, by exact pid.
@@ -51,6 +62,20 @@ const RIG = "test-skew";
 const alive = muxrig.alive;
 const SESSION = "skew";
 const STEP_MS: i64 = 10_000;
+/// How much longer an old broker may take to adopt a worker. This is no
+/// normal time: it offers every 2 s, and an offer arrives only when the
+/// worker takes it within microseconds. Measured on an 8-core Mac at a load
+/// average of 18 to 38: mostly 2 to 30 s, and twice not in 70 s; at 100 to
+/// 500 it was 2 to 67 s and once 128 s. This build's took 5 to 28 ms, and gets no
+/// more than `STEP_MS`. A broker that does not answer at all still fails
+/// after that too; how long an adoption took is printed, since a passing run
+/// may hide a slow one.
+const OLD_ADOPT_MS: i64 = if (platform.is_macos) 240_000 else 0;
+/// How long an old broker may go on losing one client: one more try was
+/// enough whenever it was measured.
+const OLD_DROP_MS: i64 = if (platform.is_macos) 30_000 else 0;
+/// How long an old worker gets to report its last viewer's exit.
+const OLD_QUIET_MS: u32 = if (platform.is_macos) 500 else 0;
 
 /// What the run is doing now, named by every failure.
 var where_buf: [160]u8 = undefined;
@@ -194,14 +219,52 @@ fn listed(allocator: std.mem.Allocator, sock: []const u8) Listed {
     return out;
 }
 
+/// Attaches through an old broker, which on macOS loses the socket it passes
+/// on: the client is dropped, and that alone is worth another try.
+const Retry = struct {
+    began: i64,
+    ms: i64,
+    times: u32 = 0,
+
+    fn within(ms: i64) Retry {
+        return .{ .began = nowMs(), .ms = ms };
+    }
+
+    /// Whether to try again, after a moment. `dropped`: that is how it ended.
+    fn again(self: *Retry, dropped: bool) bool {
+        if (!dropped or nowMs() - self.began >= self.ms) {
+            self.say("given up");
+            return false;
+        }
+        self.times += 1;
+        _ = c.usleep(100_000);
+        return true;
+    }
+
+    fn say(self: *const Retry, comptime outcome: []const u8) void {
+        if (self.times > 0) std.debug.print(RIG ++ ": {s}: dropped {d} time(s) by the old broker, " ++ outcome ++ " after {d}ms\n", .{ where_buf[0..where_len], self.times, nowMs() - self.began });
+    }
+};
+
 /// Ask for the whole computer on a connection attached to `SESSION`
 /// (`wire.HOST_SCOPE`): whether that is what came. Either way the session
-/// itself is listed.
-fn hostListed(allocator: std.mem.Allocator, sock: []const u8) bool {
+/// itself is listed. `retry_ms` as for `guiAttach`.
+fn hostListed(allocator: std.mem.Allocator, sock: []const u8, retry_ms: i64) bool {
+    var retry = Retry.within(retry_ms);
     var conn = connect(allocator, sock);
     defer conn.deinit();
-    conn.sendAttach(SESSION, .{ .kind = "cli", .read_only = true }) catch |err| fail("host list attach: {s}", .{@errorName(err)});
-    (conn.recvExpectFor(&.{.snapshot}, STEP_MS) catch |err| fail("host list snapshot: {s}", .{conn.attachFailure(err)})).deinit(allocator);
+    while (true) {
+        conn.sendAttach(SESSION, .{ .kind = "cli", .read_only = true }) catch |err| fail("host list attach: {s}", .{@errorName(err)});
+        const snap = conn.recvExpectFor(&.{.snapshot}, STEP_MS) catch |err| {
+            if (!retry.again(err == error.Disconnected)) fail("host list snapshot: {s}", .{conn.attachFailure(err)});
+            conn.deinit();
+            conn = connect(allocator, sock);
+            continue;
+        };
+        snap.deinit(allocator);
+        retry.say("got through");
+        break;
+    }
     conn.sendJson(.list, wire.ListReq{ .scope = wire.HOST_SCOPE }) catch |err| fail("host list send: {s}", .{@errorName(err)});
     const f = conn.recvExpectFor(&.{.welcome}, STEP_MS) catch |err| fail("host list never answered: {s}", .{conn.attachFailure(err)});
     defer f.deinit(allocator);
@@ -248,17 +311,29 @@ fn spawnShell(allocator: std.mem.Allocator, sock: []const u8, marker: []const u8
 /// GUI-kind attach exactly as the GUI sends it, then the marker on the
 /// restored snapshot and `echo` output (computed by the shell, so typed
 /// text cannot fake it) in the event stream. `fresh`: the session was
-/// just spawned, so its marker may still be on its way as events.
-fn guiAttach(allocator: std.mem.Allocator, sock: []const u8, marker: []const u8, round: u32, fresh: bool) void {
+/// just spawned, so its marker may still be on its way as events. `retry_ms`:
+/// how long the broker may drop the client before it counts.
+fn guiAttach(allocator: std.mem.Allocator, sock: []const u8, marker: []const u8, round: u32, fresh: bool, retry_ms: i64) void {
+    var retry = Retry.within(retry_ms);
     var conn = connect(allocator, sock);
     defer conn.deinit();
-    conn.sendAttach(SESSION, .{ .kind = "gui", .panel_rpc = conn.panel_rpc }) catch |err| fail("attach send: {s}", .{@errorName(err)});
-    const got = conn.recvGuiAttachFor(STEP_MS) catch |err| switch (err) {
-        error.DaemonError => fail("attach refused: {s}", .{conn.lastErr()}),
-        error.Disconnected => fail("client dropped before any snapshot (negotiated snapshot v{d}): {s}", .{ conn.snapshot_version, conn.attachFailure(err) }),
-        error.Timeout => fail("no snapshot within {d}ms", .{STEP_MS}),
-        else => fail("attach: {s}", .{conn.attachFailure(err)}),
+    const got = while (true) {
+        conn.sendAttach(SESSION, .{ .kind = "gui", .panel_rpc = conn.panel_rpc }) catch |err| fail("attach send: {s}", .{@errorName(err)});
+        break conn.recvGuiAttachFor(STEP_MS) catch |err| {
+            if (retry.again(err == error.Disconnected)) {
+                conn.deinit();
+                conn = connect(allocator, sock);
+                continue;
+            }
+            switch (err) {
+                error.DaemonError => fail("attach refused: {s}", .{conn.lastErr()}),
+                error.Disconnected => fail("client dropped before any snapshot (negotiated snapshot v{d}): {s}", .{ conn.snapshot_version, conn.attachFailure(err) }),
+                error.Timeout => fail("no snapshot within {d}ms", .{STEP_MS}),
+                else => fail("attach: {s}", .{conn.attachFailure(err)}),
+            }
+        };
     };
+    retry.say("got through");
     var mirror = muxrig.Mirror.init(allocator) catch fail("oom", .{});
     defer mirror.deinit();
     mirror.applySnapshot(got.snapshot.payload) catch |err| fail("snapshot does not restore: {s}", .{@errorName(err)});
@@ -285,9 +360,14 @@ fn awaitText(conn: *client_mod.Conn, mirror: *muxrig.Mirror, want: []const u8, c
     if (!seen) fail(what ++ " ({s}) never appeared", .{want});
 }
 
-fn doctorProbe(allocator: std.mem.Allocator, sock: []const u8, l: Listed) void {
-    const r = attachprobe.probeAt(allocator, sock, SESSION, l.origin_id[0..l.origin_len], STEP_MS);
-    if (!r.outcome.healthy()) fail("doctor attach probe: {s} ({s})", .{ @tagName(r.outcome), r.reason() });
+fn doctorProbe(allocator: std.mem.Allocator, sock: []const u8, l: Listed, retry_ms: i64) void {
+    var retry = Retry.within(retry_ms);
+    while (true) {
+        const r = attachprobe.probeAt(allocator, sock, SESSION, l.origin_id[0..l.origin_len], STEP_MS);
+        if (r.outcome.healthy()) return retry.say("got through");
+        if (!retry.again(r.outcome == .dropped))
+            fail("doctor attach probe: {s} ({s})", .{ @tagName(r.outcome), r.reason() });
+    }
 }
 
 /// What a client of 0.2.6 or before sends at every connect: it takes any
@@ -314,22 +394,26 @@ fn handoverReply(allocator: std.mem.Allocator, sock: []const u8) void {
     if (std.mem.indexOf(u8, f.payload, "\"ok\":true") == null) fail("handover refused: {s}", .{f.payload});
 }
 
-fn adopted(allocator: std.mem.Allocator, sock: []const u8, broker: c.pid_t, before: Listed) Listed {
-    const deadline = nowMs() + STEP_MS;
+fn adopted(allocator: std.mem.Allocator, sock: []const u8, broker: c.pid_t, before: Listed, ms: i64) Listed {
+    const began = nowMs();
+    const deadline = began + ms;
     while (true) {
         const l = listed(allocator, sock);
         if (l.daemon != broker) fail("list answered by pid {d}, not the new broker {d}", .{ l.daemon, broker });
-        if (l.pid == before.pid) return l;
-        if (nowMs() > deadline) fail("the new broker did not adopt the session (listed child pid {d}, want {d})", .{ l.pid, before.pid });
+        if (l.pid == before.pid) {
+            std.debug.print(RIG ++ ": adopted after {d}ms\n", .{nowMs() - began});
+            return l;
+        }
+        if (nowMs() > deadline) fail("the new broker did not adopt the session within {d}ms (listed child pid {d}, want {d})", .{ ms, l.pid, before.pid });
         _ = c.usleep(50_000);
     }
 }
 
 /// The broker reads the metadata of a worker of the other build, whichever members it has.
-fn awaitMeta(allocator: std.mem.Allocator, sock: []const u8) void {
-    const deadline = nowMs() + STEP_MS;
+fn awaitMeta(allocator: std.mem.Allocator, sock: []const u8, ms: i64) void {
+    const deadline = nowMs() + ms;
     while (!listed(allocator, sock).told) {
-        if (nowMs() > deadline) fail("the broker never took the metadata of the worker it adopted", .{});
+        if (nowMs() > deadline) fail("the broker never took the metadata of the worker it adopted within {d}ms", .{ms});
         _ = c.usleep(50_000);
     }
 }
@@ -408,10 +492,11 @@ fn forward(allocator: std.mem.Allocator, n: usize, short: []const u8, old_bin: [
     const old_pid = muxrig.execBroker(RIG, old_bin, w.sock());
     const before = spawnShell(allocator, w.sock(), marker);
     step("{s} forward: this build's GUI attach through the old broker", .{short});
-    guiAttach(allocator, w.sock(), marker, 1, true);
+    guiAttach(allocator, w.sock(), marker, 1, true, OLD_DROP_MS);
 
     udpForward(allocator, &w, short, old_bin, head_bin);
 
+    _ = c.usleep(OLD_QUIET_MS * 1000);
     step("{s} forward: this build's client hands the old broker over", .{short});
     {
         var conn = connect(allocator, w.sock());
@@ -426,17 +511,17 @@ fn forward(allocator: std.mem.Allocator, n: usize, short: []const u8, old_bin: [
 
     step("{s} forward: this build's broker adopts the old worker", .{short});
     const head_pid = muxrig.execBroker(RIG, head_bin, w.sock());
-    const l = adopted(allocator, w.sock(), head_pid, before);
+    const l = adopted(allocator, w.sock(), head_pid, before, STEP_MS);
     if (!l.machine) fail("this build's broker tells nothing of its computer", .{});
     if (!before.machine and (l.argc != 0 or l.started_ms != 0 or l.command)) fail("this build's broker invents facts for an old worker", .{});
     if (l.argc != before.argc or l.started_ms != before.started_ms) fail("what the old worker was started with, and when, did not survive the handover", .{});
-    awaitMeta(allocator, w.sock());
+    awaitMeta(allocator, w.sock(), STEP_MS);
     step("{s} forward: GUI attach to the adopted old worker", .{short});
-    guiAttach(allocator, w.sock(), marker, 2, false);
+    guiAttach(allocator, w.sock(), marker, 2, false, 0);
     step("{s} forward: an old worker lists itself when asked for the computer", .{short});
-    if (hostListed(allocator, w.sock())) fail("an old worker answered for the whole computer", .{});
+    if (hostListed(allocator, w.sock(), 0)) fail("an old worker answered for the whole computer", .{});
     step("{s} forward: doctor attach probe", .{short});
-    doctorProbe(allocator, w.sock(), l);
+    doctorProbe(allocator, w.sock(), l, 0);
     step("{s} forward: shutdown ends the adopted session", .{short});
     shutdown(allocator, w.sock(), head_pid, before.pid);
 }
@@ -452,7 +537,7 @@ fn reverse(allocator: std.mem.Allocator, n: usize, short: []const u8, old_bin: [
     const head_pid = muxrig.execBroker(RIG, head_bin, w.sock());
     const before = spawnShell(allocator, w.sock(), marker);
     if (!before.machine or before.argc != 3 or before.started_ms == 0) fail("this build does not list what its session was started with", .{});
-    if (!hostListed(allocator, w.sock())) fail("this build's worker does not list the whole computer", .{});
+    if (!hostListed(allocator, w.sock(), 0)) fail("this build's worker does not list the whole computer", .{});
     udpReverse(allocator, &w, short, old_bin, head_bin);
     step("{s} reverse: this build's broker stays when an old client asks", .{short});
     oldClientAsks(allocator, w.sock(), head_pid);
@@ -463,14 +548,14 @@ fn reverse(allocator: std.mem.Allocator, n: usize, short: []const u8, old_bin: [
 
     step("{s} reverse: the old broker adopts this build's worker", .{short});
     const old_pid = muxrig.execBroker(RIG, old_bin, w.sock());
-    const l = adopted(allocator, w.sock(), old_pid, before);
-    awaitMeta(allocator, w.sock());
+    const l = adopted(allocator, w.sock(), old_pid, before, STEP_MS + OLD_ADOPT_MS);
+    awaitMeta(allocator, w.sock(), STEP_MS);
     step("{s} reverse: GUI attach through the old broker", .{short});
-    guiAttach(allocator, w.sock(), marker, 3, false);
+    guiAttach(allocator, w.sock(), marker, 3, false, OLD_DROP_MS);
     step("{s} reverse: this build's worker lists itself, its old broker does not answer", .{short});
-    if (hostListed(allocator, w.sock())) fail("an old broker answered for the whole computer", .{});
+    if (hostListed(allocator, w.sock(), OLD_DROP_MS)) fail("an old broker answered for the whole computer", .{});
     step("{s} reverse: doctor attach probe", .{short});
-    doctorProbe(allocator, w.sock(), l);
+    doctorProbe(allocator, w.sock(), l, OLD_DROP_MS);
     std.debug.print(RIG ++ ": SKIP [{s} reverse]: an old client attaching (no old client binary is built; see the rig header)\n", .{short});
     step("{s} reverse: shutdown ends the adopted session", .{short});
     shutdown(allocator, w.sock(), old_pid, before.pid);

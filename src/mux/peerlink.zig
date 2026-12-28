@@ -607,6 +607,12 @@ fn dialChild(spec: []const u8, out_fd: c_int) noreturn {
         mh.msg_controllen = @intCast(scmrights.pack(&cbuf, &.{conn_fd}));
     }
     _ = c.sendmsg(out_fd, &mh, 0);
+    // Our exit would leave the message holding the only reference. The
+    // broker hangs up once it has the socket.
+    if (comptime platform.sockets_die_in_transit) {
+        var pfd = c.struct_pollfd{ .fd = out_fd, .events = c.POLLIN, .revents = 0 };
+        _ = c.poll(&pfd, 1, DIAL_TIMEOUT_MS);
+    }
     c._exit(0);
 }
 
@@ -876,7 +882,11 @@ test "a final stored reply survives a simultaneous broken write and is not repla
         try far.sendJson(.peer_member_relay, peermail.Relay{ .kind = .stored, .id = sent.id, .to = "recipient", .outcome = .delivered });
         // The remote has finished and will accept no more input. Exercise
         // both a failing POLLOUT flush and a sink's immediate write failure.
-        try t.expectEqual(@as(c_int, 0), c.shutdown(far.fd, c.SHUT_RDWR));
+        // Darwin still takes a write after the shutdown, not after a close.
+        if (platform.is_macos) {
+            _ = c.close(far.fd);
+            far.fd = -1;
+        } else try t.expectEqual(@as(c_int, 0), c.shutdown(far.fd, c.SHUT_RDWR));
         const l = h.links.items.items[0];
         if (immediate) {
             try t.expect(!h.links.queueBeat(l.conn_id));

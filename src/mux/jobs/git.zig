@@ -49,9 +49,10 @@ pub fn runGitStatus(job: *const Job) u8 {
     // \x01 closes the status stream, \x02 closes the prefix — and the
     // latter is only printed when rev-parse SUCCEEDED, which is the
     // "this is a repository" answer that survives a git too old for
-    // porcelain v2 (its status output would be empty).
+    // porcelain v2 (its status output would be empty). Octal, because
+    // dash (`sh` on Debian and Ubuntu) prints a `\x01` as it stands.
     w.print(
-        "' 2>/dev/null && GIT_OPTIONAL_LOCKS=0 git status --porcelain=v2 --branch --ignored -z 2>/dev/null | head -c {d} && printf '\\x01' && git rev-parse --show-prefix 2>/dev/null && printf '\\x02'",
+        "' 2>/dev/null && GIT_OPTIONAL_LOCKS=0 git status --porcelain=v2 --branch --ignored -z 2>/dev/null | head -c {d} && printf '\\001' && git rev-parse --show-prefix 2>/dev/null && printf '\\002'",
         .{GIT_STATUS_BYTES},
     ) catch return job.emitError("path too long");
     cmd[w.buffered().len] = 0;

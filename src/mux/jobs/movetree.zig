@@ -29,7 +29,7 @@ fn kind(st: *const c.struct_stat) c_uint {
 }
 
 fn numbers(st: *const c.struct_stat) [2]u64 {
-    return .{ @intCast(st.st_dev), @intCast(st.st_ino) };
+    return .{ platform.devNumber(st.st_dev), @intCast(st.st_ino) };
 }
 
 /// Move what is in `src` into `dst`. Of two files with one name and the same content the one in the target

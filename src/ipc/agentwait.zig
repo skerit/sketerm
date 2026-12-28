@@ -347,6 +347,8 @@ pub fn askPresence(arena: std.mem.Allocator, socket: []const u8, line: []const u
 /// AIDEV-NOTE: a server takes its mail for handed over once the line is
 /// written, so at the deadline the socket is cut first and what came before
 /// that is still read: closing it with the line inside would lose the mail.
+/// Darwin has no such cut: it drops what was not read and takes what comes
+/// later. There a line written just before the caller closes `fd` is lost.
 /// @return the end line's non-empty `content`, else null.
 pub fn readEndContent(arena: std.mem.Allocator, fd: c_int, deadline_ms: i64) ?[]const u8 {
     var buf: std.ArrayList(u8) = .empty;

@@ -81,6 +81,7 @@ const scmrights = @import("../util/scmrights.zig");
 const pathz = @import("../util/pathz.zig");
 const strz = @import("../util/strz.zig");
 const muxclient = @import("../mux/client.zig");
+const sockpath = @import("../mux/sockpath.zig");
 const fsserve = @import("../mux/fsserve.zig");
 const display = @import("../mux/display.zig");
 const ozone = @import("../web/ozone.zig");
@@ -2404,8 +2405,11 @@ pub const Engine = struct {
         self.broker_diagnostics = info.diagnostics;
         // The broker's engine listens where every sibling expects it
         // (this instance dir); a different path would mean a confused
-        // daemon and adopting it would bind views to the wrong root.
-        if (!std.mem.eql(u8, info.sock, sock)) return false;
+        // daemon and adopting it would bind views to the wrong root. Nor
+        // may a helper of our own start beside it: the broker's engine
+        // has the profile root, which no two CEF processes can share.
+        if (!sockpath.sameSocket(info.sock, sock))
+            return self.failStart("the broker's browser engine listens on another socket than this instance's");
         const deadline = clock.nowMs() + SPAWN_WAIT_MS;
         const fd: c_int = while (true) {
             if (self.tryConnect(sock)) |fd| break fd;
@@ -2831,10 +2835,13 @@ pub const Engine = struct {
         if (wants_untrusted) {
             if (policy.?.allow_schemes & ~netpolicy.default_schemes != 0) return error.UntrustedRestrictions;
             if (spec != .ephemeral or !self.route_kind.untrustedServable()) return error.UntrustedRestrictions;
-            if (@import("builtin").os.tag != .linux) return error.UntrustedUnsupported;
             // Mode is fixed at engine creation; an ordinary engine is never
             // flipped, whatever state it is in.
             if (!self.untrusted) return error.UntrustedModeConflict;
+            // Last of the refusals: this branch is comptime-known, so any
+            // return after it leaves the error set off Linux, and callers
+            // that switch on it stop compiling there.
+            if (@import("builtin").os.tag != .linux) return error.UntrustedUnsupported;
         } else if (self.untrusted) return error.UntrustedRestrictions;
         const wants_public = if (policy) |p| p.public_subresources else false;
         if (wants_public) {
@@ -5850,6 +5857,59 @@ const Pair = struct {
     }
 };
 
+test "the broker's engine is adopted however its socket is spelled, and no other is" {
+    const gpa = std.testing.allocator;
+    const td = pathz.TempDir.make("brokerengine") orelse return error.SkipZigTest;
+    defer td.remove();
+    var bufs: [2][128]u8 = undefined;
+    const real = try std.fmt.bufPrintSentinel(&bufs[0], "{s}/real", .{td.path()}, 0);
+    const link = try std.fmt.bufPrintSentinel(&bufs[1], "{s}/link", .{td.path()}, 0);
+    try std.testing.expectEqual(@as(c_int, 0), c.mkdir(real.ptr, 0o700));
+    try std.testing.expectEqual(@as(c_int, 0), c.symlink("real", link.ptr));
+
+    var eng = try Engine.init(gpa, link, "unit", null, .{});
+    defer eng.deinit();
+    var sock_buf: [108]u8 = undefined;
+    const sock = eng.routePathZ(&sock_buf, ".sock").?;
+    const listener = platform.socketCloexec(c.AF_UNIX, c.SOCK_STREAM, 0);
+    try std.testing.expect(listener >= 0);
+    defer _ = c.close(listener);
+    var addr: c.struct_sockaddr_un = undefined;
+    try sockpath.fillSockaddrUn(&addr, sock);
+    try std.testing.expectEqual(@as(c_int, 0), c.bind(listener, @ptrCast(&addr), @sizeOf(c.struct_sockaddr_un)));
+    try std.testing.expectEqual(@as(c_int, 0), c.listen(listener, 1));
+
+    var fds: [2]c_int = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &fds));
+    var broker = muxclient.Conn{ .allocator = gpa, .fd = fds[1] };
+    defer broker.deinit();
+    eng.remote = .{
+        .gpa = gpa,
+        .sock = &.{},
+        .instance = &.{},
+        .root = &.{},
+        .conn = .{ .allocator = gpa, .fd = fds[0], .caps = .{ .web_engine = true } },
+    };
+
+    // Each answer is on the wire before its question: the ids count from 1.
+    var other_buf: [160]u8 = undefined;
+    const other = try std.fmt.bufPrint(&other_buf, "{s}/web.sock", .{td.path()});
+    try broker.sendJson(.web_reply, .{ .req = 1, .ok = true, .sock = other, .diagnostics = true });
+    try std.testing.expect(!eng.brokerEngine(sock));
+    try std.testing.expectEqual(State.unavailable, eng.state);
+
+    // A daemon knows its instance directory by the resolved path.
+    const resolved = try sockpath.canonicalSocketPath(gpa, sock);
+    defer gpa.free(resolved);
+    try std.testing.expect(!std.mem.eql(u8, resolved, sock));
+    try broker.sendJson(.web_reply, .{ .req = 2, .ok = true, .sock = resolved, .diagnostics = true });
+    // What the helper's hello_ack would bring.
+    eng.caps.setPresent(.semantic, true);
+    try std.testing.expect(eng.brokerEngine(sock));
+    try std.testing.expectEqual(State.ready, eng.state);
+    try std.testing.expectEqual(Owner.broker, eng.owner);
+}
+
 /// How long a scripted test helper waits for the engine's request: only a
 /// hang guard. A fixed 2 s from the thread's start sat under the engine's
 /// own 5 s send budget, so on a loaded runner the helper gave up first and
@@ -6136,7 +6196,9 @@ test "perf requests need web-perf, correlate by req and deliver a staged profile
     var dz: [256:0]u8 = undefined;
     try t.expect(c.stat((try std.fmt.bufPrintSentinel(&dz, "{s}", .{dest}, 0)).ptr, &st) == 0);
     _ = c.unlink(&dz);
-    // A lost helper answers every pending request.
+    // A lost helper answers every pending request. An ordinary one: off
+    // Linux an untrusted helper is refused before it can be asked.
+    pair.eng.untrusted = false;
     const pending = try pair.eng.startPerf(view.id, .metrics, 0, 0);
     pair.eng.failPerfs("gone");
     try t.expect(pair.eng.perfState(pending).?.state == .failed);
@@ -6144,6 +6206,7 @@ test "perf requests need web-perf, correlate by req and deliver a staged profile
 }
 
 test "an untrusted print is staged in the private root and moved to the client's path" {
+    if (!platform.is_linux) return error.SkipZigTest; // the launch refuses anywhere else
     const t = std.testing;
     const root = pathz.TempDir.make("wd-untrusted-print") orelse return error.SkipZigTest;
     defer root.remove();
@@ -8151,6 +8214,7 @@ test "what a killed server's own browsers left is removed, and nothing else" {
 }
 
 test "untrusted opens never switch an ordinary helper or loosen a live policy" {
+    if (!platform.is_linux) return error.SkipZigTest; // the launch refuses anywhere else
     var pair = try Pair.init(std.testing.allocator);
     defer pair.deinit();
     const policy = NetPolicy{ .untrusted = true, .allow_top = &.{"site.example:443"} };
@@ -8184,6 +8248,7 @@ test "untrusted opens never switch an ordinary helper or loosen a live policy" {
 }
 
 test "a leftover private root never blocks the next untrusted launch and is never deleted here" {
+    if (!platform.is_linux) return error.SkipZigTest; // the launch refuses anywhere else
     var pair = try Pair.init(std.testing.allocator);
     defer pair.deinit();
     var runtime: EnvSave = .{};
@@ -8211,6 +8276,7 @@ test "a leftover private root never blocks the next untrusted launch and is neve
 }
 
 test "a runtime dir too long for Chromium's singleton socket fails the launch closed" {
+    if (!platform.is_linux) return error.SkipZigTest; // the launch refuses anywhere else
     var pair = try Pair.init(std.testing.allocator);
     defer pair.deinit();
     var deep: [256:0]u8 = undefined;
@@ -8342,6 +8408,7 @@ test "untrusted teardown has one deadline, escalates to SIGKILL and is idempoten
 }
 
 test "inherited descriptors become close-on-exec on every fallback path" {
+    if (!platform.is_linux) return error.SkipZigTest; // close_range and /proc
     for ([_]CloexecPath{ .close_range, .proc, .rlimit }) |how| {
         var fds: [2]c_int = undefined;
         try std.testing.expectEqual(@as(c_int, 0), c.pipe(&fds));
@@ -8396,6 +8463,7 @@ test "port narrowing preserves accounting and rejects reopening all ports" {
 }
 
 test "untrusted teardown tolerates socket loss while destroying a view or context" {
+    if (!platform.is_linux) return error.SkipZigTest; // the launch refuses anywhere else
     const Ignore = struct {
         fn signal(_: c_int) callconv(.c) void {}
     };
@@ -8493,7 +8561,7 @@ test "frameAfter answers a newer paint at once, and nothing when the page stayed
 
 /// Give `view` a painted 4x2 BGRX buffer of one colour (R 0x33, G 0x66, B 0xcc).
 fn fakeFrame(view: *View) !void {
-    const fd = platform.anonFileFd(4 * 2 * 4);
+    const fd = platform.testMemoryFd(4 * 2 * 4);
     try std.testing.expect(fd >= 0);
     var pixels: [4 * 2 * 4]u8 = undefined;
     var i: usize = 0;

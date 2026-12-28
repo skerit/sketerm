@@ -55,8 +55,10 @@ const atlas_mod = @import("render/atlas.zig");
 const wlcomp = @import("wlhost/compositor.zig");
 const clock = @import("util/clock.zig");
 const crashlog = @import("util/crashlog.zig");
+const findbin = @import("web/findbin.zig");
 const patience = @import("smoke/patience.zig");
 const rigparts = @import("smoke/parts.zig");
+const leftovers = @import("smoke/leftovers.zig");
 const PATIENCE = patience.TIMES;
 
 const MARKER = "sketerm-e2e-marker-7423";
@@ -300,19 +302,6 @@ fn teardown() void {
     if (child_crashed) c._exit(1);
 }
 
-/// True when `hay` contains `needle` as a whole path token: the byte
-/// after the match must not be a digit, so a sweep for
-/// `/tmp/sketerm-smoke-e2e-123` never matches `.../sketerm-smoke-e2e-1234`.
-fn hasPathToken(hay: []const u8, needle: []const u8) bool {
-    var from: usize = 0;
-    while (std.mem.indexOfPos(u8, hay, from, needle)) |at| {
-        const end = at + needle.len;
-        if (end >= hay.len or !std.ascii.isDigit(hay[end])) return true;
-        from = at + 1;
-    }
-    return false;
-}
-
 /// True only when the pid is provably gone (ESRCH). EPERM — someone
 /// else's process wearing that number — reads as ALIVE, so a leftover
 /// whose ownership we cannot establish is left running.
@@ -324,6 +313,7 @@ fn pidGone(pid: c.pid_t) bool {
 
 /// Release fenced descendants before resorting to exact-PID cleanup of this run's runtime directory.
 fn sweepRuntimeDir(dir: []const u8) usize {
+    if (!leftovers.belongsTo(RT_PREFIX, c.getpid(), dir)) return 0;
     // Named MCP brokers intentionally survive their client. Record who
     // remained after ordered teardown, then let the lifetime pipe hit EOF.
     var remaining = runtimeProcesses(dir, .report);
@@ -353,16 +343,13 @@ fn sweepRuntimeDir(dir: []const u8) usize {
     return killed;
 }
 
-/// Only an isolated runtime path match authorizes a signal; process identity is diagnostic only.
+/// Only $XDG_RUNTIME_DIR in `dir` authorizes a signal; process identity is diagnostic only.
 fn runtimeProcesses(dir: []const u8, mode: enum { report, probe, kill }) usize {
     const self = c.getpid();
     var hits: usize = 0;
     var pid_buf: [16384]c.pid_t = undefined;
     for (platform.listPids(&pid_buf)) |pid| {
-        if (pid == self or pid <= 0) continue;
-        var env_buf: [64 * 1024]u8 = undefined;
-        const env = platform.environOfPid(pid, &env_buf) orelse continue;
-        if (!hasPathToken(env, dir)) continue;
+        if (pid == self or pid <= 1 or !leftovers.startedIn(pid, dir)) continue;
         if (mode == .probe) return 1;
 
         var argv_buf: [4096]u8 = undefined;
@@ -389,7 +376,7 @@ fn runtimeProcesses(dir: []const u8, mode: enum { report, probe, kill }) usize {
 /// to `teardown` (SIGKILL, a panic, a crashed harness). Modelled on
 /// `sweepStaleEphemeral` in `src/ipc/mcp.zig`.
 ///
-/// Keyed on the process environment rather than on the leftover
+/// Keyed on the process's $XDG_RUNTIME_DIR rather than on the leftover
 /// directory, because the worst orphan — an autostarted replacement
 /// daemon — outlives the directory: the previous run's `removeTree`
 /// deletes the tree while the daemon bound to a socket inside it keeps
@@ -400,13 +387,8 @@ fn sweepStaleRuns() void {
     var swept: usize = 0;
     var pid_buf: [16384]c.pid_t = undefined;
     for (platform.listPids(&pid_buf)) |pid| {
-        if (pid == self or pid <= 0) continue;
-        var env_buf: [64 * 1024]u8 = undefined;
-        const env = platform.environOfPid(pid, &env_buf) orelse continue;
-        const at = std.mem.indexOf(u8, env, RT_PREFIX) orelse continue;
-        var end = at + RT_PREFIX.len;
-        while (end < env.len and std.ascii.isDigit(env[end])) end += 1;
-        const owner = std.fmt.parseInt(c.pid_t, env[at + RT_PREFIX.len .. end], 10) catch continue;
+        if (pid == self or pid <= 1) continue;
+        const owner = leftovers.rigOf(RT_PREFIX, pid) orelse continue;
         if (owner == self) continue;
         // Owner still alive = a concurrent run; leave it strictly alone.
         if (!pidGone(owner)) continue;
@@ -608,6 +590,13 @@ fn webStage(comptime f: anytype, comptime args: anytype, comptime said: ?[]const
     return it;
 }
 
+/// `f` makes a display of its own, or checks what only a display lets it see.
+fn displayStage(comptime f: anytype, comptime args: anytype, comptime said: ?[]const u8) Stage {
+    var it = stage(f, args, said);
+    it.needs_display = true;
+    return it;
+}
+
 const Part = struct {
     name: [:0]const u8,
     stages: []const Stage,
@@ -671,7 +660,7 @@ const PARTS = [_]Part{
             // Contents and per-row sensitivity are asserted in smoke_atspi.
             stage(contextMenuStage, .{ .app, .sock }, "context menu: right-click and Shift+F10 both opened it, Escape closed it, focus returned to the pane"),
             stage(iconViewsStage, .{ .app, .sock, .rt }, null),
-            stage(iconLogStage, .{}, "icons: the palette, the menus, a file view and Preferences drew none that the theme only promises"),
+            displayStage(iconLogStage, .{}, "icons: the palette, the menus, a file view and Preferences drew none that the theme only promises"),
             config_reload,
             // Measured in CPU, since "no timer is armed" has no other observable.
             stage(cursorTrailStage, .{ .sock, .rt, .pid }, "cursor trail animated on cursor jumps and returned the pane to idle"),
@@ -689,7 +678,7 @@ const PARTS = [_]Part{
             // the closed face's widgets to be finalized.
             stage(panePanelLifetimeStage, .{ .app, .sock }, "panel face on a pane: shown and closed three times, and the GUI outlived every deferred widget destroy"),
             stage(quickLookStage, .{ .app, .rt, .wl }, "quick look: Space in a Files window opened the shared viewer on the focused file, Right stepped to the next entry, Space closed it, and the browser stayed healthy"),
-            stage(deadKeyStage, .{ .rt, .mux_sock }, "dead keys composed on a Belgian seat: '^'+'e' -> 'e-circumflex' in both the terminal and the editor"),
+            displayStage(deadKeyStage, .{ .rt, .mux_sock }, "dead keys composed on a Belgian seat: '^'+'e' -> 'e-circumflex' in both the terminal and the editor"),
             stage(refusedStage, .{.sock}, null),
             stage(shutdownStage, .{ .drive, .sock, .mux_sock, .session, .pid }, null),
         },
@@ -720,7 +709,7 @@ const PARTS = [_]Part{
     } },
     .{ .name = "WORKSPACE", .gui_arg = "--debug-events", .gui_log = debug_events_log, .stages = &.{
         stage(workspaceStage, .{ .app, .sock, .rt }, "workspace: focused keybind, pane, tab, search, profile, shader and panel-face stage passed"),
-        stage(debugEventsLogStage, .{}, "--debug-events: applied daemon events and snapshot swaps reached stderr"),
+        displayStage(debugEventsLogStage, .{}, "--debug-events: applied daemon events and snapshot swaps reached stderr"),
     } },
     .{ .name = "FILES_SELECT", .stages = &.{files_select} },
     .{ .name = "OFFLOAD", .gui_log = "zig-out/smoke-e2e-offload-wayland.log", .env = &.{WAYLAND_TRACE}, .stages = &.{
@@ -800,7 +789,7 @@ const PARTS = [_]Part{
         stage(inlineRenameLifetimeStage, .{ .app, .rt, .sock, .wl }, "inline rename: normal completion and tab/pane/window teardown canceled pending idles"),
     } },
     .{ .name = "WEB", .stages = &.{
-        stage(mcpWebReaderStage, .{ .sock, .rt }, "mcp GUI web adapter: focused reader-ID stage passed"),
+        webStage(mcpWebReaderStage, .{ .sock, .rt }, "mcp GUI web adapter: focused reader-ID stage passed"),
     } },
     .{ .name = "FILES_FEATURES", .own_windows = true, .stages = &.{
         stage(filesFeaturesStage, .{ .app, .rt, .wl }, "files features: batch rename (preview, count, one undo), a conditioned user action and Open in Terminal all held"),
@@ -898,13 +887,30 @@ const PARTS = [_]Part{
 const WEB_STATS = [2][*:0]const u8{ "SKETERM_WEB_STATS", "1" };
 const WAYLAND_TRACE = [2][*:0]const u8{ "WAYLAND_DEBUG", "client" };
 
+/// Whether a stage of `part` can run here: macOS has no display sessions, and
+/// a window that no stage looks at would only open on the user's screen.
+fn runsHere(part: Part) bool {
+    if (!platform.is_macos) return true;
+    for (part.stages) |s| if (!s.needs_display) return true;
+    return false;
+}
+
+/// The parts of the whole run that cannot run here, for the line that says so.
+const LEFT_OUT = names: {
+    var names: []const u8 = "";
+    for (PARTS) |p| if (!p.alone and !runsHere(p)) {
+        names = names ++ " " ++ p.name;
+    };
+    break :names names;
+};
+
 const SUITE = rigparts.Suite{
     .rig = "smoke-e2e",
     .env = "SKETERM_SMOKE_E2E",
     .mark = "smoke-e2e: FAIL: ",
     .parts = names: {
         var names: []const [:0]const u8 = &.{};
-        for (PARTS) |p| if (!p.alone) {
+        for (PARTS) |p| if (!p.alone and runsHere(p)) {
             names = names ++ &[_][:0]const u8{p.name};
         };
         break :names names;
@@ -948,7 +954,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         return 0;
     }
 
-    if (rigparts.wanted(SUITE)) return rigparts.run(SUITE, init.args.vector);
+    if (rigparts.wanted(SUITE)) {
+        if (LEFT_OUT.len > 0) std.debug.print("smoke-e2e: SKIP (no display session on this system):{s}\n", .{LEFT_OUT});
+        return rigparts.run(SUITE, init.args.vector);
+    }
     if (!choosePart()) return fail("no part of that name");
 
     g_alloc = allocator;
@@ -1023,8 +1032,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     for (the_part.env) |entry| _ = c.setenv(entry[0], entry[1], 1);
     defer @import("util/pathz.zig").removeTree(rt);
 
-    const have_web = c.access("zig-out/bin/sketerm-webengine", c.X_OK) == 0;
-    if (the_part.needs_web and !have_web) return fail("the part needs zig-out/bin/sketerm-webengine (run `zig build web` first)");
+    const have_web = c.access(findbin.CHECKOUT_BIN, c.X_OK) == 0;
+    if (the_part.needs_web and !have_web) return fail("the part needs " ++ findbin.CHECKOUT_BIN ++ " (run `zig build web` first)");
     if (have_web and !prepareWebActionFixture(allocator, rt))
         return fail("could not prepare the browser-action GUI fixture");
 
@@ -1140,7 +1149,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         // The remote daemon runs out of the dev bin dir and another cwd,
         // so it would find no browser helper for an `on:` tab: pin it.
         var rweb_buf: [4096]u8 = undefined;
-        const rweb = c.realpath("zig-out/bin/sketerm-webengine", &rweb_buf);
+        const rweb = c.realpath(findbin.CHECKOUT_BIN, &rweb_buf);
         const rmt_pid = c.fork();
         if (rmt_pid < 0) return fail("remote mux fork");
         if (rmt_pid == 0) {
@@ -1362,10 +1371,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         .mux_sock = mux_sock,
         .have_web = have_web,
     };
-    if (the_part.focus) world.app.focusWindow(world.win) catch return fail("could not focus the window");
+    if (the_part.focus) if (drive) |app| app.focusWindow(world.win) catch return fail("could not focus the window");
     for (0..rounds) |_| for (the_part.stages) |s| {
         if (s.web and !have_web or s.needs_display and drive == null) {
-            say(whyf("SKIP ({s}): {s}", .{ if (drive == null) "no display session on this system" else "sketerm-webengine is not built", s.said orelse "a stage" }));
+            say(whyf("SKIP ({s}): {s}", .{ if (s.web and !have_web) "sketerm-webengine is not built" else "no display session on this system", s.said orelse "a stage" }));
             continue;
         }
         if (s.run(&world)) |why| return failMsg(why);
@@ -3911,7 +3920,7 @@ fn assistantWebWatchStage(allocator: std.mem.Allocator, app: *appdrive.App, sock
         return "could not write the watch page";
 
     var web_bin_buf: [4096]u8 = undefined;
-    const web_bin = c.realpath("zig-out/bin/sketerm-webengine", &web_bin_buf) orelse
+    const web_bin = c.realpath(findbin.CHECKOUT_BIN, &web_bin_buf) orelse
         return "could not resolve sketerm-webengine for the web watch stage";
     _ = c.setenv("SKETERM_WEB_BIN", web_bin, 1);
     defer _ = unsetEnv("SKETERM_WEB_BIN");
@@ -4164,7 +4173,7 @@ fn assistantNamedWebStage(allocator: std.mem.Allocator, app: *appdrive.App, sock
     if (!writeFile(page, "<html><head><title>named:red</title><style>html,body{margin:0;min-height:100vh;background:red}</style></head><body>named</body></html>"))
         return "could not write the named page";
     var web_bin_buf: [4096]u8 = undefined;
-    const web_bin = c.realpath("zig-out/bin/sketerm-webengine", &web_bin_buf) orelse
+    const web_bin = c.realpath(findbin.CHECKOUT_BIN, &web_bin_buf) orelse
         return "could not resolve sketerm-webengine for the named browser stage";
     _ = c.setenv("SKETERM_WEB_BIN", web_bin, 1);
     defer _ = unsetEnv("SKETERM_WEB_BIN");
@@ -13610,10 +13619,8 @@ fn readerEntityId(text: []const u8, needle: []const u8) ?u32 {
 
 /// Real MCP GUI adapter: control socket -> WebFace token polling -> helper.
 fn mcpWebReaderStage(allocator: std.mem.Allocator, sock_path: [:0]const u8, rt: []const u8) ?[]const u8 {
-    if (c.access("zig-out/bin/sketerm-webengine", c.X_OK) != 0)
-        return null; // Optional CEF build; smoke-mcp reports the explicit skip.
     var web_bin_buf: [4096]u8 = undefined;
-    const web_bin = c.realpath("zig-out/bin/sketerm-webengine", &web_bin_buf) orelse
+    const web_bin = c.realpath(findbin.CHECKOUT_BIN, &web_bin_buf) orelse
         return "could not resolve sketerm-webengine for the GUI MCP reader stage";
 
     var page_buf: [512]u8 = undefined;
@@ -19401,7 +19408,7 @@ fn assistantRemoteWebWatchStage(allocator: std.mem.Allocator, app: *appdrive.App
     var hosts = FakeHosts.start(arena, rt) orelse return "could not set up the fake hosts hosta and hostb";
     defer hosts.stop();
     var web_bin_buf: [4096]u8 = undefined;
-    const web_bin = c.realpath("zig-out/bin/sketerm-webengine", &web_bin_buf) orelse
+    const web_bin = c.realpath(findbin.CHECKOUT_BIN, &web_bin_buf) orelse
         return "could not resolve sketerm-webengine for the remote web watch stage";
     _ = c.setenv("SKETERM_WEB_BIN", web_bin, 1);
     defer _ = unsetEnv("SKETERM_WEB_BIN");

@@ -1854,8 +1854,8 @@ pub fn fileSyncTool(arena: std.mem.Allocator, args: std.json.Value) ![]const u8 
     }.f;
 
     // Probe once per host: rsync on both ends picks rsync, else tar.
-    const local_rsync = pathz.executableOnPath("rsync");
-    const local_tar = pathz.executableOnPath("tar");
+    const here = filesync.probeHere();
+    const local_rsync = here.rsync;
     var probe_hosts: std.ArrayList(usize) = .empty;
     var probe_argvs: std.ArrayList([]const []const u8) = .empty;
     for (targets, 0..) |*tg, i| {
@@ -1880,8 +1880,8 @@ pub fn fileSyncTool(arena: std.mem.Allocator, args: std.json.Value) ![]const u8 
     for (targets) |*tg| {
         if (tg.fail != null) continue;
         if (tg.host == null) {
-            tg.method = if (local_rsync) .rsync else if (local_tar) .tar else null;
-            if (tg.method == null) tg.failed(.unavailable, "neither rsync nor tar is installed here");
+            tg.method = if (local_rsync) .rsync else if (here.tar) .tar else null;
+            if (tg.method == null) tg.failed(.unavailable, "neither an rsync that knows -s (3.0 or later) nor tar is installed here");
         } else {
             const j = for (probe_hosts.items) |j| {
                 if (std.mem.eql(u8, targets[j].host.?, tg.host.?)) break j;
@@ -1892,10 +1892,10 @@ pub fn fileSyncTool(arena: std.mem.Allocator, args: std.json.Value) ![]const u8 
             }
             const p = probes[j].?;
             tg.method = if (local_rsync and p.rsync) .rsync else if (p.tar) .tar else null;
-            if (tg.method == null) tg.failed(.unavailable, "the host has neither rsync nor tar");
+            if (tg.method == null) tg.failed(.unavailable, "the host has neither an rsync that knows -s (3.0 or later) nor tar");
         }
         if (tg.method == .tar) {
-            if (walk.newline_names > 0) tg.failed(.refused, "local_dir has a name containing a newline, which tar mode cannot manifest (install rsync on both ends)");
+            if (walk.newline_names > 0) tg.failed(.refused, "local_dir has a name containing a newline, which tar mode cannot manifest (install rsync 3.0 or later on both ends)");
             any_tar = true;
         }
     }

@@ -34,6 +34,7 @@
 
 const std = @import("std");
 const rig = @import("smoke/guirig.zig");
+const findbin = @import("web/findbin.zig");
 const c = @import("c.zig").c;
 const clock = @import("util/clock.zig");
 
@@ -575,7 +576,7 @@ fn run() !void {
     try rig.open("1600x1000");
     // Authoritative: the program must run THIS tree's helper, never another.
     var web_buf: [4096]u8 = undefined;
-    const web = c.realpath("zig-out/bin/sketerm-webengine", &web_buf);
+    const web = c.realpath(findbin.CHECKOUT_BIN, &web_buf);
     if (web != null) _ = c.setenv("SKETERM_WEB_BIN", web, 1);
     try rig.start(.{});
     try rig.resize(1000, 700);
@@ -595,7 +596,7 @@ fn run() !void {
     for ([_][2][:0]const u8{ .{ "/usr/bin/bash", " --norc" }, .{ "/usr/bin/fish", " --no-config" } }) |shell|
         if (c.access(shell[0], c.X_OK) == 0) try onTerminal(shell[0], shell[1]) else rig.say("SKIP the drop on {s} (not installed)", .{shell[0]});
     rig.stage = "web drop";
-    if (web != null) try webPage() else rig.say("SKIP the web page drop stage (zig-out/bin/sketerm-webengine is not built: zig build web)", .{});
+    if (web != null) try webPage() else rig.say("SKIP the web page drop stage (" ++ findbin.CHECKOUT_BIN ++ " is not built: zig build web)", .{});
     rig.stage = "editor drop";
     try onEditor();
     rig.stage = "hung drop";

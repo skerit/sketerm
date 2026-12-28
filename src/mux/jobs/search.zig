@@ -548,10 +548,11 @@ pub fn runLiveFind(job: *const Job) u8 {
         // stdout rides the poll set purely for its hangup: a copy keeps
         // running when the daemon dies (durability), but a live query
         // with no one left to stream to is a recursive watcher held
-        // open forever for nobody.
+        // open forever for nobody. POLLHUP is asked for because Darwin
+        // reports nothing to a poll that asks for nothing.
         var pfds = [_]c.struct_pollfd{
             .{ .fd = watcher.fd, .events = c.POLLIN, .revents = 0 },
-            .{ .fd = 1, .events = 0, .revents = 0 },
+            .{ .fd = 1, .events = c.POLLHUP, .revents = 0 },
         };
         const pr = c.poll(&pfds, 2, st.sleepMs(wallMs()));
         if (pr < 0) {

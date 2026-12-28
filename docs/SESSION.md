@@ -1,5 +1,30 @@
 # Autonomous build session — 2026-04-25
 
+## 2026-12-28: macOS works again, and faults that were not only its own
+
+- The GUI and `smoke-web` did not compile on macOS, and behind that: a
+  client's socket could die on its way to the session's worker, a worker
+  could miss that its broker was gone and refuse every later one, a crashed
+  worker did not end, `/` could not be listed by a checked build, a remote
+  file saved in place by another program was not sent back, and the GUI
+  looked for a browser helper that cannot run there. All of it in
+  docs/macos.md, *Re-verification 2026-12-23* and *2026-12-28*.
+  `sketerm doctor` lists processes on macOS now, and `zig build test-web`
+  and the parts of `smoke-mcp` and `smoke-e2e` that need no Wayland
+  display run there.
+- Everywhere: a message for an extension's background page that is still
+  loading waits for it (`sendToBackground`); it was lost, and the content
+  script that sent it hung for 30 seconds.
+- Everywhere: git status in the file browser works on a host whose `sh` is
+  dash (Debian, Ubuntu). dash prints `printf '\x01'` as it stands, so the
+  daemon never found the end of git's output and showed no overlay.
+- The helper resolves its cache directory before CEF sees it. Behind a
+  link a named profile was kept in memory only, on macOS at least.
+- Everywhere: `file_sync` takes tar where rsync has no `-s` (openrsync),
+  and an app session without `dbus-daemon` leaves no empty bus folder.
+- Rigs: `smoke-broker` and `smoke-mux` pass where `sh` is dash, and
+  `smoke-web` no longer takes a watched page's title for its neighbour's.
+
 ## 2026-11-24: an idle MCP server is back on a restarted daemon by itself
 
 - A peer message to an open, idle session was queued as if the session

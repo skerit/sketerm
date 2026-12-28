@@ -131,7 +131,8 @@ pub fn identify(exe: []const u8, argv: []const u8) ?Identity {
         const mode = selfexec.modeOf(args);
         return .{ .name = name, .replaced = replaced, .role = if (mode != .daemon) .mux_helper else .daemon, .mode = mode };
     }
-    if (std.mem.eql(u8, name, findbin.HELPER_NAME)) {
+    // A Mac's bundle runs its children from "sketerm-webengine Helper[ (kind)]".
+    if (std.mem.eql(u8, name, findbin.HELPER_NAME) or std.mem.startsWith(u8, name, findbin.HELPER_NAME ++ " Helper")) {
         const subprocess = for (args) |a| {
             if (std.mem.startsWith(u8, a, findbin.SUBPROCESS_SWITCH)) break true;
         } else false;
@@ -390,6 +391,8 @@ test "identify recognises every sketerm process shape and nothing else" {
 
     try t.expectEqual(Role.webengine, identify("/usr/bin/sketerm-webengine", "/usr/bin/sketerm-webengine\x00--socket\x00/x").?.role);
     try t.expectEqual(Role.cef_subprocess, identify("/usr/bin/sketerm-webengine", "/usr/bin/sketerm-webengine\x00--type=renderer").?.role);
+    const mac_child = "/x/sketerm-webengine Helper (Renderer).app/Contents/MacOS/sketerm-webengine Helper (Renderer)";
+    try t.expectEqual(Role.cef_subprocess, identify(mac_child, mac_child ++ "\x00--type=renderer").?.role);
 }
 
 test "build nests, folds browser subprocesses and tells workers from daemons" {

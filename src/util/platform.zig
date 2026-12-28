@@ -384,7 +384,8 @@ pub const unix_reset_means_unread = is_linux;
 /// SOCK_DGRAM, which preserves the same message boundaries. Two Darwin
 /// consequences, both of which callers must handle:
 ///   * a closed peer surfaces as recv() == -1/ECONNRESET, NOT 0, so
-///     "channel gone" has to be tested as `n <= 0`, never `n == 0`;
+///     "channel gone" has to be tested as `n <= 0`, never `n == 0`,
+///     and a send may get to that error first (`controlPeerGone`);
 ///   * the per-message size limit comes from the SOCKET BUFFER, and
 ///     net.local.dgram.maxdgram is only 2048 — well under one worker
 ///     metadata push. The buffers are raised here to fit `capacity`,
@@ -408,6 +409,41 @@ pub fn controlSocketpair(pair: *[2]c_int, capacity: usize) c_int {
     }
     return 0;
 }
+
+/// Whether nobody holds the other end of a `controlSocketpair` any more.
+/// Messages it sent before may still be queued.
+///
+/// Darwin reports a closed peer ONCE, to whichever call comes first. When
+/// that is a send, `poll` stays silent about this end for good and a recv
+/// waits forever, so whoever polls a control channel asks this as well. Nor
+/// does the close wake a poll or a recv that waits already: a wait on such a
+/// channel needs an end, and the next one hears of it. On Linux the hangup
+/// stays readable and the answer is always false.
+pub fn controlPeerGone(fd: c_int) bool {
+    if (!is_macos or fd < 0) return false;
+    var peer: c.struct_sockaddr_un = undefined;
+    var len: c.socklen_t = @sizeOf(c.struct_sockaddr_un);
+    return c.getpeername(fd, @ptrCast(&peer), &len) != 0;
+}
+
+/// Give the writing end of a connected AF_UNIX stream the room it has on
+/// Linux. Darwin starts one at 8 KiB, so a video frame or a snapshot takes a
+/// wake-up of both ends for every 8 KiB of it.
+pub fn roomyStream(fd: c_int) void {
+    if (!is_macos) return;
+    const want: c_int = 256 << 10;
+    _ = c.setsockopt(fd, c.SOL_SOCKET, c.SO_SNDBUF, &want, @sizeOf(c_int));
+}
+
+/// Whether a socket sent in SCM_RIGHTS dies unless its sender keeps a copy
+/// open until the receiver has it.
+///
+/// Darwin's collector for descriptors in transit looks at nothing but other
+/// descriptors in transit. A socket held only by a queued message therefore
+/// counts as unreachable, and the next AF_UNIX socket anybody closes while it
+/// is queued has it shut down: it arrives, and reads EOF. TCP sockets too;
+/// pipes, files and shared memory survive.
+pub const sockets_die_in_transit = is_macos;
 
 /// Let any same-uid process attach a debugger to the CALLING process.
 ///
@@ -664,7 +700,8 @@ pub fn llistxattr(path: [*:0]const u8, buf: []u8) isize {
     return c.listxattr(path, buf.ptr, buf.len, c.XATTR_NOFOLLOW);
 }
 
-/// macOS: query a process's vnode paths (cwd + root) via libproc.
+/// macOS: facts about a process via libproc, whose own header
+/// <libproc.h> cannot be translated; the structs it fills can.
 extern fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: ?*anyopaque, buffersize: c_int) c_int;
 
 /// Working directory of a live process, written into `buf`; null when
@@ -859,7 +896,7 @@ pub fn listPids(buf: []c.pid_t) []c.pid_t {
 ///
 /// The whole args+environ region is copied, so `buf` must be big enough
 /// for both; 64 KiB covers any ordinary process. A short buffer fails
-/// closed (ENOMEM -> null) rather than returning a truncated block that
+/// closed (`procArgsBlock`) rather than returning a truncated block that
 /// a substring search could read as a miss.
 ///
 /// **On macOS this is the environment AS OF execve, not the current
@@ -881,40 +918,82 @@ pub fn listPids(buf: []c.pid_t) []c.pid_t {
 pub fn environOfPid(pid: c.pid_t, buf: []u8) ?[]u8 {
     if (pid <= 0 or buf.len == 0) return null;
     if (is_macos) {
-        const args = procArgs2(pid, buf) orelse return null;
-        return if (args.environ.len == 0) null else args.environ;
+        const args = splitProcArgs(procArgsBlock(pid, buf) orelse return null) orelse return null;
+        return if (args.environ.len > 0) args.environ else null;
     }
 
     return readProcBlock(pid, "environ", buf);
 }
 
-/// macOS: a process's KERN_PROCARGS2 block, taken apart as `environOfPid` describes it.
-fn procArgs2(pid: c.pid_t, buf: []u8) ?struct { argv: []u8, environ: []u8 } {
-    const CTL_KERN: c_int = 1;
-    const KERN_PROCARGS2: c_int = 49;
-    var mib = [3]c_int{ CTL_KERN, KERN_PROCARGS2, pid };
-    var len: usize = buf.len;
-    if (sysctl(&mib, mib.len, buf.ptr, &len, null, 0) != 0) return null;
-    if (len <= @sizeOf(c_int)) return null;
+/// The most KERN_PROCARGS2 returns, and the largest buffer it accepts (ARG_MAX).
+const PROCARGS_MAX = 1 << 20;
 
+/// macOS: a live process's KERN_PROCARGS2 block (see `splitProcArgs`) in `buf`; null when it
+/// cannot be read or may not have fit. Handed a short buffer the kernel does not fail: it
+/// fills it with the wrong end of the block and reports success (measured, macOS 26).
+fn procArgsBlock(pid: c.pid_t, buf: []u8) ?[]u8 {
+    var mib = [3]c_int{ c.CTL_KERN, c.KERN_PROCARGS2, pid };
+    const room = @min(buf.len, PROCARGS_MAX);
+    var len: usize = room;
+    if (sysctl(&mib, mib.len, buf.ptr, &len, null, 0) != 0 or len >= room) return null;
+    return buf[0..len];
+}
+
+const ProcArgs = struct {
+    /// NUL-separated, without the final NUL.
+    argv: []u8,
+    /// NUL-separated `KEY=VALUE`; empty where the kernel withholds it.
+    environ: []u8,
+};
+
+/// Split a KERN_PROCARGS2 block: `int argc`, the exec path, padding, argv, the environment.
+/// Null when it holds fewer than argc arguments.
+fn splitProcArgs(block: []u8) ?ProcArgs {
+    if (block.len <= @sizeOf(c_int)) return null;
     var argc: c_int = undefined;
-    @memcpy(std.mem.asBytes(&argc), buf[0..@sizeOf(c_int)]);
+    @memcpy(std.mem.asBytes(&argc), block[0..@sizeOf(c_int)]);
     if (argc < 0) return null;
-
-    var at: usize = @sizeOf(c_int);
-    // The exec path, then the NUL padding that aligns what follows.
-    while (at < len and buf[at] != 0) at += 1;
-    while (at < len and buf[at] == 0) at += 1;
-    const first = at;
-    // argc argv strings, each NUL-terminated.
-    var left: c_int = argc;
-    while (left > 0 and at < len) : (left -= 1) {
-        while (at < len and buf[at] != 0) at += 1;
-        at += 1;
+    const strings = block[@sizeOf(c_int)..];
+    const path_len = std.mem.indexOfScalar(u8, strings, 0) orelse return null;
+    // NULs pad the path to a pointer boundary, and no further: one after that is an empty argv[0].
+    const argv_at = std.mem.alignForward(usize, path_len + 1, 8);
+    var at = argv_at;
+    var left = argc;
+    while (left > 0) : (left -= 1) {
+        if (at > strings.len) return null;
+        at = (std.mem.indexOfScalarPos(u8, strings, at, 0) orelse return null) + 1;
     }
-    if (left > 0) return null;
-    const end = @min(at, len);
-    return .{ .argv = buf[first..end], .environ = buf[end..len] };
+    if (at > strings.len) return null;
+    return .{ .argv = strings[argv_at..if (argc > 0) at - 1 else argv_at], .environ = strings[at..] };
+}
+
+test "splitProcArgs finds argv and the environment whatever the path's padding" {
+    const t = std.testing;
+    const argc3 = std.mem.toBytes(@as(c_int, 3));
+    // "/bin/x" is 6 bytes and gets 2 NULs, "/bin/xy" gets 1, "/bin/xyz" gets 8.
+    inline for (.{ "/bin/x\x00\x00", "/bin/xy\x00", "/bin/xyz" ++ "\x00\x00\x00\x00\x00\x00\x00\x00" }) |path| {
+        var plain = (argc3 ++ path ++ "x\x00a b\x00\x00HOME=/h\x00Z=1\x00").*;
+        const args = splitProcArgs(&plain).?;
+        try t.expectEqualStrings("x\x00a b\x00", args.argv);
+        try t.expectEqualStrings("/h", environBlockValue(args.environ, "HOME").?);
+        try t.expectEqualStrings("1", environBlockValue(args.environ, "Z").?);
+
+        // An empty argv[0] is an argument, not padding.
+        var unnamed = (argc3 ++ path ++ "\x00--job\x00y\x00HOME=/h\x00").*;
+        try t.expectEqualStrings("\x00--job\x00y", splitProcArgs(&unnamed).?.argv);
+
+        // An Apple binary's environment is withheld; its last argument ends the block.
+        var bare = (argc3 ++ path ++ "x\x00y\x00z\x00").*;
+        try t.expectEqualStrings("x\x00y\x00z", splitProcArgs(&bare).?.argv);
+        try t.expectEqual(@as(usize, 0), splitProcArgs(&bare).?.environ.len);
+
+        var cut = (argc3 ++ path ++ "x\x00y\x00").*;
+        try t.expect(splitProcArgs(&cut) == null);
+    }
+    var short = argc3;
+    try t.expect(splitProcArgs(&short) == null);
+    var headless = argc3 ++ "/bin/x".*;
+    try t.expect(splitProcArgs(&headless) == null);
 }
 
 /// Value of `key` in an environment block shaped like `environOfPid`'s answer.
@@ -973,18 +1052,35 @@ fn readFile(path: [*:0]const u8, buf: []u8, want: enum { whole, start }) ?[]u8 {
     return buf[0..used];
 }
 
-/// Whether `argvOfPid`, `exeOfPid` and `infoOfPid` can describe processes here. False on
-/// macOS: libproc and KERN_PROCARGS2 carry the same facts, but nothing has verified them on
-/// hardware, and an inventory built on unverified struct offsets would be confidently wrong.
-pub const can_inspect_processes = is_linux;
+/// Whether `argvOfPid`, `exeOfPid` and `infoOfPid` can describe processes here. On macOS the
+/// first two answer for the caller's own processes only (all of them for root), as
+/// `environOfPid` does.
+pub const can_inspect_processes = is_linux or is_macos;
 
-/// What Linux appends to a process's exe link once its file was replaced or removed on disk.
+/// What Linux appends to a process's exe link once its file was replaced or removed on disk,
+/// and `exeOfPid` appends on macOS.
 pub const deleted_exe_suffix = " (deleted)";
+
+/// macOS: a live process's argv (see `ProcArgs`), as much of it as fits `buf`; its whole length,
+/// or null when it cannot be read. The environment comes along, so a buffer sized for arguments
+/// is too small to read into.
+fn copyArgv(pid: c.pid_t, buf: []u8) ?usize {
+    const scratch: [*]u8 = @ptrCast(c.malloc(PROCARGS_MAX) orelse return null);
+    defer c.free(scratch);
+    const args = splitProcArgs(procArgsBlock(pid, scratch[0..PROCARGS_MAX]) orelse return null) orelse return null;
+    const n = @min(args.argv.len, buf.len);
+    @memcpy(buf[0..n], args.argv[0..n]);
+    return args.argv.len;
+}
 
 /// A live process's argv, NUL-separated without the final NUL; null when it cannot be read,
 /// does not fit `buf`, or belongs to a kernel thread.
 pub fn argvOfPid(pid: c.pid_t, buf: []u8) ?[]u8 {
     if (!can_inspect_processes or pid <= 0) return null;
+    if (is_macos) {
+        const len = copyArgv(pid, buf) orelse return null;
+        return if (len == 0 or len > buf.len) null else buf[0..len];
+    }
     const block = readProcBlock(pid, "cmdline", buf) orelse return null;
     return if (block[block.len - 1] == 0) block[0 .. block.len - 1] else block;
 }
@@ -997,11 +1093,11 @@ pub fn argvOfPid(pid: c.pid_t, buf: []u8) ?[]u8 {
 pub fn argvStartOfPid(pid: c.pid_t, buf: []u8) ?[]const u8 {
     if (pid <= 0) return null;
     if (is_macos) {
-        var block: [64 * 1024]u8 = undefined;
-        const argv = (procArgs2(pid, &block) orelse return null).argv;
-        const n = @min(argv.len, buf.len);
-        @memcpy(buf[0..n], argv[0..n]);
-        return buf[0..n];
+        const len = copyArgv(pid, buf) orelse return null;
+        if (len >= buf.len) return buf;
+        // Linux keeps the last argument's NUL.
+        buf[len] = 0;
+        return buf[0 .. len + 1];
     }
     var path_buf: [64:0]u8 = undefined;
     const path = std.fmt.bufPrintSentinel(&path_buf, "/proc/{d}/cmdline", .{pid}, 0) catch return null;
@@ -1012,6 +1108,19 @@ pub fn argvStartOfPid(pid: c.pid_t, buf: []u8) ?[]const u8 {
 /// cannot be read (another user's process, a kernel thread) or does not fit `buf`.
 pub fn exeOfPid(pid: c.pid_t, buf: []u8) ?[]const u8 {
     if (!can_inspect_processes or pid <= 0) return null;
+    if (is_macos) {
+        // The lowest mapping backed by a file is the program. `proc_pidpath` would name it too,
+        // but keeps answering the old path once another file took it over, and nothing once it
+        // is gone; the mapped file has no links left in either case.
+        var region: c.struct_proc_regionwithpathinfo = undefined;
+        const size: c_int = @sizeOf(c.struct_proc_regionwithpathinfo);
+        if (proc_pidinfo(pid, c.PROC_PIDREGIONPATHINFO, 0, &region, size) != size) return null;
+        const file = &region.prp_vip;
+        const path = std.mem.sliceTo(&file.vip_path, 0);
+        if (path.len == 0) return null;
+        const suffix = if (file.vip_vi.vi_stat.vst_nlink == 0) deleted_exe_suffix else "";
+        return std.fmt.bufPrint(buf, "{s}{s}", .{ path, suffix }) catch null;
+    }
     var path_buf: [64:0]u8 = undefined;
     const link = std.fmt.bufPrintSentinel(&path_buf, "/proc/{d}/exe", .{pid}, 0) catch return null;
     const n = c.readlink(link.ptr, buf.ptr, buf.len);
@@ -1021,8 +1130,8 @@ pub fn exeOfPid(pid: c.pid_t, buf: []u8) ?[]const u8 {
 
 pub const ProcessInfo = struct {
     ppid: c.pid_t,
-    /// Owner of /proc/<pid>: the effective uid, or root for a process that made itself
-    /// non-dumpable.
+    /// The effective uid; on Linux it is the owner of /proc/<pid>, so root for a process that
+    /// made itself non-dumpable.
     uid: c.uid_t,
     /// Milliseconds since the process started.
     age_ms: i64,
@@ -1031,6 +1140,18 @@ pub const ProcessInfo = struct {
 /// Parent, owner and age of a live process; null when it is gone or unreadable.
 pub fn infoOfPid(pid: c.pid_t) ?ProcessInfo {
     if (!can_inspect_processes or pid <= 0) return null;
+    if (is_macos) {
+        const info = kinfoOf(pid) orelse return null;
+        const started = info.kp_proc.p_un.__p_starttime;
+        var now: c.struct_timeval = undefined;
+        if (c.gettimeofday(&now, null) != 0) return null;
+        const age_us = @as(i64, now.tv_sec - started.tv_sec) * 1_000_000 + now.tv_usec - started.tv_usec;
+        return .{
+            .ppid = info.kp_eproc.e_ppid,
+            .uid = info.kp_eproc.e_ucred.cr_uid,
+            .age_ms = @max(0, @divTrunc(age_us, 1000)),
+        };
+    }
     var dir_buf: [64:0]u8 = undefined;
     const dir = std.fmt.bufPrintSentinel(&dir_buf, "/proc/{d}", .{pid}, 0) catch return null;
     var st: c.struct_stat = undefined;
@@ -1214,6 +1335,10 @@ test "argvOfPid, exeOfPid and infoOfPid describe this process" {
     var argv_buf: [65536]u8 = undefined;
     const argv = argvOfPid(self_pid, &argv_buf) orelse return error.TestUnexpectedResult;
     try std.testing.expect(argv.len > 0 and argv[argv.len - 1] != 0);
+    // Room for the arguments is enough: the environment never counts against the buffer.
+    const exact = try std.testing.allocator.alloc(u8, argv.len + 1);
+    defer std.testing.allocator.free(exact);
+    try std.testing.expectEqualStrings(argv, argvOfPid(self_pid, exact) orelse return error.TestUnexpectedResult);
 
     var exe_buf: [4096]u8 = undefined;
     var own_buf: [4096]u8 = undefined;
@@ -1326,6 +1451,23 @@ pub fn anonFileFd(size: usize) c_int {
     }
     if (fd < 0) return -1;
     if (size != 0 and c.ftruncate(fd, @intCast(size)) != 0) {
+        _ = c.close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/// Tests only: `anonFileFd` for one that plays an app whose memory is read,
+/// written and resized through the descriptor. A macOS shared-memory object
+/// can only be mapped, so there it is an unlinked file.
+pub fn testMemoryFd(size: usize) c_int {
+    if (is_linux) return anonFileFd(size);
+    var path = "/tmp/sketerm-mem-XXXXXX".*;
+    const fd = c.mkstemp(&path);
+    if (fd < 0) return -1;
+    _ = c.unlink(&path);
+    _ = c.fcntl(fd, c.F_SETFD, c.FD_CLOEXEC);
+    if (c.ftruncate(fd, @intCast(size)) != 0) {
         _ = c.close(fd);
         return -1;
     }
@@ -1662,6 +1804,12 @@ pub fn statvfs(path: [*:0]const u8) ?Statvfs {
     var st: c.struct_statvfs = undefined;
     if (c.statvfs(path, &st) != 0) return null;
     return .{ .bsize = st.f_bsize, .frsize = st.f_frsize, .blocks = st.f_blocks, .bfree = st.f_bfree, .bavail = st.f_bavail, .files = st.f_files, .ffree = st.f_ffree, .namemax = st.f_namemax };
+}
+
+/// An `st_dev` as the unsigned number the daemon keeps and sends. Darwin's
+/// is a signed 32-bit one, and negative for a virtual filesystem (`/dev`).
+pub fn devNumber(dev: c.dev_t) u64 {
+    return if (is_macos) @as(u32, @bitCast(dev)) else dev;
 }
 
 /// A stat result's modification time in seconds since the epoch.

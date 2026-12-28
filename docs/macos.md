@@ -1,12 +1,14 @@
 # macOS support
 
-Status: **verified on real hardware** (Apple Silicon, macOS 26.5.1,
-Homebrew GTK 4.22.4, Zig 0.16.0). The GUI builds and runs natively,
-`zig build test` passes (2828/2855, 27 skipped) and `test-core`
-(2317/2332, 15 skipped), `smoke-mux`, `smoke-fs`, `smoke-e2e` and
-`smoke-a11y` PASS, remote macOS app windows stream to a client, and
-mux interop with a Linux daemon works over both SSH and UDP.
-Remaining gaps are listed at the bottom.
+Status: **verified on real hardware** (Apple Silicon, macOS 26.5.2,
+Homebrew GTK 4.24.2, Zig 0.16.0). The GUI builds and runs natively,
+`zig build test` passes (4776/4914, 138 skipped) and `test-core` (3666/3763, 97 skipped),
+`test-skew`, `test-web`, `smoke-mux`, `smoke-broker`, `smoke-fs`,
+`smoke-udp`, `smoke-mcp`, `smoke-e2e`, `smoke-a11y` and `smoke-web` PASS
+on 2026-12-28, without the parts that need a Wayland display. Remote
+macOS app windows stream to a client, and mux interop with a Linux daemon
+works over both SSH and UDP (both last checked in August). Remaining gaps
+are listed at the bottom.
 
 > **Re-verified 2026-08-04** after ~450 commits of drift. Four compile
 > breaks and, more importantly, **five behavioural bugs that a build
@@ -21,6 +23,16 @@ Remaining gaps are listed at the bottom.
 > for weeks with nobody noticing, because the things that would have
 > caught them are themselves Linux-only. See
 > *Re-verification 2026-08-20* below.
+
+> **Re-verified 2026-12-23** after another ~1050 commits. Again half of it
+> no longer compiled, and again the real faults were behind that: attaching
+> to a session failed at random, a session could be lost for good when its
+> daemon was replaced, and the GUI found no browser. See
+> *Re-verification 2026-12-23* below.
+
+> **Carried over to the current tree 2026-12-28**, 573 commits further:
+> newer code repeated some of the same faults, and the rigs had not run
+> here since. See *Re-verification 2026-12-28* below.
 
 ## Verified on hardware (2026-06)
 
@@ -336,9 +348,6 @@ green on the settled tree (`test`, `test-core`, `smoke-mux`,
 
 ### Open items after the second wave
 
-- `zig build test-web` has never worked on macOS: the test binary
-  links the CEF framework but nothing stages it alongside
-  `.zig-cache/o/<hash>/test`. Fix in `build.zig` (stage or rpath).
 - Headless-Mac browser use (SSH, no WindowServer) is unverified;
   everything so far ran inside a logged-in Aqua session.
 - CEF GPU parity needs an IOSurface frame family — a new wire
@@ -359,6 +368,181 @@ green on the settled tree (`test`, `test-core`, `smoke-mux`,
   clipping long text, VoiceOver for editor+browser — all still open
   from the lists above.
 
+## Re-verification 2026-12-23
+
+MacBook Air M2, macOS 26.5.2, GTK 4.24.2, Zig 0.16.0 and 0.17.1, about a
+thousand commits after the last look. The GUI, `test-core` and
+`smoke-mux` had stopped compiling: Darwin's `SIG_IGN`, `SIG_DFL` and
+`S_ISLNK` do not translate, and a `return` the compiler could decide per
+OS gave `openViewFull` another error set here. Behind the build errors
+were these.
+
+### A socket in transit dies (the unexplained "Disconnected")
+
+A socket sent through `SCM_RIGHTS` whose sender has closed its own copy
+is shut down if ANY `AF_UNIX` socket on the machine, in any process, is
+closed before the receiver reads the message. It arrives, and reads EOF.
+Darwin's collector for descriptors in transit marks only what other
+descriptors in transit can reach. Measured: 200 of 200 handovers dead
+with one unrelated close in between, 0 of 200 when the sender keeps its
+copy. Unix and TCP sockets alike; never pipes, files or shared memory.
+
+The broker hands every client to its session's worker this way, so an
+attach failed whenever anything closed a socket in that window: 6 of 8
+`smoke-mux` runs, each time somewhere else. The sender now keeps its
+copy until the receiver has the socket (`platform.sockets_die_in_transit`;
+docs/lifecycle.md, *Sockets in transit*).
+
+### A closed peer is reported once (sessions no broker could adopt)
+
+On a datagram pair, which is what the control channel is here, the
+ECONNRESET of a closed peer goes to one call. If that call is a send,
+`poll` never mentions the socket again. A session worker that pushed its
+title or activity in the instant its broker went away therefore kept
+believing in it and refused every later one: the session ran on, listed
+nowhere, after an upgrade or a crash of the daemon. A broker could miss
+the exit of an adopted worker the same way. Whoever polls a control
+channel now also asks `platform.controlPeerGone` (getpeername, which
+keeps answering).
+
+`zig build test-skew` found it, and its old builds still have it, along
+with the race above: see "On macOS" in `src/smoke_skew.zig` for what the
+rig puts up with there. An upgrade FROM such a build can lose a session
+once more.
+
+### Processes can be inspected
+
+`platform.can_inspect_processes` holds here now: argv from
+`KERN_PROCARGS2`, the program from `PROC_PIDREGIONPATHINFO`, parent,
+owner and start time from `kinfo_proc`, compared with every process of a
+running system. So `sketerm doctor` lists processes, a client prompts an
+orphaned daemon instead of starting a second one, the Claude Code
+channel arms, and a restored file job no longer takes whatever process
+got its old pid for its helper (cancelling the job would have killed
+that process). What to know before touching it:
+
+- `KERN_PROCARGS2` accepts a buffer that is too small, reports success,
+  and fills it with the wrong end of the block. The block holds the
+  environment too, so a buffer sized for argv always is.
+- NULs pad the exec path to 8 bytes; one more is an empty `argv[0]`.
+- `proc_pidpath` keeps answering the old path once another file took it
+  over. The mapped file's link count, 0 by then, is what tells.
+- `<libproc.h>` pulls in Mach headers that do not translate;
+  `<sys/proc_info.h>` has the structs and does.
+
+### Smaller differences, each of which broke something
+
+- `poll` reports a hangup only to a caller that asks for something: with
+  `events = 0` a live file query outlived its daemon. Ask for `POLLHUP`.
+- Control messages are padded to 4 bytes, and a `msg_controllen` that
+  counts more is refused: two descriptors in one message never arrived.
+- A Unix stream starts with 8 KiB of buffer against Linux's 208
+  (`platform.roomyStream`). A test that writes a snapshot before anybody
+  reads it hangs, and an observer of the browser got less than one full
+  frame a second: the helper wrote 8 KiB per turn of the engine.
+- `st_dev` is a signed number and negative for `/dev`, so listing `/`
+  ended a checked build's daemon (`platform.devNumber`).
+- Shared memory can be mapped, not read, written or resized through its
+  descriptor (`platform.testMemoryFd`).
+- In line mode a tty swallows a long line nobody finishes; a write still
+  succeeds after the peer's `shutdown`, not after its `close`; a full
+  listen backlog refuses at once; `Qq` and `qq` are one file.
+
+### The browser, from the GUI
+
+`smoke-web` had stopped compiling here (`st_mtim`, `SOCK_CLOEXEC`). Once
+it ran again:
+
+- The GUI and the daemon looked for the loose `sketerm-webengine`, which
+  cannot run on a Mac. `web/findbin.zig` now takes the bundle: from
+  `../lib/sketerm/` beside an installed GUI, from `zig-out/` in a
+  checkout.
+- CEF resolves the links in its root cache path and not in a context's
+  own. Behind a link (`/tmp` is one) a named profile counted as outside
+  the root and was kept in memory: no cookie survived the helper. The
+  helper resolves the path first now, on every platform; whether CEF
+  does the same on Linux was not looked at.
+- CEF stamps every key it injects 0, so a page reads one `timeStamp` for
+  all typing. `smoke-web` times key events on arrival instead.
+- `zig build test-web` runs here for the first time: `build.zig` tells dyld
+  where the framework is, which a test binary outside a bundle cannot know.
+  Its tests asked `mincore` whether memory was unmapped, and Darwin's says
+  yes, it is there, for memory that is gone. `msync` answers `ENOMEM`.
+
+## Re-verification 2026-12-28
+
+The December work above was written on an older tree. On this one the GUI
+did not build, two unit tests of the daemon hung and three failed, and
+newer code had met the same system from other sides.
+
+### What newer code repeated
+
+- **A socket in transit**, for stream channels: `daemon_stream.answer()`
+  closed its copy at once. It sends one end of a pipe along now and keeps
+  the copy until that end is gone, for 30 s at most.
+- **`poll` with `events = 0`** in `publicdial.hung_up`, the check that ends
+  a connection whose browser left. Darwin's `poll` also misses a hang-up
+  that comes while it waits behind unread bytes, so the helper's proxy asks
+  again every 500 ms while it watches without reading.
+- **Device numbers** (`st_dev`, `st_rdev`) cast to unsigned: moving a tree,
+  copying, the DRM scan.
+- **A path compared as text.** The runtime directory is behind a link here
+  (`$TMPDIR`), so the MCP server took the daemon's browser engine for
+  somebody else's and started a second one on the same profile.
+  `sockpath.sameSocket` compares what a path names.
+
+### New ones
+
+- Darwin reports a signal sent with `kill` like a fault, and ignores
+  `SA_RESETHAND` for SIGILL and SIGTRAP: a crashed worker wrote its record
+  for ever. The crash logger restores the default action first and raises
+  the signal again.
+- A stream dialer did not notice that its daemon had crashed, and stayed.
+- GIO's kqueue monitor of a FOLDER says nothing of a file rewritten in
+  place. A remote file edited in another program was therefore not sent
+  back after such a save. The file itself is watched here (`armWatch`).
+- `/usr/bin/rsync` is Apple's openrsync, which has no `-s`. `file_sync`
+  asks for that option and takes tar where it is refused, on either end.
+- `mkdir` drops the sticky bit; `chmod` after it does not.
+
+### The browser
+
+- CEF makes an NSEvent of an injected key and reads the key back from it,
+  so it needs a Mac key code and a character. With evdev codes a page saw
+  no Shift, and Tab carried the code of the 5 key.
+- Chromium runs hidden pages at background priority here: on a busy Mac an
+  extension's background page stopped answering. The helper does not mark
+  it hidden.
+- A profile database that cannot be opened raised a modal alert on the
+  desktop. The helper runs with `--noerrdialogs` and goes on without it.
+
+### Known gaps of this round
+
+- **A helper can take minutes to exit on an overloaded Mac**: 0.2 s when
+  it is quiet, over 120 s at a load average of 140, asleep in
+  `cef_shutdown`. Not explained. At a load of 190, helpers with and
+  without this round's changes both left within seconds, 3 of 3 each.
+- An attach that meets a daemon in the moment it hands over to a new one
+  can be cut off, as can the second of two clients that wait more than
+  10 s for a stuck worker. The session is not affected.
+- `agentwait` can lose a peer's line that arrives in the instant its wait
+  runs out: Darwin's `shutdown` throws unread bytes away.
+- `é` typed through MCP reports `code` as `KeyA`, and a second Mac driving
+  this one's browser gets the US key's `code` on another layout: the helper
+  goes by the character for every client on another machine.
+- An extension's background page got no answer from `127.0.0.1`; without
+  Chromium's Local Network Access check it did. Not looked into.
+- **A browser view capped at 60 fps can run at 30 for a while.** The cap is
+  the engine's shortest time between two frames, and on a 60 Hz screen that
+  is the refresh interval itself, so jitter decides whether a frame counts
+  as too early. Measured with one CSS animation: 30 to 60 fps at a cap of
+  60, 16 of 16 times 60 at a cap of 120. The GUI caps a view at the
+  screen's refresh rate, so its pages can show it too; asking for more than
+  that here is the likely fix. `smoke-mcp` accepts the half rate on macOS.
+  Before the larger socket buffers the same stream never passed 38.
+- `smoke-mux` step 41b (federation) failed once in six runs: "an item was
+  handed out twice". Probably a late expiry notice from step 27a.
+
 ## Building on a Mac (verified recipe)
 
 ```bash
@@ -373,9 +557,13 @@ brew install zig pkgconf gtk4 libadwaita adwaita-icon-theme \
 #   tesseract  OCR
 brew install opus jpeg-xl tesseract
 
+# Optional, but BEFORE building: video tiles for forwarded apps, decided by
+# whether pkg-config finds the headers (docs/app-video.md).
+brew install ffmpeg x264 svt-av1
+
 zig build            # GUI → zig-out/bin/sketerm
 zig build mux        # session daemon
-zig build test       # 1299/1319 (20 skipped)
+zig build test       # GUI + daemon unit tests
 zig build test-core  # GTK-free subset
 zig build smoke-mux  # daemon end-to-end
 zig build smoke-fs   # file service end-to-end
@@ -397,9 +585,13 @@ the Wayland input-method assertion). Those are Linux-only coverage.
 ```
 ```
 
-brew's zig 0.16.0 matches the pinned toolchain; `/opt/homebrew/bin`
-must be on PATH (pkg-config lives there). No PKG_CONFIG_PATH fiddling
-was needed — pkgconf's defaults cover the brew prefix.
+brew's `zig` is 0.17 by now, and `zig@0.16` installs beside it without a
+link in `/opt/homebrew/bin` (its own is `/opt/homebrew/opt/zig@0.16/bin`).
+Either builds everything here. 0.17 needs
+`export PKG_CONFIG_PATH=$PWD/vendor/pkgconfig` for the GUI steps and says
+so; `zig build test-skew` builds old commits, which only 0.16 can
+(`SKETERM_SKEW_ZIG=/opt/homebrew/opt/zig@0.16/bin/zig` when 0.17 is the
+one on PATH). `/opt/homebrew/bin` must be on PATH (pkg-config lives there).
 
 ## Known noise / open items
 
@@ -417,15 +609,15 @@ was needed — pkgconf's defaults cover the brew prefix.
   networks).
 - `udp:localhost` v4/v6 resolution bug still applies — use a real IP
   or hostname.
-- **`smoke-e2e` flake — LARGELY SUPERSEDED, read this first.** The
-  orphan half of what follows is fixed (see *Re-verification 2026-08-20*:
-  the sweeps were Linux-gated, and the rig had not compiled here since
-  `fd40d7f`). Every measurement below was taken on a rig that no longer
-  exists in that form, **including the 4-in-10 figure** — treat the
-  numbers as history, not as a baseline. What is NOT yet disproven is
-  whether the browser-split disconnect can still occur once the orphans
-  are gone; 4/4 green runs is encouraging and is not a cure. The
-  original entry, kept for its ruled-out list:
+- **`smoke-e2e` flake: very likely explained on 2026-12-23** (*A socket
+  in transit dies*, above). Any `AF_UNIX` socket closed at the wrong
+  moment cut a client off on its way to the session, which reads exactly
+  like this `Disconnected`; it was never caught in the act here, and 11
+  runs in a row on a busy machine all passed. The rest is history, kept
+  for its ruled-out list and measured on a rig that no longer exists in
+  that form. Its orphan half was fixed earlier
+  (*Re-verification 2026-08-20*: the sweeps were Linux-gated, and the rig
+  had not compiled here since `fd40d7f`).
   It fails part
   of the time at the browser-split stage with
   `{"ok":false,"error":"internal error: Disconnected"}`: the GUI's mux
@@ -485,9 +677,9 @@ was needed — pkgconf's defaults cover the brew prefix.
   `baseLayoutCodepoint` the macOS keycode space is the real fix.
 - **The browser works on macOS** (second wave above: `smoke-web` green
   with the CEF macOS framework bundle, the variant helper bundles and
-  `--use-mock-keychain`; `docs/cef-macos.md`). Still open there:
-  `zig build test-web` staging, headless (SSH, no WindowServer) use,
-  and GPU frame parity (an IOSurface frame family).
+  `--use-mock-keychain`; `docs/cef-macos.md`), in the GUI too since
+  2026-12-23. Still open there: headless (SSH, no WindowServer) use, and
+  GPU frame parity (an IOSurface frame family).
 - **`watch_limit` reaches the wire and the daemon log, but no UI.**
   `fsdrive.Listing` and the file browser's `WireReply` have no such
   field; clients parse with `ignore_unknown_fields = true`, so nothing

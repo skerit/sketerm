@@ -9,6 +9,7 @@ const std = @import("std");
 const c = @import("../c.zig").c;
 const cast = @import("../util/cast.zig");
 const clock = @import("../util/clock.zig");
+const platform = @import("../util/platform.zig");
 const Config = @import("../config.zig").Config;
 const debounce = @import("debounce.zig");
 const input = @import("input.zig");
@@ -229,9 +230,10 @@ test "own settings: a key follows the config" {
     var rig: Rig = undefined;
     try rig.start();
     defer rig.stop();
-    try t.expectEqual(input.Action.prefs_open, rig.own.action(c.GDK_KEY_comma, c.GDK_CONTROL_MASK).?);
+    const main_mod = if (platform.is_macos) c.GDK_META_MASK else c.GDK_CONTROL_MASK;
+    try t.expectEqual(input.Action.prefs_open, rig.own.action(c.GDK_KEY_comma, main_mod) orelse return error.NoAction);
 
     rig.own.adopt(try Config.loadFromBytes(t.allocator, "keybind.prefs_open = <Control><Alt>p\n"));
-    try t.expect(rig.own.action(c.GDK_KEY_comma, c.GDK_CONTROL_MASK) == null);
+    try t.expect(rig.own.action(c.GDK_KEY_comma, main_mod) == null);
     try t.expectEqual(input.Action.prefs_open, rig.own.action(c.GDK_KEY_p, c.GDK_CONTROL_MASK | c.GDK_ALT_MASK).?);
 }

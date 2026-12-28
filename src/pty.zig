@@ -604,6 +604,21 @@ pub const Pty = struct {
     }
 };
 
+/// Collect the child's output in `out` until it holds `needle` or about ten
+/// seconds pass; returns the length collected.
+fn testReadUntil(pty: *Pty, out: []u8, needle: []const u8) usize {
+    var len: usize = 0;
+    var tries: u32 = 0;
+    while (tries < 200 and std.mem.indexOf(u8, out[0..len], needle) == null) : (tries += 1) {
+        var pfd = c.struct_pollfd{ .fd = pty.master_fd, .events = c.POLLIN, .revents = 0 };
+        if (c.poll(&pfd, 1, 50) <= 0) continue;
+        const n = c.read(pty.master_fd, out[len..].ptr, out.len - len);
+        if (n <= 0) break;
+        len += @intCast(n);
+    }
+    return len;
+}
+
 test "writeAll: input past a sleeping child is queued, never spun on or lost" {
     const clock = @import("util/clock.zig");
     var pty = try Pty.spawn(.{
@@ -614,15 +629,7 @@ test "writeAll: input past a sleeping child is queued, never spun on or lost" {
     defer _ = pty.closeAndReap();
 
     var out: [512]u8 = undefined;
-    var len: usize = 0;
-    var tries: u32 = 0;
-    while (tries < 200 and std.mem.indexOf(u8, out[0..len], "READY") == null) : (tries += 1) {
-        var pfd = c.struct_pollfd{ .fd = pty.master_fd, .events = c.POLLIN, .revents = 0 };
-        if (c.poll(&pfd, 1, 50) <= 0) continue;
-        const n = c.read(pty.master_fd, out[len..].ptr, out.len - len);
-        if (n <= 0) break;
-        len += @intCast(n);
-    }
+    var len = testReadUntil(&pty, &out, "READY");
     try std.testing.expect(std.mem.indexOf(u8, out[0..len], "READY") != null);
 
     // 256 KiB of 64-byte lines: far past the kernel's ~68 KiB, under the cap.
@@ -650,7 +657,7 @@ test "writeAll: input past a sleeping child is queued, never spun on or lost" {
 
     // Owner loop: POLLOUT drains, POLLIN collects md5sum's verdict.
     len = 0;
-    tries = 0;
+    var tries: u32 = 0;
     while (tries < 400 and std.mem.indexOf(u8, out[0..len], hex) == null) : (tries += 1) {
         var ev: c_short = c.POLLIN;
         if (pty.queuedBytes() > 0) ev |= c.POLLOUT;
@@ -674,9 +681,13 @@ test "writeAll: input past a sleeping child is queued, never spun on or lost" {
 }
 
 test "writeAll: refusal past WRITE_QUEUE_CAP is bounded and reported once per episode" {
-    // A child that never reads: everything queues, and the cap holds.
-    var pty = try Pty.spawn(.{ .argv = &.{ "/bin/sh", "-c", "stty -echo; sleep 30" } });
+    // A child that never reads: everything queues, and the cap holds. Raw,
+    // because Darwin's line mode swallows a line nobody finishes.
+    var pty = try Pty.spawn(.{ .argv = &.{ "/bin/sh", "-c", "stty raw -echo; echo READY; sleep 30" } });
     defer _ = pty.closeAndReap();
+    var out: [64]u8 = undefined;
+    const len = testReadUntil(&pty, &out, "READY");
+    try std.testing.expect(std.mem.indexOf(u8, out[0..len], "READY") != null);
     const chunk = try std.testing.allocator.alloc(u8, 256 * 1024);
     defer std.testing.allocator.free(chunk);
     @memset(chunk, 'x');
@@ -701,10 +712,14 @@ test "spawn: Ctrl+C ends a program also when the daemon was started by a script 
     defer std.posix.sigaction(.INT, &before, null);
     var pty = try Pty.spawn(.{ .argv = &.{ "/bin/sh", "-c", "exec sleep 30" } });
     defer _ = pty.closeAndReap();
-    const status = for (0..1000) |_| {
+    const status = for (0..1000) |i| {
         // One that comes before the terminal is the child's reaches nobody.
-        _ = pty.writeAll("\x03");
+        if (i % 10 == 0) _ = pty.writeAll("\x03");
         _ = c.usleep(10_000);
+        // On macOS a program stays in its exit until its last output is
+        // read, here the echoed ^C.
+        var echoed: [64]u8 = undefined;
+        _ = c.read(pty.master_fd, &echoed, echoed.len);
         if (pty.reap()) |status| break status;
     } else return error.StillRunning;
     try std.testing.expectEqual(@as(i32, -c.SIGINT), status);

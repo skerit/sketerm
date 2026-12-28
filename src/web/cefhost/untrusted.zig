@@ -192,6 +192,8 @@ test "untrusted raw request restrictions refuse workers without blocking documen
 }
 
 test "untrusted context handler is opt-in and disables fallback for browserless requests" {
+    // Its C half is Linux-only; elsewhere `--untrusted` refuses to start.
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     const previous = enabled;
     defer enabled = previous;
     enabled = false;

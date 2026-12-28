@@ -746,7 +746,8 @@ test "the hook prints the turn's slow mail from its server's end line, and nothi
     }
     // The answer stood there when the deadline passed (a busy machine): the
     // server takes it for handed over, so it is read. One it writes after
-    // that is refused, so the server keeps its mail.
+    // that is refused, so the server keeps its mail (`readEndContent` says
+    // why not on Darwin).
     {
         var pair: [2]c_int = undefined;
         try t.expectEqual(@as(c_int, 0), platform.socketpairCloexec(&pair));
@@ -755,7 +756,7 @@ test "the hook prints the turn's slow mail from its server's end line, and nothi
         try t.expect(fdio.writeAll(pair[1], end_with));
         try t.expectEqualStrings("Peer mail that waited\n\nhi", agentwait.readEndContent(a, pair[0], clock.nowMs() - 1) orelse return error.TestUnexpectedResult);
         try t.expect(agentwait.readEndContent(a, pair[0], clock.nowMs() - 1) == null);
-        try t.expect(c.send(pair[1], end_with.ptr, end_with.len, c.MSG_NOSIGNAL | c.MSG_DONTWAIT) < 0);
+        if (platform.is_linux) try t.expect(c.send(pair[1], end_with.ptr, end_with.len, c.MSG_NOSIGNAL | c.MSG_DONTWAIT) < 0);
     }
     // No server listening there: nothing.
     try t.expect(agentwait.askPresence(a, "/nonexistent/sketerm-test/agents.sock", "{\"kind\":\"presence\"}\n", clock.nowMs() + 50) == null);

@@ -657,6 +657,7 @@ test "a read of many small frames is served in order without losing a split fram
     var fds: [2]c_int = undefined;
     try t.expect(c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &fds) == 0);
     defer _ = c.close(fds[1]);
+    platform.roomyStream(fds[1]); // the writes below block, and nobody else reads
     try t.expect(c.fcntl(fds[0], c.F_SETFL, @as(c_int, c.O_NONBLOCK)) == 0);
     const d = try testdaemon.bare(.broker);
     defer d.deinit();

@@ -25,7 +25,9 @@
 //! i.e. everything the adopting broker did not see at fork time. From
 //! there it is an ordinary worker: `'M'` pushes resume, `'A'`/`'K'`/`'R'`
 //! work. A worker with a live broker refuses by closing the offered fd,
-//! which the offering broker reads as control EOF and forgets.
+//! which the offering broker reads as control EOF and forgets (on Darwin
+//! it holds the offered end itself until the worker hangs up the stream,
+//! see `platform.sockets_die_in_transit`).
 //!
 //! Version skew. The control opcodes and the `'A'` handoff encoding are
 //! append-only, `'D'` is parsed with unknown fields ignored, and the
@@ -114,7 +116,7 @@ pub fn workerListen(self: *Daemon, origin_id: []const u8) void {
     _ = c.fcntl(fd, c.F_SETFL, fl | c.O_NONBLOCK);
     var st: c.struct_stat = undefined;
     if (c.lstat(path.ptr, &st) == 0) {
-        self.adopt_dev = @intCast(st.st_dev);
+        self.adopt_dev = platform.devNumber(st.st_dev);
         self.adopt_ino = @intCast(st.st_ino);
     }
     self.adopt_path = self.allocator.dupe(u8, path) catch {
@@ -185,12 +187,13 @@ pub fn workerOnAdopt(self: *Daemon) void {
     var rounds: usize = 0;
     while (self.control_fd >= 0 and self.running and rounds < 16) : (rounds += 1) {
         var cp = c.struct_pollfd{ .fd = self.control_fd, .events = c.POLLIN, .revents = 0 };
-        if (c.poll(&cp, 1, 0) <= 0 or cp.revents & (c.POLLIN | c.POLLHUP | c.POLLERR) == 0) break;
+        _ = c.poll(&cp, 1, 0);
+        if (cp.revents & (c.POLLIN | c.POLLHUP | c.POLLERR) == 0 and !platform.controlPeerGone(self.control_fd)) break;
         daemon_control.workerOnControl(self);
     }
-    if (self.control_fd >= 0 or !self.running or self.sessions.items.len == 0) {
-        // A live broker already holds us (or we are on our way out):
-        // closing the offered end is the refusal.
+    if (self.control_fd >= 0 or !self.running or self.sessions.items.len == 0 or deadOnArrival(passed)) {
+        // A live broker already holds us (or we are on our way out, or
+        // the offer is no use): closing the offered end is the refusal.
         _ = c.close(passed);
         return;
     }
@@ -206,6 +209,16 @@ pub fn workerOnAdopt(self: *Daemon) void {
     // A full metadata push follows on the next tick.
     self.wpush = .{};
     log.info("worker pid={d}: adopted by a restarted broker (offer v{d})", .{ c.getpid(), if (n >= 2) buf[1] else 0 });
+}
+
+/// Whether an offered channel cannot be read: its broker is gone, or it died
+/// on the way (`platform.sockets_die_in_transit`, from a broker that kept no
+/// copy). A record would still get out over it, and leave that broker with
+/// a worker that then hangs up.
+fn deadOnArrival(fd: c_int) bool {
+    var byte: [1]u8 = undefined;
+    const n = c.recv(fd, &byte, 1, c.MSG_PEEK | c.MSG_DONTWAIT);
+    return n == 0 or (n < 0 and std.posix.errno(-1) != .AGAIN);
 }
 
 fn sendAdoptRecord(self: *Daemon) bool {
@@ -265,12 +278,19 @@ pub fn brokerAdoptAtStartup(self: *Daemon) void {
             fds[n] = .{ .fd = w.control_fd, .events = c.POLLIN, .revents = 0 };
             owners[n] = w;
             n += 1;
+            // While we hold the offered end, a refusal shows up here only.
+            if (w.in_transit.items.len == 0 or n == fds.len) continue;
+            fds[n] = .{ .fd = w.in_transit.items[0].doorbell, .events = c.POLLIN, .revents = 0 };
+            owners[n] = w;
+            n += 1;
         }
         if (n == 0) break;
         const left: c_int = @intCast(@max(deadline - nowMs(), 1));
         if (c.poll(&fds, @intCast(n), left) <= 0) continue;
         for (fds[0..n], owners[0..n]) |pfd, w| {
-            if (pfd.revents & c.POLLIN != 0) {
+            if (pfd.fd != w.control_fd) {
+                w.settleInTransit(nowMs());
+            } else if (pfd.revents & c.POLLIN != 0) {
                 daemon_control.brokerOnWorkerControl(self, w);
             } else if (pfd.revents & (c.POLLHUP | c.POLLERR) != 0) {
                 w.dead = true;
@@ -317,10 +337,9 @@ fn offer(self: *Daemon, origin: []const u8) void {
     }
     var sp: [2]c_int = undefined;
     if (platform.controlSocketpair(&sp, daemon_control.WORKER_META_BUF) != 0) return;
+    defer _ = c.close(sp[1]);
     const msg = [_]u8{ 'B', OFFER_VERSION };
-    const sent = daemon_control.controlSend(fd, &msg, sp[1]);
-    _ = c.close(sp[1]);
-    if (!sent) {
+    if (!daemon_control.controlSend(fd, &msg, sp[1])) {
         _ = c.close(sp[0]);
         return;
     }
@@ -329,6 +348,7 @@ fn offer(self: *Daemon, origin: []const u8) void {
         _ = c.close(sp[0]);
         return;
     };
+    w.holdInTransit(sp[1], fd);
     self.workers.append(self.allocator, w) catch w.deinit();
 }
 
@@ -366,6 +386,7 @@ fn removeIfStale(path: [:0]const u8) void {
 /// the offer when the answer is unusable (the worker keeps running).
 pub fn brokerOnAdoptRecord(self: *Daemon, w: *Worker, payload: []const u8) void {
     if (!w.adopting) return;
+    w.landed(); // the answer came over the offered channel
     var parsed = std.json.parseFromSlice(WorkerAdopt, self.allocator, payload, .{
         .ignore_unknown_fields = true,
         .allocate = .alloc_always,
@@ -522,6 +543,7 @@ test "a broker adopts an orphaned worker over a fresh control channel" {
     try t.expectEqual(@as(usize, 1), broker.workers.items.len);
     try t.expect(broker.workers.items[0].adopting);
     workerOnAdopt(worker);
+    broker.workers.items[0].settleInTransit(nowMs());
     var buf: [256]u8 = undefined;
     var passed: c_int = -1;
     try t.expect(daemon_control.controlRecv(broker.workers.items[0].control_fd, &buf, &passed) <= 0);
@@ -561,6 +583,72 @@ test "what a session was started with, and when, survives a change of broker" {
     try t.expect(!w.dead and !w.adopting);
     try t.expectEqual(@as(usize, 0), w.argv.len);
     try t.expectEqual(@as(i64, 0), w.started_ms);
+}
+
+test "a push that meets the closed broker does not keep the worker from the next one" {
+    const dir = pathz.TempDir.make("adopt") orelse return error.SkipZigTest;
+    defer dir.remove();
+    var sock_buf: [128]u8 = undefined;
+    const sock = try std.fmt.bufPrint(&sock_buf, "{s}/mux.sock", .{dir.path()});
+    const worker = try daemon_control.initWorker(t.allocator, -1, "", sock);
+    defer worker.deinit();
+    const s = try testdaemon.spawn(worker, .{ .name = "kept", .argv = &.{"/bin/cat"}, .local = true });
+    workerListen(worker, &s.origin_id);
+    try t.expect(worker.adopt_fd >= 0);
+    // After the fork: a session's child holds what it inherits until it
+    // has exec'd, and the old broker would not be gone until then.
+    var old_pair: [2]c_int = undefined;
+    try t.expectEqual(@as(c_int, 0), platform.controlSocketpair(&old_pair, daemon_control.WORKER_META_BUF));
+    worker.control_fd = old_pair[1];
+    try t.expect(!platform.controlPeerGone(old_pair[1]));
+
+    // The old broker renames the session and dies; the worker, which has
+    // read neither, tells it something first.
+    try t.expect(daemon_control.controlSend(old_pair[0], "Rkept2", -1));
+    _ = c.close(old_pair[0]);
+    daemon_control.maybePushMeta(worker);
+    try worker.tick(0);
+    try t.expectEqualStrings("kept2", s.name);
+    try worker.tick(0);
+    try t.expectEqual(@as(c_int, -1), worker.control_fd);
+    try t.expect(worker.running);
+
+    // An offer that cannot be read is refused without a word.
+    {
+        var sp: [2]c_int = undefined;
+        try t.expectEqual(@as(c_int, 0), platform.controlSocketpair(&sp, daemon_control.WORKER_META_BUF));
+        defer _ = c.close(sp[0]);
+        try t.expect(!deadOnArrival(sp[1]));
+        _ = c.shutdown(sp[1], c.SHUT_RD);
+        var knock = try @import("client.zig").Conn.connect(t.allocator, worker.adopt_path.?);
+        defer knock.deinit();
+        try t.expect(daemon_control.controlSend(knock.fd, &.{ 'B', OFFER_VERSION }, sp[1]));
+        try worker.tick(0);
+        _ = c.close(sp[1]);
+        try t.expectEqual(@as(c_int, -1), worker.control_fd);
+        var buf: [64]u8 = undefined;
+        var passed: c_int = -1;
+        try t.expect(daemon_control.controlRecv(sp[0], &buf, &passed) <= 0);
+    }
+
+    // The next broker gets it, and notices in turn when it is gone.
+    const broker = try testdaemon.bare(.broker);
+    defer broker.deinit();
+    broker.sock_path = try t.allocator.dupe(u8, sock);
+    brokerScan(broker);
+    try worker.tick(0);
+    const w = broker.workers.items[0];
+    daemon_control.brokerOnWorkerControl(broker, w);
+    try t.expect(w.ready);
+    try t.expectEqualStrings("kept2", w.name);
+    _ = c.close(worker.control_fd);
+    worker.control_fd = -1;
+    _ = daemon_control.controlSend(w.control_fd, "Rkept3", -1);
+    for (0..8) |_| {
+        if (broker.workers.items.len == 0) break;
+        try broker.tick(0);
+    }
+    try t.expectEqual(@as(usize, 0), broker.workers.items.len);
 }
 
 test "a handover refuses while a worker could not be adopted" {

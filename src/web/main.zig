@@ -334,12 +334,21 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             return 2;
         };
 
-        const cache = cache_dir orelse defaultCacheDir(gpa) orelse {
+        const given = cache_dir orelse defaultCacheDir(gpa) orelse {
             std.debug.print("sketerm-web: no --cache-dir and no HOME\n", .{});
             return 2;
         };
-        defer if (cache_dir == null) gpa.free(cache);
-        mkdirAll(cache);
+        defer if (cache_dir == null) gpa.free(given);
+        mkdirAll(given);
+        // CEF resolves the links in the root cache path and not in a
+        // context's own, so behind one (macOS: `/tmp`) a named profile
+        // counted as outside the root and was kept in memory only.
+        var given_z: [4096]u8 = undefined;
+        var real_buf: [4096]u8 = undefined;
+        const cache: []const u8 = blk: {
+            const z = pathz.pathZ(&given_z, given) catch break :blk given;
+            break :blk std.mem.span(c.realpath(z, &real_buf) orelse break :blk given);
+        };
         const log_path = std.fmt.allocPrint(gpa, "{s}/cef.log", .{cache}) catch return 1;
         defer gpa.free(log_path);
 
@@ -568,12 +577,16 @@ fn buildCefArgv(argv: []const [*:0]const u8, features: [2][:0]u8, proxy: []const
         // persist, keyed by a mock secret instead of a keychain item.
         // Revisit only alongside a stable signing identity AND a
         // measured, bounded real-keychain path.
-        var have = false;
-        for (buf[0..n]) |a| {
-            if (std.mem.eql(u8, std.mem.span(@as([*:0]const u8, @ptrCast(a))), "--use-mock-keychain")) have = true;
-        }
-        if (!have and n < buf.len) {
-            buf[n] = @ptrCast(@constCast("--use-mock-keychain"));
+        //
+        // And a profile database that cannot be opened ("Web Data") is a
+        // modal alert on the desktop, which stops this thread until
+        // somebody answers it. Told not to, Chromium goes on without it.
+        for ([_][:0]const u8{ "--use-mock-keychain", "--noerrdialogs" }) |switch_arg| {
+            const have = for (buf[0..n]) |a| {
+                if (std.mem.eql(u8, std.mem.span(@as([*:0]const u8, @ptrCast(a))), switch_arg)) break true;
+            } else false;
+            if (have or n == buf.len) continue;
+            buf[n] = @constCast(switch_arg.ptr);
             n += 1;
         }
         return buf[0..n];

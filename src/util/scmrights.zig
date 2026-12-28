@@ -4,14 +4,18 @@
 //! On 64-bit glibc and musl the cmsghdr is 16 bytes and
 //! CMSG_ALIGN(sizeof cmsghdr) == sizeof cmsghdr, so the descriptors
 //! follow the header directly and each message is padded to a multiple
-//! of `usize`. libc only; usable from the daemon and the browser helper
-//! alike.
+//! of `usize`. Darwin's is 12 bytes and padded to 4, and its sendmsg
+//! refuses a `msg_controllen` that counts more padding than that. libc
+//! only; usable from the daemon and the browser helper alike.
 
 const std = @import("std");
 const c = @import("cbindings");
 const platform = @import("platform.zig");
 
 const hdr_size: usize = @sizeOf(c.struct_cmsghdr);
+
+/// What CMSG_ALIGN rounds up to.
+const alignment: usize = if (platform.is_macos) @sizeOf(u32) else @sizeOf(usize);
 
 /// Linux marks received descriptors close-on-exec inside recvmsg; elsewhere (Darwin lacks the flag) `collect` falls back to fcntl, race-free only for a caller that does not fork concurrently.
 const atomic_cloexec = platform.is_linux;
@@ -27,7 +31,7 @@ pub fn pack(cbuf: []align(@alignOf(c.struct_cmsghdr)) u8, fds: []const c_int) us
     for (fds, 0..) |fd, i| {
         @memcpy(cbuf[hdr_size + i * @sizeOf(c_int) ..][0..@sizeOf(c_int)], std.mem.asBytes(&fd));
     }
-    return (cmsg.cmsg_len + @sizeOf(usize) - 1) & ~@as(usize, @sizeOf(usize) - 1);
+    return (@as(usize, @intCast(cmsg.cmsg_len)) + alignment - 1) & ~(alignment - 1);
 }
 
 /// Append every SCM_RIGHTS descriptor `mh` received to `list`, each close-on-exec.
@@ -35,7 +39,6 @@ pub fn pack(cbuf: []align(@alignOf(c.struct_cmsghdr)) u8, fds: []const c_int) us
 fn collect(mh: *const c.struct_msghdr, allocator: std.mem.Allocator, list: *std.ArrayList(c_int)) void {
     const ctl: [*]const u8 = @ptrCast(mh.msg_control orelse return);
     const clen: usize = @intCast(mh.msg_controllen);
-    const alignment: usize = @sizeOf(usize);
     var off: usize = 0;
     while (off + hdr_size <= clen) {
         const hdr: *const c.struct_cmsghdr = @ptrCast(@alignCast(ctl + off));
@@ -131,7 +134,7 @@ test "pack and recv carry two descriptors across a socketpair" {
     mh.msg_iovlen = 1;
     mh.msg_control = &cbuf;
     mh.msg_controllen = @intCast(pack(&cbuf, &pipe_fds));
-    try t.expectEqual(@as(usize, 24), @as(usize, @intCast(mh.msg_controllen)));
+    try t.expectEqual(@as(usize, if (platform.is_macos) 20 else 24), @as(usize, @intCast(mh.msg_controllen)));
     try t.expectEqual(@as(isize, 1), c.sendmsg(pair[0], &mh, 0));
 
     var list: std.ArrayList(c_int) = .empty;

@@ -1894,7 +1894,7 @@ const Client = struct {
 
     fn leave(self: *Client, what: []const u8) void {
         self.deinit();
-        reapHelperTimeout(self.helper, what, 30_000);
+        reapHelperTimeout(self.helper, what, teardownMs(30_000));
     }
 
     fn deinit(self: *Client) void {
@@ -3360,6 +3360,13 @@ fn waitProbeHost(probe: *ProxyProbe, cl: *Client, expected: []const u8, timeout_
     return false;
 }
 
+/// How long a helper may take to go, `ms` where that is known to do. On a
+/// Mac `cef_shutdown` takes 0.2 s when the machine is quiet, and was seen to
+/// take over two minutes under a load of 140.
+fn teardownMs(ms: i64) i64 {
+    return if (builtin.os.tag == .macos) 120_000 else ms;
+}
+
 /// Reap by exact pid and demand a CLEAN death: neither a signal nor a
 /// nonzero exit code, within `timeout_ms` of the client disconnect.
 ///
@@ -3370,11 +3377,14 @@ fn waitProbeHost(probe: *ProxyProbe, cl: *Client, expected: []const u8, timeout_
 /// helper as a CEF shutdown artifact and printed PASS over SIGSEGV on
 /// nine separate days.
 fn reapHelperTimeout(pid: c.pid_t, what: []const u8, timeout_ms: i64) void {
-    const deadline = nowMs() + timeout_ms;
+    const from = nowMs();
+    const deadline = from + timeout_ms;
     var status: c_int = 0;
     while (nowMs() < deadline) {
         if (c.waitpid(pid, &status, c.WNOHANG) == pid) {
             g_pid = -1;
+            const took = nowMs() - from;
+            if (took > 3_000) std.debug.print("smoke-web: {s}: the helper took {d} ms to go\n", .{ what, took });
             if (status & 0x7f != 0) {
                 std.debug.print("smoke-web: {s}: helper signal {d}\n", .{ what, status & 0x7f });
                 say(what);
@@ -5627,6 +5637,108 @@ fn runWebextStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) v
         cl.send(proto.WebextRemove{ .id = ext_id });
         cl.stop("stage 33 webext run 2");
     }
+}
+
+// ---------------------------------------------------------------------
+// Stage 33d: a background page whose document never finishes loading
+// ---------------------------------------------------------------------
+
+/// Answers no request for `/stall`, and keeps the connection.
+const StallServer = struct {
+    lis: tcpserver.Listener = .{ .backlog = 16, .poll_ms = 100 },
+    held: [16]c_int = @splat(-1),
+    stalls: std.atomic.Value(u32) = .init(0),
+
+    fn start(self: *StallServer) bool {
+        return self.lis.start(self, &onConn);
+    }
+
+    fn onConn(ctx: ?*anyopaque, afd: c_int) bool {
+        const self: *StallServer = @ptrCast(@alignCast(ctx.?));
+        var req: [4096]u8 = undefined;
+        const n = c.read(afd, &req, req.len);
+        if (n <= 0) return false;
+        if (std.mem.indexOf(u8, req[0..@intCast(n)], "GET /stall") == null) {
+            tcpserver.respondOk(afd, "text/html", "<title>-</title>", "");
+            return false;
+        }
+        const at = self.stalls.load(.acquire);
+        if (at == self.held.len) return false;
+        self.held[at] = afd;
+        self.stalls.store(at + 1, .release);
+        return true;
+    }
+
+    fn deinit(self: *StallServer) void {
+        self.lis.deinit();
+        for (self.held) |fd| if (fd >= 0) {
+            _ = c.close(fd);
+        };
+    }
+};
+
+const stalled_manifest =
+    \\{"manifest_version":2,"name":"sketerm stalled fixture","version":"1",
+    \\ "background":{"page":"bg.html","persistent":true},
+    \\ "content_scripts":[{"matches":["http://127.0.0.1/*"],"js":["cs.js"],"run_at":"document_end"}]}
+;
+const stalled_bg_js = "browser.runtime.onMessage.addListener(async function (m) { return { n: m.n + 1 }; });";
+/// Asks ONCE: a second try would hide a first that got no answer.
+const stalled_cs_js =
+    \\(async function () {
+    \\  try { document.title = "bg:" + JSON.stringify(await browser.runtime.sendMessage({ n: 41 })); }
+    \\  catch (e) { document.title = "bg failed: " + e.message; }
+    \\})();
+;
+
+/// `runtime.sendMessage` is answered though the background page never
+/// finishes loading: at once when an image is missing, for that keeps no
+/// script waiting, and after some seconds when it is a script.
+fn runStalledBackgroundStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
+    var cache_buf: [4096]u8 = undefined;
+    const cache_dir = std.fmt.bufPrintSentinel(&cache_buf, "{s}/stcache", .{dir}, 0) catch fail("stage 33d cache path");
+    mkdirZ(cache_dir);
+    var srv = StallServer{};
+    if (!srv.start()) fail("stage 33d: loopback HTTP server would not start");
+    defer srv.deinit();
+    // With Chromium's Local Network Access check on, the server here never
+    // saw the background page's request.
+    var cl = Client.launch(gpa, exe, dir, "st", .{ .cache = cache_dir, .args = &.{ "--ozone-platform=headless", "--disable-features=LocalNetworkAccessChecks" }, .needs = &.{.webext} });
+    cl.openView(640, 480);
+    for ([_][]const u8{ "<img src=\"http://127.0.0.1:{d}/stall.png\">", "<script src=\"http://127.0.0.1:{d}/stall.js\"></script>" }, 0..) |missing, i| {
+        const port_at = std.mem.indexOf(u8, missing, "{d}").?;
+        var html_buf: [256]u8 = undefined;
+        const html = std.fmt.bufPrint(&html_buf, "<!doctype html><script src=\"bg.js\"></script>{s}{d}{s}", .{ missing[0..port_at], srv.lis.port, missing[port_at + 3 ..] }) catch fail("stage 33d html");
+        var ext_buf: [4096]u8 = undefined;
+        const ext_dir = std.fmt.bufPrint(&ext_buf, "{s}/stfix{d}", .{ dir, i }) catch fail("stage 33d path");
+        mkdirZ(ext_dir);
+        if (!writeFile(ext_dir, "manifest.json", stalled_manifest) or !writeFile(ext_dir, "bg.html", html) or
+            !writeFile(ext_dir, "bg.js", stalled_bg_js) or !writeFile(ext_dir, "cs.js", stalled_cs_js)) fail("stage 33d: could not write the fixture");
+        var id_buf: [32]u8 = undefined;
+        const id = std.fmt.bufPrint(&id_buf, "stalled{d}@sketerm.test", .{i}) catch fail("stage 33d id");
+        cl.we_ok = 0xff;
+        cl.send(proto.WebextSet{ .id = id, .dir = ext_dir, .enabled = 1 });
+        const loaded_by = nowMs() + 5_000;
+        while (cl.we_ok == 0xff and nowMs() < loaded_by) cl.pump(50);
+        if (cl.we_ok != 1) fail("stage 33d: the fixture failed to load");
+        // The page is stuck by now, or the stage would show nothing.
+        const stuck_by = nowMs() + 30_000;
+        while (srv.stalls.load(.acquire) <= i and nowMs() < stuck_by) cl.pump(50);
+        if (srv.stalls.load(.acquire) <= i) fail("stage 33d: the background page never asked for what it is to miss");
+
+        cl.resetTitle();
+        const from = nowMs();
+        var url_buf: [64]u8 = undefined;
+        cl.send(proto.Navigate{ .view = view_id, .url = std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/p{d}", .{ srv.lis.port, i }) catch fail("stage 33d url") });
+        // The helper gives up on a message after 30 s, and says so.
+        if (!cl.waitTitle("bg", 40_000)) fail("stage 33d: the content script never reported");
+        std.debug.print("smoke-web: stage 33d: {s} after {d} ms\n", .{ cl.titleSlice(), nowMs() - from });
+        if (!std.mem.eql(u8, cl.titleSlice(), "bg:{\"n\":42}")) fail("stage 33d: a background page that misses a file answered no message");
+        cl.send(proto.WebextRemove{ .id = id });
+        cl.pump(300);
+    }
+    pass("stage 33d a background page answers messages while an image, or a script, of it never arrives");
+    cl.stop("stage 33d");
 }
 
 // ---------------------------------------------------------------------
@@ -8098,7 +8210,10 @@ fn runLoginStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) vo
             client.typeAscii(t.password);
             var want_buf: [48]u8 = undefined;
             const want = std.fmt.bufPrint(&want_buf, "lw:undefined:out:12:{d}", .{t.password.len}) catch fail("login title");
-            if (!client.waitTitle(want, 30_000)) fail("stage lw: the password did not arrive");
+            if (!client.waitTitle(want, 30_000)) {
+                std.debug.print("smoke-web: the title is '{s}'\n", .{client.titleSlice()});
+                fail("stage lw: the password did not arrive");
+            }
             const before = client.n_logins;
             client.typeKey(0xff0d, "");
             if (!client.waitTitle(t.ends, 30_000)) fail("stage lw: Enter did not send the form");
@@ -8927,7 +9042,8 @@ fn runObserveStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) 
         while (nowMs() < d) {
             b.pump(50);
             a.pump(0);
-            if (std.mem.startsWith(u8, b.titleSlice(), "ob:beta")) break;
+            // Alias 2 may have brought this very title already.
+            if (b.title_view == 1 and std.mem.startsWith(u8, b.titleSlice(), "ob:beta")) break;
         }
     }
     if (!std.mem.startsWith(u8, b.titleSlice(), "ob:beta") or b.title_view != 1) fail("stage ob6: the surviving alias stopped receiving the owner's navigation");
@@ -8974,7 +9090,7 @@ const ThrottledRelay = struct {
 
     fn open(sock: [*:0]const u8, sock_len: usize, rate: f64) *ThrottledRelay {
         var sp: [2]c_int = undefined;
-        if (c.socketpair(c.AF_UNIX, c.SOCK_STREAM | c.SOCK_CLOEXEC, 0, &sp) != 0) fail("relay socketpair");
+        if (@import("util/platform.zig").socketpairCloexec(&sp) != 0) fail("relay socketpair");
         const up = connectWithRetry(sock, sock_len);
         for ([_]c_int{ up, sp[1] }) |fd| _ = c.fcntl(fd, c.F_SETFL, c.fcntl(fd, c.F_GETFL, @as(c_int, 0)) | c.O_NONBLOCK);
         const self = std.heap.page_allocator.create(ThrottledRelay) catch fail("oom");
@@ -9957,16 +10073,17 @@ fn runCookieSyncStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u
     }
     a.deinit();
     b.deinit();
-    reapHelperTimeout(pid_a, "stage 42 teardown A", 30_000);
+    reapHelperTimeout(pid_a, "stage 42 teardown A", teardownMs(30_000));
     g_pid = -1;
-    reapHelperTimeout(pid_b, "stage 42 teardown B", 30_000);
+    reapHelperTimeout(pid_b, "stage 42 teardown B", teardownMs(30_000));
     g_pid_b = -1;
 }
 
 /// The motion stage's page: pointer, key and wheel events logged with
 /// their own timestamps and coalesced samples; `__sum` boils the log
 /// down to what the stage asserts, so the eval reply stays small. `dd`
-/// is a custom dropdown whose options exist only while it is open.
+/// is a custom dropdown whose options exist only while it is open. On
+/// macOS CEF stamps every key it injects 0, so a key counts on arrival.
 const motion_page =
     \\<!doctype html><html><head><title>motion</title><style>
     \\body{margin:0;height:3000px;font:14px sans-serif}
@@ -9982,7 +10099,7 @@ const motion_page =
     \\function rec(e){var cs=[];try{if(e.getCoalescedEvents)for(var c of e.getCoalescedEvents())cs.push([c.timeStamp,c.clientX,c.clientY]);}catch(_){}
     \\if(!cs.length)cs.push([e.timeStamp,e.clientX,e.clientY]);L.push({k:e.type,t:e.timeStamp,x:e.clientX,y:e.clientY,c:cs,id:(e.target&&e.target.id)||''});}
     \\['pointermove','pointerdown','pointerup'].forEach(function(k){document.addEventListener(k,rec,true);});
-    \\document.addEventListener('keydown',function(e){L.push({k:'keydown',t:e.timeStamp});},true);
+    \\document.addEventListener('keydown',function(e){L.push({k:'keydown',t:e.timeStamp||performance.now()});},true);
     \\document.addEventListener('keyup',function(e){L.push({k:'keyup',t:e.timeStamp});},true);
     \\document.addEventListener('wheel',function(e){L.push({k:'wheel',t:e.timeStamp});},{capture:true,passive:true});
     \\var dd=document.getElementById('dd'),ddl=document.getElementById('ddl');
@@ -10191,7 +10308,10 @@ fn runMotionStage(cl: *Client) void {
         if (s.keys < 11 or s.gaps.len < 2) fail("stage 3d motion: replayed typing sent too few key downs");
         var all_same = true;
         for (s.gaps) |g| {
-            if (g < 15) fail("stage 3d motion: replayed key downs came less than 15 ms apart");
+            if (g < 15) {
+                std.debug.print("smoke-web: replayed key gaps in ms: {any}\n", .{s.gaps});
+                fail("stage 3d motion: replayed key downs came less than 15 ms apart");
+            }
             if (g != s.gaps[0]) all_same = false;
         }
         if (all_same) fail("stage 3d motion: replayed key timing is machine-flat");
@@ -10608,7 +10728,7 @@ fn runUbo(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
 
 /// The stages that start a helper of their own, by part.
 const OWN_HELPER = [_]struct { name: [:0]const u8, stages: []const *const fn (std.mem.Allocator, [*:0]const u8, []const u8) void }{
-    .{ .name = "WEBEXT", .stages = &.{ runWebextStage, runActionStage, runWebrequestStage, runExtApiStage, runGmStage } },
+    .{ .name = "WEBEXT", .stages = &.{ runStalledBackgroundStage, runWebextStage, runActionStage, runWebrequestStage, runExtApiStage, runGmStage } },
     .{ .name = "UBO", .stages = &.{ runShapeStage, runUbo } },
     .{ .name = "LIFECYCLE", .stages = &.{ runLifecycleStage, runNetChangeStage, runRefusedStage, runSlowProfileStage } },
     .{ .name = "SHM", .stages = &.{runSmallShmStage} },
@@ -13004,7 +13124,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         // The hand-rolled copy this used to be was the ONLY reap that
         // looked at the exit code; `reapHelperTimeout` now checks both,
         // so there is no second implementation to keep in step.
-        reapHelperTimeout(cl.helper, "stage 23 teardown", 10_000);
+        reapHelperTimeout(cl.helper, "stage 23 teardown", teardownMs(10_000));
         pass("stage 23 teardown (helper exited 0 on disconnect)");
     }
 

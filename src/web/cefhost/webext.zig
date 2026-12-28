@@ -6,6 +6,7 @@
 //! `Host` under their old names.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const bgpage = @import("../webext/bgpage.zig");
 const c = @import("cbindings");
 const cef = @import("cef");
@@ -42,6 +43,8 @@ const physicalOf = host_mod.physicalOf;
 const release = host_mod.release;
 const releaseArg = host_mod.releaseArg;
 const route_reply_timeout_ms = host_mod.route_reply_timeout_ms;
+/// Promises waiting on another page's answer, over all extensions.
+const max_replies = 256;
 const setStr = host_mod.setStr;
 const userfreeInto = host_mod.userfreeInto;
 const webext_max_asset = host_mod.webext_max_asset;
@@ -520,6 +523,11 @@ pub fn spawnPopup(self: *Host, v: *View, url_utf8: []const u8) !void {
 /// One `tabs.on*` event, to every enabled extension's background
 /// page. Content frames do not get them: MV2 delivers `tabs` events
 /// to extension pages only.
+///
+/// Sent at once, not through `sendToBackground`: nobody waits for an
+/// event, and one a starting page has no listener for is already in what
+/// its `tabs.query` answers. Held until the load end, it would come to
+/// that page as news.
 pub fn postTabEvent(self: *Host, ev: []const u8, tb: *const exttabs.Tab, change: ?exttabs.Change) void {
     for (self.webext.exts.items) |*e| {
         if (!e.enabled or !e.ok) continue;
@@ -697,8 +705,11 @@ pub fn spawnBackground(self: *Host, v: *View, url_utf8: []const u8) !void {
     // blank 1x1 background page instead of the page being read.
     applyA11yState(v);
     // Tell the engine the view is hidden so it keeps no compositor /
-    // frame production alive for a page that never paints.
-    withHost(v, struct {
+    // frame production alive for a page that never paints. Not on a Mac:
+    // there Chromium runs the process of a hidden page at background
+    // priority, which on a busy machine is next to no time at all, and
+    // every request and message that waits for this page stands still.
+    if (builtin.os.tag != .macos) withHost(v, struct {
         fn f(host: *cef.cef_browser_host_t) void {
             if (host.was_hidden) |wh| wh(host, 1);
         }
@@ -979,6 +990,8 @@ pub fn onExtMessage(self: *Host, v: *View, op: []const u8, json: []const u8) voi
         self.wreqDecision(v, json);
     } else if (std.mem.eql(u8, op, "ext-reply")) {
         self.extRouteReply(v, json);
+    } else if (std.mem.eql(u8, op, "ext-ready")) {
+        extReady(self, v, json);
     } else if (std.mem.eql(u8, op, "ext-exec-result")) {
         self.extExecResult(v, json);
     } else if (std.mem.eql(u8, op, "ext-connect")) {
@@ -1206,7 +1219,7 @@ pub fn webextOpenPopupResult(self: *Host, result: proto.WebextOpenPopupResult) v
 /// @return false when the record could not be stored, in which case
 /// the caller still owes its own Promise an answer.
 pub fn pushReply(self: *Host, rec: PendingReply) bool {
-    while (self.webext_replies.items.len >= 256) {
+    while (self.webext_replies.items.len >= max_replies) {
         const old = self.webext_replies.orderedRemove(0);
         self.failReply(old, "too many pending extension replies");
     }
@@ -1230,6 +1243,7 @@ pub fn takeReply(self: *Host, kind: PendingReply.Kind, gid: u32, reply_view: u32
 /// waiting view or the extension is already gone — there is then
 /// nothing left to answer.
 pub fn failReply(self: *Host, rec: PendingReply, message: []const u8) void {
+    if (rec.kind == .message) dropHeld(self, rec.reply_view, rec.gid);
     if (self.find(rec.origin_view)) |origin| {
         if (self.webext.find(rec.ext)) |e|
             self.extReplyErr(origin, rec.origin_req, e.id, &e.capability, message);
@@ -1321,7 +1335,51 @@ pub fn extRouteSend(self: *Host, v: *View, json: []const u8) void {
     w.writeAll(",\"msg\":") catch return;
     std.json.Stringify.value(r.msg, .{}, w) catch return;
     w.writeByte('}') catch return;
-    self.sendScript(bg.?, cmd.written());
+    self.sendToBackground(bg.?, gid, cmd.written());
+}
+
+/// Hand a routed message to a background page, or hold it until the page's
+/// scripts have run (`ext-ready`). The empty document a browser starts with
+/// drops it, and its sender would wait out `route_reply_timeout_ms`. As many
+/// are held as `pushReply` keeps senders waiting. Not for a webRequest
+/// question: it is asked of a listener that is there, load end or not, and
+/// the request it is about stands still.
+pub fn sendToBackground(self: *Host, bg: *View, gid: u32, json: []const u8) void {
+    if (bg.webext_bg_up) return self.sendScript(bg, json);
+    if (bg.webext_held.items.len >= max_replies) self.gpa.free(bg.webext_held.orderedRemove(0).json);
+    const copy = self.gpa.dupe(u8, json) catch return;
+    bg.webext_held.append(self.gpa, .{ .gid = gid, .json = copy }) catch self.gpa.free(copy);
+}
+
+/// The sender of message `gid` was told that nobody answered. Delivered
+/// after that, the message would be acted on twice: senders ask again. One
+/// whose sender is gone without an answer stays, as it told and did not ask.
+fn dropHeld(self: *Host, view: u32, gid: u32) void {
+    const bg = self.find(view) orelse return;
+    for (bg.webext_held.items, 0..) |m, i| if (m.gid == gid) {
+        self.gpa.free(bg.webext_held.orderedRemove(i).json);
+        return;
+    };
+}
+
+/// A background page takes messages now: deliver what was held for it.
+pub fn backgroundUp(self: *Host, bg: *View) void {
+    bg.webext_bg_up = true;
+    for (bg.webext_held.items) |m| {
+        self.sendScript(bg, m.json);
+        self.gpa.free(m.json);
+    }
+    bg.webext_held.clearAndFree(self.gpa);
+}
+
+/// `ext-ready` (`extTellReady` in semantic.js), from any document of an
+/// extension; a frame inside the background page says nothing about it.
+fn extReady(self: *Host, v: *View, json: []const u8) void {
+    const R = struct { ext: []const u8 = "", cap: []const u8 = "" };
+    const r = std.json.parseFromSlice(R, self.gpa, json, .{ .ignore_unknown_fields = true }) catch return;
+    defer r.deinit();
+    const e = self.webext.authorize(r.value.ext, r.value.cap) orelse return;
+    if (v.webext_bg and e.bg_view == v.id and v.cur_frame_id == 0) self.backgroundUp(v);
 }
 
 /// `browser.runtime.reload()` — restart ONE extension.

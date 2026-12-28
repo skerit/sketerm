@@ -168,6 +168,26 @@ test "a dead rename requester frees the pending worker rename slot" {
     try t.expectEqual(@as(usize, 0), d.clients.items.len);
 }
 
+test "a crashed worker's record keeps no client connected" {
+    const t = std.testing;
+    const d = try testdaemon.bare(.broker);
+    defer d.deinit();
+    const w = try testdaemon.hosted(d, "s", -1);
+    w.ready = true;
+    w.end = .{ .reason = .unknown, .worker_signal = c.SIGKILL };
+    var conn: [2]c_int = undefined;
+    try t.expectEqual(@as(c_int, 0), platform.socketpairCloexec(&conn));
+    defer _ = c.close(conn[1]);
+    w.holdInTransit(conn[0], -1);
+    _ = c.close(conn[0]);
+
+    _ = d.workers.pop();
+    d.dropWorker(w);
+    try t.expectEqual(@as(usize, 1), d.crashed.items.len);
+    var byte: u8 = 0;
+    try t.expectEqual(@as(isize, 0), c.recv(conn[1], &byte, 1, c.MSG_DONTWAIT));
+}
+
 test "reap drops a dead client's in-flight listing before freeing the client" {
     const t = std.testing;
     const a = t.allocator;
@@ -606,8 +626,63 @@ pub const Worker = struct {
     /// kill this broker forwarded. Recorded as a tombstone when the
     /// record is retired.
     end: ?tombstones.End = null,
+    /// Sockets sent to the worker that it has not been seen to take, oldest
+    /// first. Only where `platform.sockets_die_in_transit`.
+    in_transit: std.ArrayList(InTransit) = .empty,
+
+    pub const InTransit = struct {
+        fd: c_int,
+        /// The connection an adoption offer went over: the worker hangs up
+        /// once it has decided. -1 = a client handoff, answered with 'H'.
+        doorbell: c_int = -1,
+        sent_ms: i64,
+
+        fn close(self: InTransit) void {
+            _ = c.close(self.fd);
+            if (self.doorbell >= 0) _ = c.close(self.doorbell);
+        }
+    };
+
+    /// A worker built before 'H' never sends it. Its copy is dropped after
+    /// this long, or the client would never see that worker hang up.
+    const IN_TRANSIT_MAX_MS: i64 = 10_000;
+
+    /// Keep copies of `fd`, just sent to the worker, and of the `doorbell`
+    /// it went over (-1 = none) until it has landed.
+    pub fn holdInTransit(self: *Worker, fd: c_int, doorbell: c_int) void {
+        if (comptime !platform.sockets_die_in_transit) return;
+        const held = InTransit{
+            .fd = c.fcntl(fd, c.F_DUPFD_CLOEXEC, @as(c_int, 3)),
+            .doorbell = if (doorbell >= 0) c.fcntl(doorbell, c.F_DUPFD_CLOEXEC, @as(c_int, 3)) else -1,
+            .sent_ms = nowMs(),
+        };
+        self.in_transit.append(self.allocator, held) catch held.close();
+    }
+
+    /// The worker has the oldest socket on its way to it.
+    pub fn landed(self: *Worker) void {
+        if (self.in_transit.items.len > 0) self.in_transit.orderedRemove(0).close();
+    }
+
+    /// Let go of what landed without the worker saying so: an offer it
+    /// refused, or a handoff to a worker too old to answer.
+    pub fn settleInTransit(self: *Worker, now: i64) void {
+        while (self.in_transit.items.len > 0) {
+            const oldest = self.in_transit.items[0];
+            var bell = c.struct_pollfd{ .fd = oldest.doorbell, .events = c.POLLIN, .revents = 0 };
+            const answered = oldest.doorbell >= 0 and c.poll(&bell, 1, 0) > 0;
+            if (!answered and now - oldest.sent_ms < IN_TRANSIT_MAX_MS) return;
+            self.landed();
+        }
+    }
+
+    pub fn releaseInTransit(self: *Worker) void {
+        for (self.in_transit.items) |held| held.close();
+        self.in_transit.clearAndFree(self.allocator);
+    }
 
     pub fn deinit(self: *Worker) void {
+        self.releaseInTransit();
         if (self.control_fd >= 0) _ = c.close(self.control_fd);
         daemon_hostlist.drop(self);
         self.allocator.free(self.name);
@@ -1624,7 +1699,7 @@ test "a file-backed LINEAR dmabuf is read, never mapped, and a shrunk one fails 
         0x41, 0x42, 0x43, 0xff,
         0xc0, 0xc1, 0xc2, 0xc3,
     };
-    const fd = platform.anonFileFd(source.len);
+    const fd = platform.testMemoryFd(source.len);
     try t.expect(fd >= 0);
     try t.expectEqual(@as(isize, source.len), c.pwrite(fd, &source, source.len, 0));
     // A memfd is exactly the object the classification must keep off
@@ -2574,91 +2649,7 @@ pub const Native = struct {
 };
 
 pub const fillSockaddrUn = @import("sockpath.zig").fillSockaddrUn;
-
-/// Absolute (cwd-joined) but otherwise verbatim spelling of a socket path,
-/// length-checked against sockaddr_un; `canonicalSocketPath`'s first step,
-/// which still has to resolve the dots and symlinks preserved here.
-fn absoluteSocketSpelling(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
-    if (path.len == 0) return error.BadPath;
-    const absolute = if (path[0] == '/')
-        try allocator.dupe(u8, path)
-    else blk: {
-        var cwd_buf: [4096]u8 = undefined;
-        if (c.getcwd(&cwd_buf, cwd_buf.len) == null) return error.BadPath;
-        const cwd = std.mem.sliceTo(&cwd_buf, 0);
-        break :blk try std.fmt.allocPrint(allocator, "{s}/{s}", .{ cwd, path });
-    };
-    errdefer allocator.free(absolute);
-    var addr: c.struct_sockaddr_un = undefined;
-    try fillSockaddrUn(&addr, absolute);
-    return absolute;
-}
-
-/// Resolve equivalent listener spellings to one physical path while allowing
-/// the socket leaf itself not to exist yet.
-pub fn canonicalSocketPath(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
-    const absolute = try absoluteSocketSpelling(allocator, path);
-    defer allocator.free(absolute);
-
-    const leaf_slash = std.mem.lastIndexOfScalar(u8, absolute, '/') orelse return error.BadPath;
-    const leaf = absolute[leaf_slash + 1 ..];
-    if (leaf.len == 0 or std.mem.eql(u8, leaf, ".") or std.mem.eql(u8, leaf, ".."))
-        return error.BadPath;
-    const parent = if (leaf_slash == 0) absolute[0..1] else absolute[0..leaf_slash];
-
-    // Resolve the parent with its original component order. In particular,
-    // realpath("link/..") must walk to the symlink target and only then go up;
-    // lexically deleting both components first changes POSIX path semantics.
-    var prefix_end = parent.len;
-    while (prefix_end > 0) {
-        var prefix_z_buf: [4096]u8 = undefined;
-        const prefix_z = pathZ(&prefix_z_buf, parent[0..prefix_end]) catch return error.BadPath;
-        var real_buf: [4096]u8 = undefined;
-        if (c.realpath(prefix_z, &real_buf)) |resolved_z| {
-            const resolved = std.mem.span(resolved_z);
-            const suffix = parent[prefix_end..];
-            const unresolved_parent = if (std.mem.eql(u8, resolved, "/"))
-                try std.fmt.allocPrint(allocator, "/{s}", .{std.mem.trimStart(u8, suffix, "/")})
-            else
-                try std.fmt.allocPrint(allocator, "{s}{s}", .{ resolved, suffix });
-            defer allocator.free(unresolved_parent);
-
-            // Components after the deepest existing prefix cannot be
-            // symlinks yet, so lexical normalization is safe only here.
-            var parts: std.ArrayList([]const u8) = .empty;
-            defer parts.deinit(allocator);
-            var it = std.mem.splitScalar(u8, unresolved_parent, '/');
-            while (it.next()) |part| {
-                if (part.len == 0 or std.mem.eql(u8, part, ".")) continue;
-                if (std.mem.eql(u8, part, "..")) {
-                    if (parts.items.len > 0) _ = parts.pop();
-                    continue;
-                }
-                try parts.append(allocator, part);
-            }
-            var canonical_list: std.ArrayList(u8) = .empty;
-            defer canonical_list.deinit(allocator);
-            for (parts.items) |part| {
-                try canonical_list.append(allocator, '/');
-                try canonical_list.appendSlice(allocator, part);
-            }
-            try canonical_list.append(allocator, '/');
-            try canonical_list.appendSlice(allocator, leaf);
-            const canonical = try canonical_list.toOwnedSlice(allocator);
-            errdefer allocator.free(canonical);
-            var addr: c.struct_sockaddr_un = undefined;
-            try fillSockaddrUn(&addr, canonical);
-            return canonical;
-        }
-        const slash = std.mem.lastIndexOfScalar(u8, parent[0..prefix_end], '/') orelse return error.BadPath;
-        prefix_end = if (slash == 0) 1 else slash;
-        if (prefix_end == 1) {
-            var root_buf: [4096]u8 = undefined;
-            if (c.realpath("/", &root_buf) == null) return error.BadPath;
-        }
-    }
-    return error.BadPath;
-}
+pub const canonicalSocketPath = @import("sockpath.zig").canonicalSocketPath;
 
 test "daemon listener paths are canonicalized before bind and export" {
     const t = std.testing;
@@ -2729,6 +2720,12 @@ test "equivalent dot and symlinked socket spellings share one physical identity"
     defer t.allocator.free(canonical_alias);
     try t.expectEqualStrings(canonical_real, canonical_alias);
     try t.expect(std.mem.endsWith(u8, canonical_alias, "/real/mux.sock"));
+    const sameSocket = @import("sockpath.zig").sameSocket;
+    try t.expect(sameSocket(through_real, through_alias));
+    try t.expect(sameSocket(canonical_real, through_alias));
+    // The same leaf in another directory, and what is no socket path at all.
+    try t.expect(!sameSocket(through_real, "/run/user/1/sketerm/mux.sock"));
+    try t.expect(!sameSocket(through_real, ""));
     var addr: c.struct_sockaddr_un = undefined;
     try fillSockaddrUn(&addr, canonical_alias);
 }
@@ -3567,7 +3564,8 @@ pub const Daemon = struct {
         for (self.sessions.items) |s| {
             if (s.exited or s.ttl_ms != 0 or s.display or s.app) return false;
             if (s.castPtr() != null or s.cast_recorder != null) return false;
-            if (s.xwayland != null or s.a11y != null or s.winstream != null) return false;
+            // A window stream (every session of a Mac has one) is pumped through its channel, which is in the list above.
+            if (s.xwayland != null or s.a11y != null) return false;
             // A command shows only after the output that announced it.
             if (!s.fg.settled(s.last_activity_ms)) return false;
         }
@@ -3795,7 +3793,8 @@ pub const Daemon = struct {
         const n_channels_built = self.channels.items.len;
         for (self.channels.items) |ch| {
             const paused = relayPaused(ch);
-            var ev: c_short = if (ch.close_after_flush or paused) 0 else c.POLLIN;
+            // Darwin reports a hangup only to a poll that asks for something.
+            var ev: c_short = if (ch.close_after_flush or paused) c.POLLHUP else c.POLLIN;
             if (ch.pending.items.len > 0) ev |= c.POLLOUT;
             try fds.append(self.allocator, .{
                 .fd = if (ch.dead or (paused and ch.peer_hup)) -1 else ch.fd,
@@ -3881,7 +3880,8 @@ pub const Daemon = struct {
         if (pr < 0) return; // EINTR etc — next tick retries
 
         if (self.listen_fd >= 0 and fds.items[0].revents & c.POLLIN != 0) self.acceptClient();
-        if (self.control_fd >= 0 and fds.items[control_idx].revents & (c.POLLIN | c.POLLHUP | c.POLLERR) != 0)
+        if (self.control_fd >= 0 and (fds.items[control_idx].revents & (c.POLLIN | c.POLLHUP | c.POLLERR) != 0 or
+            platform.controlPeerGone(self.control_fd)))
             self.workerOnControl();
         if (self.adopt_fd >= 0 and fds.items[adopt_idx].revents & c.POLLIN != 0)
             daemon_adopt.workerOnAdopt(self);
@@ -3893,7 +3893,7 @@ pub const Daemon = struct {
             self.fsWatchReadable();
         // Before the clients below, whose next request may start another
         // dialer on the same descriptor number.
-        if (fds.items[streams_idx].revents != 0) self.streams.answered(self);
+        if (fds.items[streams_idx].revents != 0 or platform.controlPeerGone(self.streams.fd)) self.streams.answered(self);
         self.streams.rest(tick_now);
 
         // Snapshot counts: acceptClient/handleSpawn/attach run inside
@@ -4003,13 +4003,16 @@ pub const Daemon = struct {
         // Broker: offer a control channel to every orphaned worker a
         // previous broker left behind (upgrade handover or a crash).
         if (!self.isWorker()) daemon_adopt.brokerMaybeScan(self, nowMs());
+        if (comptime platform.sockets_die_in_transit) {
+            for (self.workers.items) |w| w.settleInTransit(nowMs());
+        }
         // Broker: drain worker control channels (metadata pushes + exit).
         i = 0;
         while (i < n_workers_built) : (i += 1) {
             const w = self.workers.items[i];
             if (w.dead) continue;
             const re = fds.items[worker_base + i].revents;
-            if (re & c.POLLIN != 0) {
+            if (re & c.POLLIN != 0 or platform.controlPeerGone(w.control_fd)) {
                 self.brokerOnWorkerControl(w);
             } else if (re & (c.POLLHUP | c.POLLERR) != 0) {
                 // Worker process gone (clean exit or crash) — reap removes it.
@@ -7735,6 +7738,7 @@ pub const Daemon = struct {
         if (!crashed or !w.ready or w.app) return w.deinit();
         if (w.control_fd >= 0) _ = c.close(w.control_fd);
         w.control_fd = -1;
+        w.releaseInTransit(); // or their clients would wait on this record
         daemon_hostlist.drop(w);
         w.ended_ms = wallMs();
         if (self.crashed.items.len == MAX_CRASHED) self.crashed.orderedRemove(0).deinit();

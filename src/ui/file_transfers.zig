@@ -32,6 +32,7 @@ const open = @import("browser/open.zig");
 const editorio = @import("editorio.zig");
 const fsdrive = @import("../ipc/fsdrive.zig");
 const pathz = @import("../util/pathz.zig");
+const platform = @import("../util/platform.zig");
 const cast = @import("../util/cast.zig");
 const nowMs = @import("../util/clock.zig").nowMs;
 const wallMs = @import("../util/clock.zig").wallMs;
@@ -3396,12 +3397,15 @@ pub const Service = struct {
     fn armWatch(self: *Service, w: *Watch) void {
         _ = self;
         if (w.monitor != null) return;
-        const parent = std.fs.path.dirname(w.cache_path) orelse return;
+        // On macOS GIO's monitor of a folder says nothing of a file that is
+        // rewritten in place; its monitor of the file does.
+        const whole = !platform.is_macos;
+        const watched = if (whole) std.fs.path.dirname(w.cache_path) orelse return else w.cache_path;
         var z: [4096]u8 = undefined;
-        const pz = rawname.bytesZ(&z, parent) orelse return;
+        const pz = rawname.bytesZ(&z, watched) orelse return;
         const file = c.g_file_new_for_path(pz.ptr);
         defer c.g_object_unref(file);
-        w.monitor = c.g_file_monitor_directory(file, c.G_FILE_MONITOR_NONE, null, null);
+        w.monitor = (if (whole) c.g_file_monitor_directory else c.g_file_monitor_file)(file, c.G_FILE_MONITOR_NONE, null, null);
         if (w.monitor) |m| _ = c.g_signal_connect_data(m, "changed", @ptrCast(&onWatchChanged), @ptrCast(w), null, c.G_CONNECT_DEFAULT);
     }
 
@@ -3475,7 +3479,7 @@ fn localDevice(path: []const u8) u64 {
         var z: [4096]u8 = undefined;
         var st: c.struct_stat = undefined;
         if (pathz.pathZ(&z, probe)) |pz| {
-            if (c.stat(pz, &st) == 0) return @intCast(st.st_dev);
+            if (c.stat(pz, &st) == 0) return platform.devNumber(st.st_dev);
         } else |_| {}
         probe = std.fs.path.dirname(probe) orelse return 0;
     }
@@ -3978,6 +3982,12 @@ test "an edit goes back to its computer, one saved meanwhile too, and stops at a
         fn first(r: *Rig) bool {
             return r.holds("far/src/notes", "first edit");
         }
+        fn replaced(r: *Rig) bool {
+            return r.holds("far/src/notes", "replaced") and r.service.intents.items.len == 0;
+        }
+        fn into(r: *Rig) bool {
+            return r.holds("far/src/notes", "saved into the new one") and r.service.intents.items.len == 0;
+        }
         fn second(r: *Rig) bool {
             return r.holds("far/src/notes", "second edit, soon after") and r.service.intents.items.len == 0;
         }
@@ -4002,6 +4012,13 @@ test "an edit goes back to its computer, one saved meanwhile too, and stops at a
     try (Wait{ .rig = &rig, .listen = false }).until("the first edit to arrive", &Wait.first);
     try rig.write("near/dst/notes", "second edit, soon after");
     try events.until("the second edit to arrive", &Wait.second);
+    // An editor replaces the file by a new one, and then saves into that.
+    var from: [256]u8 = undefined;
+    try rig.write("near/dst/.notes.new", "replaced");
+    try t.expect(c.rename(rig.path(&from, "near/dst/.notes.new").ptr, here.ptr) == 0);
+    try events.until("the replaced file to arrive", &Wait.replaced);
+    try rig.write("near/dst/notes", "saved into the new one");
+    try events.until("the save into the new file to arrive", &Wait.into);
 
     try rig.write("far/src/notes", "written there");
     try rig.write("near/dst/notes", "third edit");

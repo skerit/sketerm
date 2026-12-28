@@ -5121,19 +5121,20 @@ test "aliases: migration gives a named mailbox from before aliases its slug, whi
     var rec = Rec.init();
     defer rec.deinit();
     var pbuf: [4096]u8 = undefined;
-    // An older broker's files: "Qq" with 1 pending and a subject, and "qq".
+    // An older broker's files: "Qq" with 1 pending and a subject, and "qq_"
+    // ("qq" would be the same file on a case-insensitive disk).
     const line = "{\"kind\":\"message\",\"id\":\"m-00000001\",\"from\":{\"address\":\"alice\"},\"to\":\"Qq\",\"sent_ms\":5,\"text\":\"for qq\",\"queued\":true}\n";
     try pathz.makeDirs(td.path(), 0o700);
     try atomicwrite.writeFileExact(try std.fmt.bufPrint(&pbuf, "{s}/Qq.jsonl", .{td.path()}), line, 0o600);
     try atomicwrite.writeFileExact(try std.fmt.bufPrint(&pbuf, "{s}/Qq.meta.json", .{td.path()}), "{\"subject\":\"Folio\"}", 0o600);
-    try atomicwrite.writeFileExact(try std.fmt.bufPrint(&pbuf, "{s}/qq.jsonl", .{td.path()}), "", 0o600);
+    try atomicwrite.writeFileExact(try std.fmt.bufPrint(&pbuf, "{s}/qq_.jsonl", .{td.path()}), "", 0o600);
     {
         var s = try Store.init(t.allocator, .{ .dir = td.path(), .host = "h", .emit = rec.emit() });
         defer s.deinit();
         s.load(0);
         // 1. Each takes its slug, the later in address order a suffix: nothing merged.
         try t.expectEqualStrings("qq", s.aliasOf("Qq"));
-        try t.expectEqualStrings("qq-1", s.aliasOf("qq"));
+        try t.expectEqualStrings("qq-1", s.aliasOf("qq_"));
         try t.expectEqualStrings("Folio", s.subjectOf("Qq"));
     }
     var s = try Store.init(t.allocator, .{ .dir = td.path(), .host = "h", .emit = rec.emit() });
@@ -5141,7 +5142,7 @@ test "aliases: migration gives a named mailbox from before aliases its slug, whi
     s.load(0);
     // 2. One-way: the restart reads the aliases back.
     try t.expectEqualStrings("qq", s.aliasOf("Qq"));
-    try t.expectEqualStrings("qq-1", s.aliasOf("qq"));
+    try t.expectEqualStrings("qq-1", s.aliasOf("qq_"));
     // 3. A session titled "Qq" resumes qq and gets the mail and the subject.
     try s.register(1, regPane("00000001"), 100);
     try s.offerTitle("p-00000001", "Qq", 100);

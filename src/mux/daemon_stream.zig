@@ -31,6 +31,8 @@ const CONNECT_MS = 30_000;
 const MAX_AT_ONCE = 512;
 /// The dialer goes after this long without a stream.
 const REST_MS = 30_000;
+/// How long the dialer keeps a socket the daemon has not taken yet.
+const HOLD_MS = 30_000;
 /// The C library's resolver runs on it.
 const STACK = 1 << 20;
 
@@ -128,13 +130,19 @@ pub const Dialer = struct {
             var got: Answer = undefined;
             var fds: std.ArrayList(c_int) = .empty;
             defer fds.deinit(d.allocator);
+            // Asked first: what a dialer said before it ended still counts.
+            const gone = platform.controlPeerGone(self.fd);
             const n = scmrights.recv(self.fd, std.mem.asBytes(&got), d.allocator, &fds);
             if (n < 0) switch (std.posix.errno(n)) {
-                .AGAIN => return,
+                .AGAIN => if (!gone) return,
                 .INTR => continue,
                 else => {},
             };
             const fd: c_int = if (fds.items.len > 0) fds.items[0] else -1;
+            // The bell that came with it: the dialer lets go of its copy.
+            if (fds.items.len > 1) for (fds.items[1..]) |bell| {
+                _ = c.close(bell);
+            };
             if (n != @sizeOf(Answer)) {
                 if (fd >= 0) _ = c.close(fd);
                 log.warn("the process that connects streams ended; {d} streams fail", .{self.waiting.items.len});
@@ -229,11 +237,19 @@ fn serve(fd: c_int) noreturn {
                 publicdial.dialAny(host, ask.port, CONNECT_MS));
         }
     };
+    // On Darwin the daemon's end does not wake a recv that waits already: only the next one hears of it.
+    if (comptime platform.is_macos) {
+        const every = c.struct_timeval{ .tv_sec = 1, .tv_usec = 0 };
+        _ = c.setsockopt(fd, c.SOL_SOCKET, c.SO_RCVTIMEO, &every, @sizeOf(c.struct_timeval));
+    }
     while (true) {
         while (S.live.load(.acquire) >= MAX_AT_ONCE) _ = c.usleep(10_000);
         var ask: Ask = undefined;
         const n = c.recv(fd, &ask, @sizeOf(Ask), 0);
-        if (n < 0 and std.posix.errno(n) == .INTR) continue;
+        if (n < 0) switch (std.posix.errno(n)) {
+            .INTR, .AGAIN => continue,
+            else => {},
+        };
         if (n != @sizeOf(Ask)) c._exit(0);
         _ = S.live.fetchAdd(1, .acq_rel);
         const thread = std.Thread.spawn(.{ .stack_size = STACK }, S.one, .{ fd, ask }) catch {
@@ -255,9 +271,14 @@ fn answer(to: c_int, id: u32, dialed: publicdial.Dialed) void {
     var mh = std.mem.zeroes(c.struct_msghdr);
     mh.msg_iov = @ptrCast(&iov);
     mh.msg_iovlen = 1;
+    // Where a socket dies in transit, the end of a pipe goes with it: a bell
+    // that rings once the daemon has both, and also when it never reads them.
+    var bell = [2]c_int{ -1, -1 };
     if (dialed == .fd) {
+        if (comptime platform.sockets_die_in_transit) _ = c.pipe(&bell);
+        const passed = [2]c_int{ dialed.fd, bell[1] };
         mh.msg_control = &cbuf;
-        mh.msg_controllen = @intCast(scmrights.pack(&cbuf, &.{dialed.fd}));
+        mh.msg_controllen = @intCast(scmrights.pack(&cbuf, passed[0..if (bell[1] >= 0) 2 else 1]));
     }
     while (true) {
         const n = c.sendmsg(to, &mh, send_flags);
@@ -272,22 +293,26 @@ fn answer(to: c_int, id: u32, dialed: publicdial.Dialed) void {
         };
         break;
     }
-    if (dialed == .fd) _ = c.close(dialed.fd);
+    // That send may have taken the only word of the daemon's end, and `serve`
+    // would wait for ever.
+    if (platform.controlPeerGone(to)) c._exit(0);
+    if (dialed != .fd) return;
+    if (comptime platform.sockets_die_in_transit) {
+        _ = c.close(bell[1]);
+        // Without a pipe this waits the whole time.
+        var pfd = c.struct_pollfd{ .fd = bell[0], .events = c.POLLIN, .revents = 0 };
+        while (c.poll(&pfd, 1, HOLD_MS) < 0 and std.posix.errno(@as(c_int, -1)) == .INTR) {}
+        _ = c.close(bell[0]);
+    }
+    _ = c.close(dialed.fd);
 }
 
 test "a public stream never connects to this host or a private network" {
     const t = std.testing;
-    const lfd = platform.socketCloexec(c.AF_INET, c.SOCK_STREAM, 0);
-    try t.expect(lfd >= 0);
+    const at = try testListener();
+    const lfd = at.fd;
+    const port = at.port;
     defer _ = c.close(lfd);
-    var sa = std.mem.zeroes(c.struct_sockaddr_in);
-    sa.sin_family = c.AF_INET;
-    sa.sin_addr.s_addr = std.mem.nativeToBig(u32, c.INADDR_LOOPBACK);
-    var len: c.socklen_t = @sizeOf(c.struct_sockaddr_in);
-    try t.expectEqual(@as(c_int, 0), c.bind(lfd, @ptrCast(&sa), len));
-    try t.expectEqual(@as(c_int, 0), c.listen(lfd, 4));
-    try t.expectEqual(@as(c_int, 0), c.getsockname(lfd, @ptrCast(&sa), &len));
-    const port = std.mem.bigToNative(u16, sa.sin_port);
 
     const d = try testdaemon.bare(.broker);
     defer d.deinit();
@@ -321,6 +346,21 @@ test "a public stream never connects to this host or a private network" {
     try testAsk(d, cl, try std.fmt.bufPrint(&req_buf, "{{\"req\":11,\"host\":\"127.0.0.1\",\"port\":{d}}}", .{port}));
     try t.expectEqual(@as(usize, 2), d.channels.items.len);
 
+    // The same when a further stream meets its end before the poll does.
+    _ = c.kill(d.streams.pid, c.SIGSTOP);
+    handleStream(d, cl, try std.fmt.bufPrint(&req_buf, "{{\"req\":13,\"host\":\"127.0.0.1\",\"port\":{d}}}", .{port}));
+    _ = c.kill(d.streams.pid, c.SIGKILL);
+    for (0..2_000) |_| {
+        cl.wbuf.clearRetainingCapacity();
+        handleStream(d, cl, try std.fmt.bufPrint(&req_buf, "{{\"req\":14,\"host\":\"127.0.0.1\",\"port\":{d}}}", .{port}));
+        if (cl.wbuf.items.len > 0) break;
+        _ = c.usleep(5_000);
+    }
+    try testdaemon.expectAnswer(cl, .stream_reply, "cannot open more");
+    try d.tick(0);
+    try t.expectEqual(@as(usize, 0), d.streams.waiting.items.len);
+    try t.expect(!d.streams.running());
+
     // A client that left meanwhile gets no channel.
     handleStream(d, cl, try std.fmt.bufPrint(&req_buf, "{{\"req\":12,\"host\":\"127.0.0.1\",\"port\":{d}}}", .{port}));
     cl.dead = true;
@@ -331,6 +371,91 @@ test "a public stream never connects to this host or a private network" {
     try t.expect(d.streams.running());
     d.streams.rest(clock.nowMs() + 2 * REST_MS);
     try t.expect(!d.streams.running());
+}
+
+test "a connected socket reaches the daemon alive, and the dialer keeps none of it" {
+    const t = std.testing;
+    platform.ignoreSigpipe();
+    const at = try testListener();
+    defer _ = c.close(at.fd);
+    const d = try testdaemon.bare(.broker);
+    defer d.deinit();
+    const cl = try testdaemon.client(d, 5);
+    var req_buf: [96]u8 = undefined;
+    handleStream(d, cl, try std.fmt.bufPrint(&req_buf, "{{\"req\":1,\"host\":\"127.0.0.1\",\"port\":{d}}}", .{at.port}));
+    var pfd = c.struct_pollfd{ .fd = d.streams.fd, .events = c.POLLIN, .revents = 0 };
+    try t.expect(c.poll(&pfd, 1, 10_000) > 0);
+
+    // The answer is queued, and any AF_UNIX socket that closes now has
+    // Darwin collect what only a queued message holds.
+    _ = c.usleep(20_000);
+    var other: [2]c_int = undefined;
+    try t.expectEqual(@as(c_int, 0), platform.socketpairCloexec(&other));
+    for (other) |fd| _ = c.close(fd);
+    _ = c.usleep(20_000);
+    try testAnswer(d);
+    try t.expectEqual(@as(usize, 1), d.channels.items.len);
+    const ch = d.channels.items[0];
+    const far = c.accept(at.fd, null, null);
+    try t.expect(far >= 0);
+    defer _ = c.close(far);
+    var byte: [1]u8 = undefined;
+    try t.expectEqual(@as(isize, 1), c.send(far, "x", 1, send_flags));
+    pfd = .{ .fd = ch.fd, .events = c.POLLIN, .revents = 0 };
+    try t.expect(c.poll(&pfd, 1, 5_000) > 0);
+    try t.expectEqual(@as(isize, 1), c.recv(ch.fd, &byte, 1, 0));
+
+    // The daemon hangs up, and the far end hears it: nobody else has it.
+    _ = c.close(ch.fd);
+    ch.fd = -1;
+    pfd = .{ .fd = far, .events = c.POLLIN, .revents = 0 };
+    try t.expect(c.poll(&pfd, 1, 5_000) > 0);
+    try t.expectEqual(@as(isize, 0), c.recv(far, &byte, 1, 0));
+}
+
+test "a dialer goes with its daemon, while it waits and when an answer is what meets the end" {
+    const t = std.testing;
+    for ([_]bool{ true, false }) |waits| {
+        var pair: [2]c_int = undefined;
+        try t.expectEqual(@as(c_int, 0), platform.controlSocketpair(&pair, 4096));
+        if (!waits) _ = c.close(pair[0]);
+        const pid = c.fork();
+        if (pid == 0) {
+            if (waits) _ = c.close(pair[0]) else answer(pair[1], 1, .{ .failed = .refused });
+            serve(pair[1]);
+        }
+        _ = c.close(pair[1]);
+        if (waits) {
+            _ = c.usleep(100_000);
+            _ = c.close(pair[0]);
+        }
+        try t.expect(pid > 0);
+        const until = clock.nowMs() + 10_000;
+        while (c.waitpid(pid, null, c.WNOHANG) == 0) {
+            if (clock.nowMs() > until) {
+                _ = c.kill(pid, c.SIGKILL);
+                _ = c.waitpid(pid, null, 0);
+                return error.DialerStayed;
+            }
+            _ = c.usleep(5_000);
+        }
+    }
+}
+
+/// A listener on this host for a stream to connect to.
+fn testListener() !struct { fd: c_int, port: u16 } {
+    const t = std.testing;
+    const lfd = platform.socketCloexec(c.AF_INET, c.SOCK_STREAM, 0);
+    try t.expect(lfd >= 0);
+    errdefer _ = c.close(lfd);
+    var sa = std.mem.zeroes(c.struct_sockaddr_in);
+    sa.sin_family = c.AF_INET;
+    sa.sin_addr.s_addr = std.mem.nativeToBig(u32, c.INADDR_LOOPBACK);
+    var len: c.socklen_t = @sizeOf(c.struct_sockaddr_in);
+    try t.expectEqual(@as(c_int, 0), c.bind(lfd, @ptrCast(&sa), len));
+    try t.expectEqual(@as(c_int, 0), c.listen(lfd, 4));
+    try t.expectEqual(@as(c_int, 0), c.getsockname(lfd, @ptrCast(&sa), &len));
+    return .{ .fd = lfd, .port = std.mem.bigToNative(u16, sa.sin_port) };
 }
 
 fn testAsk(d: *Daemon, cl: *Client, request: []const u8) !void {

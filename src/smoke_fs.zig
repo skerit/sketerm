@@ -4877,12 +4877,14 @@ fn fileSize(path: []const u8) u64 {
 fn trashStage(allocator: std.mem.Allocator, sock_path: []const u8) void {
     const VIEW = 31;
     var pb: [4][4096]u8 = undefined;
-    const data = std.mem.trimEnd(u8, std.mem.span(c.getenv("XDG_DATA_HOME")), "/");
+    // Resolved, as the daemon answers: see `mkTmpDir`.
+    mkdirAt(std.mem.span(c.getenv("XDG_DATA_HOME")));
+    var data_buf: [4096]u8 = undefined;
+    const data = std.mem.span(@as([*:0]const u8, @ptrCast(c.realpath(c.getenv("XDG_DATA_HOME"), &data_buf) orelse fail("trash: resolve the data folder"))));
     const trash = std.fmt.bufPrintSentinel(&pb[0], "{s}/Trash", .{data}, 0) catch unreachable;
     const files = std.fmt.bufPrintSentinel(&pb[1], "{s}/files", .{trash}, 0) catch unreachable;
     var dbuf: [64]u8 = undefined;
     const dir = mkTmpDir(&dbuf, "trash");
-    mkdirAt(data);
     if (c.access(trash, c.F_OK) == 0) fail("trash: another stage made one already");
     var fs = fsdrive.Fs.connect(allocator, sock_path) catch fail("trash fs connect");
     defer fs.deinit();

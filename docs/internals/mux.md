@@ -106,6 +106,15 @@ not when it was started. A thread in the daemon itself is no way out: session wo
 that never exec, and would inherit whatever lock it held. `closeInheritedBrokerFds` runs in the
 dialer too, or it would keep the daemon's sockets open.
 
+On macOS a socket in transit dies once its sender has closed it (docs/lifecycle.md "Broker
+restarts", *Sockets in transit*), and the dialer lives on, so nothing tells it by itself that the
+daemon has one. The answer therefore carries a second descriptor there, the write end of a pipe.
+The daemon closes it as soon as it has read the message, and the kernel does when the message is
+dropped with the daemon's end; the thread waits for that EOF, 30 s at most, before it closes its
+copy. Pipes do not die in transit. Nor does the daemon's end wake a `recv` there that waits already,
+so an idle dialer looks once a second; and one whose answer is what meets the closed daemon ends
+itself, because that end is reported only once.
+
 ## Debugger access is a daemon privilege (`app_debug`)
 
 Linux Yama (`ptrace_scope=1`, the distro default) lets only an ANCESTOR trace a process, and a
@@ -730,7 +739,11 @@ forwards an attached client's request as `N` and answers that client from the br
 result. No two-phase transaction, no alias cap, no kill-on-missing-ack — the broker's record is
 what routes, so a worker that misses the `R` only shows a stale display name. Broker/worker
 control datagrams are plain `sendmsg`; the one whose loss a client can see is the `A` client-fd
-handoff, and that failure is reported to the client instead of dropping the descriptor. A newly
+handoff, and that failure is reported to the client instead of dropping the descriptor. On macOS
+a handed-over socket can also die unread, so the broker holds a copy until the worker's `H`
+(`Worker.holdInTransit`, docs/lifecycle.md "Broker restarts"); any new code that passes a socket
+and closes its own copy needs the same. A closed peer is reported there once, to a send as well as
+a receive, so code that polls a control channel also asks `platform.controlPeerGone`. A newly
 forked worker must close every inherited broker descriptor, or its duplicate can suppress client
 EOF. The listener exports a physical canonical absolute socket path, resolving symlinked
 existing parents while preserving a nonexistent leaf. Fs-job journals live under

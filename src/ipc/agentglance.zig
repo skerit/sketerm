@@ -5,7 +5,9 @@
 //! GTK-free so both test roots cover it; the widgets are `ui/agentbadge.zig`.
 
 const std = @import("std");
+const c = @import("../c.zig").c;
 const vocab = @import("../agent/vocab.zig");
+const sockpath = @import("../mux/sockpath.zig");
 const sshroute = @import("../mux/sshroute.zig");
 const Attention = vocab.Attention;
 
@@ -108,7 +110,7 @@ pub fn runsIn(o: Origin, p: PaneSession, default_socket: []const u8) bool {
         (if (std.mem.startsWith(u8, h, "sock:")) h["sock:".len..] else return false)
     else
         default_socket;
-    return std.mem.eql(u8, socket, pane_socket);
+    return sockpath.sameSocket(socket, pane_socket);
 }
 
 /// The pane titlebar chip, derived from a tally.
@@ -302,6 +304,25 @@ test "a local server runs in the pane on its exact daemon and session" {
     try testing.expect(!runsIn(.{}, .{ .host = null, .session = "s12-1" }, def));
     try testing.expect(!runsIn(.{ .session = "s12-1" }, .{ .host = null, .session = "s12-1" }, def));
     try testing.expect(!runsIn(.{ .session = "", .session_socket = def }, .{ .host = null, .session = "" }, def));
+}
+
+test "a pane is found by its daemon's own spelling of the socket" {
+    const pathz = @import("../util/pathz.zig");
+    const td = pathz.TempDir.make("glance") orelse return error.SkipZigTest;
+    defer td.remove();
+    var link_buf: [96]u8 = undefined;
+    const link = try std.fmt.bufPrintSentinel(&link_buf, "{s}/link", .{td.path()}, 0);
+    try testing.expectEqual(@as(c_int, 0), c.symlink(".", link.ptr));
+    var def_buf: [128]u8 = undefined;
+    const def = try std.fmt.bufPrint(&def_buf, "{s}/mux.sock", .{link});
+    // What a session's $SKETERM_MUX_SOCKET holds.
+    const exported = try sockpath.canonicalSocketPath(testing.allocator, def);
+    defer testing.allocator.free(exported);
+    const o: Origin = .{ .session = "s12-1", .session_socket = exported };
+    try testing.expect(runsIn(o, .{ .host = null, .session = "s12-1" }, def));
+    var spec_buf: [160]u8 = undefined;
+    const spec = try std.fmt.bufPrint(&spec_buf, "sock:{s}", .{def});
+    try testing.expect(runsIn(o, .{ .host = spec, .session = "s12-1" }, "/run/user/1/sketerm/mux.sock"));
 }
 
 test "a remote server runs in panes on the per-user daemon of the machine that reported it" {
