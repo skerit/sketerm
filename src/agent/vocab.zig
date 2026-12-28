@@ -226,6 +226,72 @@ pub const RefuseReason = enum {
     }
 };
 
+/// What became of taking a message back (`peer_retract`), for one recipient.
+pub const RetractOutcome = enum {
+    /// Gone for good: its session was never given it and never will be.
+    retracted,
+    /// Its session was given it before, so it cannot be taken back.
+    already_read,
+    /// No message of that id was sent by who asks.
+    unknown_id,
+    /// Nobody could say (`RetractReason`): it may have been read, or still
+    /// be. Never a success.
+    not_confirmed,
+};
+
+/// Why a retraction is `not_confirmed`.
+pub const RetractReason = enum {
+    /// It left for another computer whose link is down now.
+    link_down,
+    /// The daemon of its recipient's computer predates retractions.
+    older_daemon,
+    /// The recipient's server holds it and predates retractions.
+    older_server,
+    /// The recipient's server holds it and lost its daemon.
+    server_away,
+    /// Who holds it did not answer in time.
+    no_answer,
+    /// Nobody can speak for all who had it (`peerledger.Had.unclear`), or
+    /// whoever has it does not know it.
+    no_record,
+    /// It was taken away but the disk refused to keep that.
+    not_saved,
+
+    /// The clause a sender reads after the outcome.
+    pub fn describe(self: RetractReason) []const u8 {
+        return switch (self) {
+            .link_down => "it left for a computer whose link is down now",
+            .older_daemon => "it left for a computer whose sketerm daemon is too old to take a message back",
+            .older_server => "its session's sketerm server has it and is too old to give a message back",
+            .server_away => "its session's sketerm server has it and is not connected to its daemon now",
+            .no_answer => "whoever has it did not answer in time",
+            .no_record => "it had been handed on, and nobody can say for certain that it was not shown",
+            .not_saved => "it was taken away, but the disk refused to note that, so it may come back when the daemon restarts",
+        };
+    }
+};
+
+/// Where a sent message that nobody is known to have read is now.
+pub const WaitsAt = enum {
+    /// In its recipient's mailbox; no server of that session has it.
+    mailbox,
+    /// Held by its session's server, which has not shown it.
+    server,
+    /// On this computer, for one that is not reachable.
+    outbox,
+    /// It left for another computer, which has not said that it was read.
+    away,
+
+    pub fn describe(self: WaitsAt) []const u8 {
+        return switch (self) {
+            .mailbox => "waits in its mailbox",
+            .server => "with its session's server, not shown yet",
+            .outbox => "waits here until that computer is reachable",
+            .away => "on that computer; not known to have been read",
+        };
+    }
+};
+
 /// The state of the link to one federated host.
 pub const PeerLink = enum {
     up,
@@ -648,6 +714,8 @@ test "peer vocabulary: every state ranked except unknown, every reason described
     for (std.enums.values(RefuseReason)) |r| try t.expect(r.describe().len > 0);
     for (std.enums.values(PeerUnavailable)) |r| try t.expect(r.describe().len > 0);
     for (std.enums.values(PeerLinkWhy)) |w| try t.expect(w.label().len > 0);
+    for (std.enums.values(RetractReason)) |r| try t.expect(r.describe().len > 0);
+    for (std.enums.values(WaitsAt)) |w| try t.expect(w.describe().len > 0);
     try t.expectEqualStrings("waiting_user", names(PeerState)[3]);
     try t.expectEqual(@as(usize, 5), names(PeerOutcome).len);
     try t.expect(RefuseReason.host_unreachable.queues());
