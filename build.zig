@@ -733,6 +733,18 @@ pub fn build(b: *std.Build) void {
     const smoke_columns_step = b.step("smoke-columns", "A file view's columns never starve the Name column: grip drags into GTK's autoscroll edge, squeezes (headless, no X)");
     smoke_columns_step.dependOn(&smoke_columns_run.step);
 
+    // The unit tests that need a screen (src/smoke_unit_screen.zig).
+    const smoke_unit_screen_mod = dev.module(b, target, "src/smoke_unit_screen.zig");
+    configureSysDeps(b, smoke_unit_screen_mod, cbindings_mod);
+    smoke_unit_screen_mod.addImport("build_options", dev.glib_opts);
+    addVideo(b, smoke_unit_screen_mod);
+    const smoke_unit_screen = dev.executable(b, "sketerm-smoke-unit-screen", smoke_unit_screen_mod);
+    const smoke_unit_screen_run = b.addRunArtifact(smoke_unit_screen);
+    dev_bins.drive(smoke_unit_screen_run, &.{dev_bins.mux});
+    smoke_unit_screen_run.setCwd(b.path("."));
+    const smoke_unit_screen_step = b.step("smoke-unit-screen", "The unit tests that need a screen, on a display session of their own (headless, no X)");
+    smoke_unit_screen_step.dependOn(&smoke_unit_screen_run.step);
+
     // Sidebar drives smoke — `zig build smoke-drives`. A stick plugged
     // in on a fake UDisks2 (private bus) appears, mounts, ejects and
     // unlocks from the file manager's sidebar (src/smoke_drives.zig).
@@ -1029,6 +1041,8 @@ pub fn build(b: *std.Build) void {
         .use_llvm = dev.use_llvm,
         .use_lld = dev.use_lld,
     });
+    smoke_unit_screen_run.addArg("--tests");
+    smoke_unit_screen_run.addArtifactArg(tests);
     const test_roots = b.addSystemCommand(&.{"bash"});
     test_roots.addFileArg(b.path("dist/test-test-roots.sh"));
     test_roots.has_side_effects = true;

@@ -23,6 +23,7 @@ const rigs = struct {
     pub const @"smoke-stream" = @import("smoke_stream.zig");
     pub const @"smoke-transparency" = @import("smoke_transparency.zig");
     pub const @"smoke-tree" = @import("smoke_tree.zig");
+    pub const @"smoke-unit-screen" = @import("smoke_unit_screen.zig");
     pub const @"smoke-usage" = @import("smoke_usage.zig");
     pub const @"smoke-webax" = @import("smoke_webax.zig");
 };

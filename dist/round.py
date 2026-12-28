@@ -60,6 +60,7 @@ RIGS = {
     **{name: Rig(**WINDOW) for name in (
         "smoke-agents-gui", "smoke-atspi", "smoke-columns", "smoke-drives", "smoke-edsession", "smoke-files",
         "smoke-machines", "smoke-split", "smoke-tree", "smoke-usage")},
+    "smoke-unit-screen": Rig("rigs-gui", "mux unit", [*DRIVE, "--tests", str(BIN / "unit-tests")], "window"),
     "smoke-stream": Rig("rigs-gui", "mux"),
     "smoke-webax": Rig("rigs-gui", ""),
     "smoke-cell": Rig("rigs-gui", ""),

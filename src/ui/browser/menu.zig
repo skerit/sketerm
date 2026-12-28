@@ -1554,10 +1554,16 @@ test "prepareAnchoredPopover parents the popover on its anchor until it closes" 
     defer c.g_object_unref(popover);
 
     prepareAnchoredPopover(popover, anchor);
-    // 1. Parented on the anchor, and an unrealized anchor has no bounds to point at.
+    // 1. Parented on the anchor, and pointing at the whole of it.
     try t.expect(c.gtk_widget_get_parent(popover) == anchor);
+    var bounds: c.graphene_rect_t = undefined;
+    try t.expect(c.gtk_widget_compute_bounds(anchor, anchor, &bounds) != 0);
     var rect: c.GdkRectangle = undefined;
-    try t.expect(c.gtk_popover_get_pointing_to(@ptrCast(popover), &rect) == 0);
+    try t.expect(c.gtk_popover_get_pointing_to(@ptrCast(popover), &rect) != 0);
+    try t.expectEqual(@as(c_int, @intFromFloat(bounds.origin.x)), rect.x);
+    try t.expectEqual(@as(c_int, @intFromFloat(bounds.origin.y)), rect.y);
+    try t.expectEqual(@as(c_int, @intFromFloat(bounds.size.width)), rect.width);
+    try t.expectEqual(@as(c_int, @intFromFloat(bounds.size.height)), rect.height);
     // 2. Closing unparents it, so the anchor can be destroyed without it.
     c.g_signal_emit_by_name(popover, "closed");
     try t.expect(c.gtk_widget_get_parent(popover) == null);

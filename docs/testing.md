@@ -206,6 +206,7 @@ first.
 | `zig build smoke-e2e`      | the real GUI: input, panes, layout restore, panels, editor, cast playback, dead keys |
 | `zig build smoke-lsp-gui`  | the real editor against a real language server          |
 | `zig build smoke-atspi`    | terminal-pane accessibility on a private a11y bus       |
+| `zig build smoke-unit-screen` | the unit tests of `src/ui` with a screen: `zig build test` skips those that ask for `SKETERM_TEST_BROWSER_UI` and its like |
 | `zig build smoke-a11y`     | macOS NSAccessibility round-trip (native macOS only)    |
 | `zig build measure-web`    | browser latency and sharpness measurement               |
 

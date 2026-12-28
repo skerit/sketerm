@@ -1,6 +1,7 @@
 //! Zig's own test runner for a share of the tests, with folders of its own.
 //! `--share=2/4` leaves every fourth test, from the second on: build.zig starts
-//! one process per share, side by side. The compiler's runner does everything
+//! one process per share, side by side. `--only=ui.` leaves those whose names
+//! begin so. The compiler's runner does everything
 //! else, so leak checks, seeds and what a failure or a crash says are standard.
 const std = @import("std");
 const builtin = @import("builtin");
@@ -16,9 +17,12 @@ pub fn main(init: std.process.Init.Minimal) void {
     var args: [16][*:0]const u8 = undefined;
     var count: usize = 0;
     for (init.args.vector) |arg| {
-        const flag = "--share=";
-        if (std.mem.startsWith(u8, std.mem.span(arg), flag)) {
-            take(std.mem.span(arg)[flag.len..]);
+        const share = "--share=";
+        const only = "--only=";
+        if (std.mem.startsWith(u8, std.mem.span(arg), share)) {
+            take(std.mem.span(arg)[share.len..]);
+        } else if (std.mem.startsWith(u8, std.mem.span(arg), only)) {
+            takeNamed(std.mem.span(arg)[only.len..]);
         } else {
             args[count] = arg;
             count += 1;
@@ -42,6 +46,19 @@ fn take(text: []const u8) void {
         mine[count] = all[i];
         count += 1;
     }
+    builtin.test_functions = mine[0..count];
+}
+
+/// None at all is an error: a prefix that no longer fits would pass unseen.
+fn takeNamed(prefix: []const u8) void {
+    const all = builtin.test_functions;
+    const mine = std.heap.page_allocator.alloc(@TypeOf(all[0]), all.len) catch @panic("OOM");
+    var count: usize = 0;
+    for (all) |it| if (std.mem.startsWith(u8, it.name, prefix)) {
+        mine[count] = it;
+        count += 1;
+    };
+    if (count == 0) std.process.fatal("--only={s}: no test has such a name", .{prefix});
     builtin.test_functions = mine[0..count];
 }
 
