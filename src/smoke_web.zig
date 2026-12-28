@@ -3988,16 +3988,20 @@ const RigBridge = struct {
                 self.mux.send(.chan_data, msg[0 .. 4 + @as(usize, @intCast(n))]);
             }
             if (fds[0].revents & (c.POLLIN | c.POLLHUP) != 0) {
-                const f = self.mux.next(1000) orelse continue;
-                defer self.gpa.free(f.payload);
-                switch (f.ftype) {
-                    .chan_data => {
-                        if (f.payload.len < 4) continue;
-                        if (std.mem.readInt(u32, f.payload[0..4], .little) != self.chan) continue;
-                        writeAllFd(self.fd, f.payload[4..]);
-                    },
-                    .chan_close => return,
-                    else => {},
+                // One read may bring several frames, and no poll wakes for
+                // those that are here already.
+                var wait_ms: i64 = 1000;
+                while (self.mux.next(wait_ms)) |f| : (wait_ms = 0) {
+                    defer self.gpa.free(f.payload);
+                    switch (f.ftype) {
+                        .chan_data => {
+                            if (f.payload.len < 4) continue;
+                            if (std.mem.readInt(u32, f.payload[0..4], .little) != self.chan) continue;
+                            writeAllFd(self.fd, f.payload[4..]);
+                        },
+                        .chan_close => return,
+                        else => {},
+                    }
                 }
             }
         }
