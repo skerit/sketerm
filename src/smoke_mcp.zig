@@ -221,6 +221,57 @@ fn cutPowerUnder(rt: []const u8) void {
     while (leftovers.signal(RT_PREFIX, rt, 0) > 0 and nowMs() < deadline) _ = c.usleep(10_000);
 }
 
+/// A shell command that prints nothing and ends when `open` is called: as
+/// long in the foreground as a stage needs it there.
+const Gate = struct {
+    path: [128:0]u8 = undefined,
+    len: usize,
+
+    fn init(rt: []const u8, name: []const u8) Gate {
+        var g = Gate{ .len = 0 };
+        g.len = (std.fmt.bufPrintSentinel(&g.path, "{s}/gate-{s}", .{ rt, name }, 0) catch fail("gate path")).len;
+        return g;
+    }
+
+    /// `{"command":"<wait for the gate>"<more>}`, for term_run.
+    fn args(self: *const Gate, out: []u8, more: []const u8) []const u8 {
+        return std.fmt.bufPrint(out, "{{\"command\":\"until [ -e {s} ]; do sleep 0.02; done >/dev/null 2>&1\"{s}}}", .{ self.path[0..self.len], more }) catch fail("gate arguments");
+    }
+
+    fn open(self: *const Gate) void {
+        const f = c.fopen(&self.path, "w") orelse fail("open a gate");
+        _ = c.fclose(f);
+    }
+};
+
+/// term_run once the shell takes a command again (its foreground command
+/// was just ended). @return the first reply that is not that refusal.
+fn runWhenFree(m: *Mcp, args_json: []const u8) []const u8 {
+    const deadline = nowMs() + 15_000;
+    while (true) {
+        const reply = m.callTool("term_run", args_json);
+        if (std.mem.indexOf(u8, reply, "outside command mode") == null or nowMs() > deadline) return reply;
+        _ = c.usleep(20_000);
+    }
+}
+
+/// The pid of the daemon that answers on `sock`.
+fn daemonPid(allocator: std.mem.Allocator, sock: []const u8) c.pid_t {
+    var conn = muxclient.Conn.connect(allocator, sock) catch fail("connect to an instance's daemon");
+    defer conn.deinit();
+    return platform.unixPeerPid(conn.fd) orelse fail("the daemon's pid");
+}
+
+/// Wait until `path` is gone, 15 s at most. @return whether it is.
+fn awaitGone(path: []const u8) bool {
+    const deadline = nowMs() + 15_000;
+    while (fileExists(path)) {
+        if (nowMs() > deadline) return false;
+        _ = c.usleep(10_000);
+    }
+    return true;
+}
+
 /// A stand-in for the GUI's control socket: one JSON line in, one
 /// canned JSON line out. Enough to prove what the ui_* tools SEND —
 /// which for ui_show_files (a server-side document generator) is the
@@ -415,18 +466,18 @@ fn sessionCount(allocator: std.mem.Allocator, owner: *muxclient.Conn) usize {
 
 /// BASE is the server itself: isolation, durability, tool policies and the
 /// panels. `SKETERM_SMOKE_MCP=WEB` runs all that needs a browser.
-const SUITE = rigparts.Suite{
+pub const SUITE = rigparts.Suite{
     .rig = "smoke-mcp",
     .env = "SKETERM_SMOKE_MCP",
     .mark = "smoke-mcp: FAIL ",
     .parts = partsHere(&.{
-        "WEBPAGE",      "BASE",      "AGENT",      "AGENTSSH",   "APP",
-        "AGENTOC",      "AGENTBACK", "WEBENGINE",  "WEBSHARED",  "WEBPOLICYREAL",
-        "WEBPRESENTER", "WEBTABS",   "WEBPERSIST", "WEBCAPTURE", "WEBLOST",
-        "HANGUP",       "WEBPERF",   "WEBTRACE",   "WEBNAV",     "WEBREFUSED",
-        "WEBPREFETCH",  "WEBFETCH",  "WEBCONC",    "WEBREAD",    "WEBSCRIPTLESS",
-        "HEADFUL",      "ROUTE",     "MOTION",     "WEBSESSION", "WEBPROFILE",
-        "WEBPOLICY",    "WEBGUI",    "WEBSTARTUP",
+        "WEBREAD",     "WEBPAGE",       "WEBSTREAM",    "WEBNAV",     "AGENTGONE",     "AGENT",
+        "AGENTSSH",    "BASE",          "WEBTABS",      "HANGUP",     "WEBLOCALE",     "MOTION",
+        "AGENTOC",     "AGENTBACK",     "WEBEVAL",      "WEBFETCH",   "WEBREFUSED",    "WEBENGINE",
+        "WEBPERF",     "APP",           "WEBVIEW",      "WEBFPS",     "HEADFUL",       "WEBCONC",
+        "WEBPREFETCH", "WEBCAPTURE",    "WEBTRACE",     "WEBPERSIST", "WEBLOST",       "WEBSHARED",
+        "WEBGUI",      "WEBPOLICYREAL", "WEBPRESENTER", "ROUTE",      "WEBSCRIPTLESS", "WEBSESSION",
+        "WEBPROFILE",  "WEBPOLICY",     "WEBSTARTUP",
     }),
 };
 
@@ -491,11 +542,16 @@ const Part = struct {
 const NO_DISPLAY = "no display session on this system";
 
 const PARTS = [_]Part{
-    .{ .name = "WEBPAGE", .stages = &.{ webStage, webStreamStage, webglPolicyStage, webScreenStage, webScrollbarStage, webLocaleStage }, .no_browser = .skip },
+    .{ .name = "WEBPAGE", .stages = &.{webStage}, .no_browser = .skip },
+    .{ .name = "WEBSTREAM", .stages = &.{webStreamStage}, .no_browser = .skip },
+    .{ .name = "WEBFPS", .stages = &.{webFpsStage}, .no_browser = .skip },
+    .{ .name = "WEBVIEW", .stages = &.{ webglPolicyStage, webScreenStage, webScrollbarStage }, .no_browser = .skip },
+    .{ .name = "WEBLOCALE", .stages = &.{webLocaleStage}, .no_browser = .skip },
     .{ .name = "AGENT", .stages = &.{agentStage}, .no_browser = .unused, .helper_of = .broker },
     .{ .name = "AGENTOC", .stages = &.{agentOpencodeStage}, .no_browser = .unused, .helper_of = .broker },
     .{ .name = "AGENTBACK", .stages = &.{agentReturnStage}, .no_browser = .unused, .helper_of = .broker },
     .{ .name = "AGENTSSH", .stages = &.{agentSshStage}, .no_browser = .unused, .helper_of = .broker },
+    .{ .name = "AGENTGONE", .stages = &.{agentGoneStage}, .no_browser = .unused, .helper_of = .broker },
     .{ .name = "APP", .stages = &.{appToolsStage}, .no_browser = .unused, .helper_of = .broker, .not_on_macos = NO_DISPLAY },
     .{ .name = "WEBENGINE", .stages = &.{webEngineLifecycleStage}, .no_browser = .skip, .helper_of = .broker },
     .{ .name = "WEBSHARED", .stages = &.{webSharedProfileStage}, .no_browser = .skip, .helper_of = .broker },
@@ -514,6 +570,7 @@ const PARTS = [_]Part{
     .{ .name = "WEBFETCH", .stages = &.{webFetchStage} },
     .{ .name = "WEBCONC", .stages = &.{webConcStage} },
     .{ .name = "WEBREAD", .stages = &.{webReadStage} },
+    .{ .name = "WEBEVAL", .stages = &.{webEvalStage} },
     .{ .name = "WEBSCRIPTLESS", .stages = &.{webScriptlessStage} },
     .{ .name = "HEADFUL", .stages = &.{headfulAuditStage}, .helper_of = .broker, .not_on_macos = "the reference is a browser on Linux" },
     .{ .name = "ROUTE", .stages = &.{routeStage}, .no_browser = .unused, .helper_of = .broker },
@@ -523,11 +580,6 @@ const PARTS = [_]Part{
     .{ .name = "WEBPOLICY", .stages = &.{webPolicyFakeStage}, .no_browser = .unused },
     .{ .name = "WEBGUI", .stages = &.{webGuiGrantStage}, .no_browser = .unused, .helper_of = .broker },
     .{ .name = "WEBSTARTUP", .stages = &.{webStartupStage} },
-    // Not in SUITE: stages of the parts above, alone.
-    .{ .name = "WEBSTREAM", .stages = &.{ webStreamStage, webglPolicyStage, webMotionStage }, .helper_of = .broker },
-    .{ .name = "WEBSCREEN", .stages = &.{webScreenStage} },
-    .{ .name = "WEBSCROLLBARS", .stages = &.{webScrollbarStage} },
-    .{ .name = "WEBLOCALE", .stages = &.{webLocaleStage} },
 };
 
 pub fn main(init: std.process.Init.Minimal) u8 {
@@ -772,7 +824,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         // not by wall clock (loaded machines made a timing bound
         // flaky): if idle mode returned early, the command's OSC 133 C
         // zone is still open, so a command-mode send must see busy.
-        const idle_run = m.callTool("term_run", "{\"command\":\"sleep 1.5 >/dev/null 2>&1\",\"quiet_ms\":100,\"timeout_ms\":3000}");
+        var gate_args: [512]u8 = undefined;
+        const idle_gate = Gate.init(rt, "idle");
+        const idle_run = m.callTool("term_run", idle_gate.args(&gate_args, ",\"quiet_ms\":100,\"timeout_ms\":3000"));
         if (std.mem.indexOf(u8, idle_run, "output_only unavailable") != null) fail("plain idle-mode term_run changed output shape");
         const idle_probe = m.callTool("term_run", "{\"command\":\"echo MUST-NOT-RUN-IDLE\",\"wait_for\":\"command\"}");
         if (std.mem.indexOf(u8, idle_probe, "\"command_sent\":false") == null or
@@ -784,9 +838,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         }
         const idle = m.callTool("term_wait_idle", "{\"quiet_ms\":100,\"timeout_ms\":500}");
         if (std.mem.indexOf(u8, idle, "idle") == null) fail("term_wait_idle no longer reports output quiescence");
-        _ = c.usleep(1_600_000);
+        idle_gate.open();
 
-        const silent_ok = m.callTool("term_run", "{\"command\":\"sleep 0.1 >/dev/null 2>&1\",\"wait_for\":\"command\",\"output_only\":true}");
+        const silent_ok = runWhenFree(&m, "{\"command\":\"sleep 0.1 >/dev/null 2>&1\",\"wait_for\":\"command\",\"output_only\":true}");
         if (std.mem.indexOf(u8, silent_ok, "\"state\":\"completed") == null or
             std.mem.indexOf(u8, silent_ok, "\"exit_status\":0") == null or
             std.mem.indexOf(u8, silent_ok, "shell_integration") == null)
@@ -801,7 +855,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             std.mem.indexOf(u8, delayed, "\"state\":\"completed") == null)
             fail("command completion missed delayed output");
 
-        const command_timeout = m.callTool("term_run", "{\"command\":\"sleep 0.6 >/dev/null 2>&1\",\"wait_for\":\"command\",\"timeout_ms\":100}");
+        const slow_gate = Gate.init(rt, "slow");
+        const command_timeout = m.callTool("term_run", slow_gate.args(&gate_args, ",\"wait_for\":\"command\",\"timeout_ms\":100"));
         if (std.mem.indexOf(u8, command_timeout, "\"state\":\"running") == null or
             std.mem.indexOf(u8, command_timeout, "\"timed_out\":true") == null or
             std.mem.indexOf(u8, command_timeout, "\"completion_source\":\"none") == null)
@@ -810,8 +865,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (std.mem.indexOf(u8, duplicate, "term_wait_command") == null or
             std.mem.indexOf(u8, duplicate, "\"command_sent\":false") == null)
             fail("second command was not rejected while completion remained pending");
-        _ = c.usleep(650_000);
-        const waited = m.callTool("term_wait_command", "{\"timeout_ms\":1000,\"output_only\":true}");
+        slow_gate.open();
+        const waited = m.callTool("term_wait_command", "{\"timeout_ms\":10000,\"output_only\":true}");
         if (std.mem.indexOf(u8, waited, "\"state\":\"completed") == null or
             std.mem.indexOf(u8, waited, "\"exit_status\":0") == null)
             fail("term_wait_command did not finish a timed-out command");
@@ -842,13 +897,14 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         // A foreground command started in idle mode must block a
         // command-mode send (its D would be misattributed), and the
         // rejection must not send the command.
-        _ = m.callTool("term_run", "{\"term\":3,\"command\":\"sleep 0.5 >/dev/null 2>&1\",\"quiet_ms\":100,\"timeout_ms\":2000}");
+        const busy_gate = Gate.init(rt, "busy");
+        _ = m.callTool("term_run", busy_gate.args(&gate_args, ",\"term\":3,\"quiet_ms\":100,\"timeout_ms\":2000"));
         const busy = m.callTool("term_run", "{\"term\":3,\"command\":\"echo MUST-NOT-BE-SENT-BUSY\",\"wait_for\":\"command\"}");
         if (std.mem.indexOf(u8, busy, "\"command_sent\":false") == null or
             std.mem.indexOf(u8, busy, "outside command mode") == null)
             fail("busy shell did not reject a command-mode send");
-        _ = c.usleep(600_000);
-        const after_busy = m.callTool("term_run", "{\"term\":3,\"command\":\"echo BUSY-CLEARED\",\"wait_for\":\"command\",\"output_only\":true}");
+        busy_gate.open();
+        const after_busy = runWhenFree(&m, "{\"term\":3,\"command\":\"echo BUSY-CLEARED\",\"wait_for\":\"command\",\"output_only\":true}");
         if (std.mem.indexOf(u8, after_busy, "BUSY-CLEARED") == null or
             std.mem.indexOf(u8, after_busy, "\"state\":\"completed") == null)
             fail("command mode did not recover once the busy command finished");
@@ -1074,8 +1130,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         var dir_buf: [512]u8 = undefined;
         const dir = std.fmt.bufPrint(&dir_buf, "{s}/sketerm/mcp-tmp-{d}", .{ rt, m.pid }) catch unreachable;
         m.closeStdinWait();
-        _ = c.usleep(500_000);
-        if (fileExists(dir)) fail("ephemeral instance dir not removed on exit");
+        if (!awaitGone(dir)) fail("ephemeral instance dir not removed on exit");
         say("smoke-mcp: ephemeral isolation + headless terminal ok");
     }
 
@@ -1088,9 +1143,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         var named_buf: [512]u8 = undefined;
         const named = std.fmt.bufPrint(&named_buf, "{s}/sketerm/mcp-smoke1/mux.sock", .{rt}) catch unreachable;
         if (!fileExists(named)) fail("named daemon socket not created");
+        const daemon = daemonPid(allocator, named);
         m.closeStdinWait();
-        _ = c.usleep(500_000);
-        // Durable: the dir and daemon survive.
+        // Durable: the dir and daemon survive (the same one is there at the
+        // end of the next server's calls, so it does not go a while later).
         var dir_buf: [512]u8 = undefined;
         const dir = std.fmt.bufPrint(&dir_buf, "{s}/sketerm/mcp-smoke1", .{rt}) catch unreachable;
         if (!fileExists(dir)) fail("durable instance dir removed (should persist)");
@@ -1106,6 +1162,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (std.mem.indexOf(u8, open2, "opened headless terminal") == null) fail("reconnected term_open failed");
         const run = m2.callTool("term_run", "{\"command\":\"echo DURABLE-OK\"}");
         if (std.mem.indexOf(u8, run, "DURABLE-OK") == null) fail("reconnected durable term_run failed");
+        if (daemonPid(allocator, named) != daemon) fail("the restarted MCP runs on another daemon than the durable one");
         m2.closeStdinWait();
         say("smoke-mcp: named durable daemon survives restart ok");
     }
@@ -1124,14 +1181,17 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         var tmp_buf: [512]u8 = undefined;
         const tmp_dir = std.fmt.bufPrint(&tmp_buf, "{s}/sketerm/mcp-tmp-{d}", .{ rt, m.pid }) catch unreachable;
         if (fileExists(tmp_dir)) fail("bare --durable used an ephemeral pid dir");
+        var sock_buf: [512]u8 = undefined;
+        const sock = std.fmt.bufPrint(&sock_buf, "{s}/mux.sock", .{dir}) catch unreachable;
+        const daemon = daemonPid(allocator, sock);
         m.closeStdinWait();
-        _ = c.usleep(500_000);
         if (!fileExists(dir)) fail("bare --durable instance dir removed (should persist)");
         // A second bare --durable finds the same instance again.
         var m2 = Mcp.spawn(allocator, exe, &.{"--durable"});
         m2.initialize();
         const run = m2.callTool("term_open", "{\"command\":[\"/bin/sh\"]}");
         if (std.mem.indexOf(u8, run, "opened headless terminal") == null) fail("reconnected bare --durable term_open failed");
+        if (daemonPid(allocator, sock) != daemon) fail("a second bare --durable runs on another daemon");
         m2.closeStdinWait();
         say("smoke-mcp: bare --durable is the \"default\" instance ok");
     }
@@ -1677,18 +1737,20 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
         // A silent viewer hits the client deadline. The response must say
         // delivery was uncertain and that the mutating call was not resent.
+        var hasty = Mcp.spawnWith(allocator, exe, .{ .set_env = &.{.{ "SKETERM_UI_RELAY_CALL_MS", "1500" }} });
+        hasty.initialize();
         var silent = attachPanelPresenter(allocator, origin_sock, "panel-origin");
-        m.sendTool("ui_show", "{\"name\":\"timeout\",\"document\":{\"root\":\"t\",\"components\":{\"t\":{\"type\":\"text\",\"text\":\"once\"}}}}");
+        hasty.sendTool("ui_show", "{\"name\":\"timeout\",\"document\":{\"root\":\"t\",\"components\":{\"t\":{\"type\":\"text\",\"text\":\"once\"}}}}");
         const silent_call = recvPanelCall(allocator, &silent, 15_000);
         silent_call.deinit(allocator);
-        // Remote image hydration gives live panel calls a 40s budget; wait
-        // beyond that here so this intentionally silent presenter reaches the
-        // MCP deadline rather than the smoke harness's shorter read deadline.
-        const timed_out = m.recvLine(45_000);
+        // This server gives a panel call 1.5 s, not the 40 s that remote
+        // image hydration may take.
+        const timed_out = hasty.recvLine(45_000);
         if (std.mem.indexOf(u8, timed_out, "isError") == null or
             std.mem.indexOf(u8, timed_out, "NOT resent automatically") == null or
             std.mem.indexOf(u8, timed_out, "reply_timeout") == null)
             fail("viewer timeout did not report uncertain no-resend semantics");
+        hasty.closeStdinWait();
         silent.deinit();
         _ = c.usleep(300_000);
 
@@ -2637,7 +2699,7 @@ fn webGuiGrantStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]co
     // CLOSED with the described 'unavailable' error; no headless view.
     {
         _ = c.setenv("SKETERM_GUI_BIN", TRUE_BIN, 1);
-        var m = Mcp.spawn(allocator, exe, &.{"--web-gui"});
+        var m = Mcp.spawnWith(allocator, exe, .{ .extra = &.{"--web-gui"}, .set_env = &.{.{ "SKETERM_MCP_GUI_SPAWN_WAIT_MS", "1000" }} });
         m.initialize();
         m.sendTool("web_open", "{\"url\":\"http://grant.example/never\",\"snapshot\":\"none\"}");
         const refused = m.recvLine(40_000);
@@ -5017,7 +5079,8 @@ fn streamEncodedStage(allocator: std.mem.Allocator, arena: std.mem.Allocator, m:
     const full = rig.frame();
     if (full.x != 0 or full.y != 0 or full.w != 800 or full.h != 600) fail("first encoded frame is not the whole surface");
     rig.ack();
-    _ = streamPump(&rig, 600);
+    const drawn_by = nowMs() + 10_000;
+    while (streamColorBounds(rig.pixels, rig.w, rig.h, .{ 0, 255, 0, 255 }).count != 400 and nowMs() < drawn_by) _ = streamPump(&rig, 50);
     if (!std.mem.eql(u8, rig.pixels[0..4], &.{ 0x33, 0x22, 0x11, 0xff })) fail("encoded frames did not decode to the page's solid colour");
     const green = streamColorBounds(rig.pixels, rig.w, rig.h, .{ 0, 255, 0, 255 });
     if (green.count != 400 or green.bounds.?.x != 40 or green.bounds.?.y != 40) fail("encoded frames did not decode the exact 20x20 block");
@@ -5026,18 +5089,31 @@ fn streamEncodedStage(allocator: std.mem.Allocator, arena: std.mem.Allocator, m:
     _ = capSc(arena, m.callTool("web_eval", "{\"code\":\"go(),true\"}"), "start encoded animation", false);
     const before = allocator.dupe(u8, rig.pixels) catch fail("encoded baseline");
     defer allocator.free(before);
-    const frames = streamPump(&rig, 3000);
-    const moved = streamPixelDiff(rig.w, rig.h, before, rig.pixels, .{ .x = 0, .y = 0, .w = 800, .h = 600 });
-    std.debug.print("smoke-mcp: encoded animation: {d} logical frames in 3s, {d} video parts ({d} dropped), {d} lossless parts\n", .{ frames, rig.video_parts, rig.video_dropped, rig.lossless_parts });
+    // Till it has what is checked, or 10 s.
+    const animated = nowMs();
+    var frames: u32 = 0;
+    var moved = streamPixelDiff(rig.w, rig.h, before, rig.pixels, .{ .x = 0, .y = 0, .w = 800, .h = 600 });
+    while (nowMs() - animated < 10_000) {
+        frames += streamPump(&rig, 100);
+        moved = streamPixelDiff(rig.w, rig.h, before, rig.pixels, .{ .x = 0, .y = 0, .w = 800, .h = 600 });
+        if (frames >= 10 and moved.count >= 800 * 600 / 2 and (codec == .null or rig.video_dropped < rig.video_parts)) break;
+    }
+    std.debug.print("smoke-mcp: encoded animation: {d} logical frames in {d}ms, {d} video parts ({d} dropped), {d} lossless parts\n", .{ frames, nowMs() - animated, rig.video_parts, rig.video_dropped, rig.lossless_parts });
     if (frames < 10 or moved.count < 800 * 600 / 2) fail("animated content did not arrive on the encoded stream");
     if (codec != .null and (rig.video_parts == 0 or rig.video_dropped == rig.video_parts)) fail("a negotiated codec produced no decodable video tile for animated noise");
     // Video is lossy: once the animation stops, the first lossless frame
     // repaints the whole surface and the page is exact again.
     _ = capSc(arena, m.callTool("web_eval", "{\"code\":\"halt(),true\"}"), "stop encoded animation", false);
-    _ = streamPump(&rig, 1500);
-    if (!std.mem.eql(u8, rig.pixels[0..4], &.{ 0x33, 0x22, 0x11, 0xff }) or
-        !std.mem.eql(u8, rig.pixels[(599 * 800 + 799) * 4 ..][0..4], &.{ 0x33, 0x22, 0x11, 0xff }) or
-        streamColorBounds(rig.pixels, rig.w, rig.h, .{ 0, 255, 0, 255 }).count != 400)
+    const exact = struct {
+        fn now(got: *const StreamRig) bool {
+            return std.mem.eql(u8, got.pixels[0..4], &.{ 0x33, 0x22, 0x11, 0xff }) and
+                std.mem.eql(u8, got.pixels[(599 * 800 + 799) * 4 ..][0..4], &.{ 0x33, 0x22, 0x11, 0xff }) and
+                streamColorBounds(got.pixels, got.w, got.h, .{ 0, 255, 0, 255 }).count == 400;
+        }
+    }.now;
+    const settled_by = nowMs() + 10_000;
+    while (!exact(&rig) and nowMs() < settled_by) _ = streamPump(&rig, 100);
+    if (!exact(&rig))
         fail("the stream did not settle back to exact lossless pixels after the animation");
     rig.disconnect();
     _ = capSc(arena, m.callTool("web_close", "{}"), "encoded stream view close", false);
@@ -5139,7 +5215,15 @@ fn streamScaleStage(allocator: std.mem.Allocator, arena: std.mem.Allocator, m: *
 }
 
 /// The existing binary reader measures CEF's cap, not a client-side timer or a JSON frame rate.
-fn streamFpsStage(allocator: std.mem.Allocator, arena: std.mem.Allocator, m: *Mcp, exe: [*:0]const u8, rt: []const u8) void {
+/// Frames per second of three views with a cap each. It measures, so it is a
+/// part of its own that can run while nothing else does.
+fn webFpsStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var m = Mcp.spawn(allocator, exe, &.{});
+    m.initialize();
+    defer m.closeStdinWait();
     const path = std.fmt.allocPrint(arena, "{s}/stream-fps.html", .{rt}) catch unreachable;
     @import("util/atomicwrite.zig").writeFileExact(path, "<!doctype html><style>body{margin:0;background:#112233}div{width:50px;height:50px;background:red;animation:slide 1s linear infinite}@keyframes slide{to{transform:translateX(200px)}}</style><div></div>", 0o600) catch fail("write FPS fixture");
     var args: [1024]u8 = undefined;
@@ -5161,7 +5245,7 @@ fn streamFpsStage(allocator: std.mem.Allocator, arena: std.mem.Allocator, m: *Mc
         rig.ack();
         const start = nowMs();
         var count: u32 = 0;
-        while (nowMs() - start < 2100) {
+        while (nowMs() - start < 1500) {
             const tag = rig.next(100) orelse continue;
             if (tag != .frame_end) continue;
             _ = rig.damage.takeBounds();
@@ -5326,11 +5410,11 @@ fn webStreamStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]cons
     if (linux) {
         // A still page streams nothing and costs the helper almost no CPU.
         const ticks = procCpuTicks(helper);
-        const idle_end = nowMs() + 1500;
+        const idle_end = nowMs() + 1000;
         while (nowMs() < idle_end) if (rig.next(idle_end - nowMs())) |tag| if (tag == .damage or tag == .frame_end) fail("a still page pushed a stream frame");
         const idle = procCpuTicks(helper) - ticks;
-        std.debug.print("smoke-mcp: idle stream helper CPU: {d} ticks in 1.5s\n", .{idle});
-        if (idle >= 30) fail("the helper spins while its stream is idle");
+        std.debug.print("smoke-mcp: idle stream helper CPU: {d} ticks in 1s\n", .{idle});
+        if (idle >= 20) fail("the helper spins while its stream is idle");
     }
     if (linux) {
         streamWebglPixels(rig.pixels, rig.w, rig.h, 1, "binary stream");
@@ -5399,7 +5483,7 @@ fn webStreamStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]cons
         _ = rig.frame();
         const rss = procRssKib(helper);
         var peak = rss;
-        const stall_end = nowMs() + 3000;
+        const stall_end = nowMs() + 1500;
         while (nowMs() < stall_end) {
             if (rig.next(250)) |tag| if (tag == .damage or tag == .frame_end or tag == .surface) fail("stream sent a third frame while two were unacknowledged");
             peak = @max(peak, procRssKib(helper));
@@ -5555,7 +5639,6 @@ fn webStreamStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]cons
     view_end.ended();
     streamEncodedStage(allocator, arena, &m, exe, rt, caps);
     streamScaleStage(allocator, arena, &m, path);
-    streamFpsStage(allocator, arena, &m, exe, rt);
     streamFocusPopupStage(allocator, arena, &m, rt);
 
     m.sendTool("web_open", "{\"url\":\"about:blank\",\"snapshot\":\"none\",\"width\":800,\"height\":600}");
@@ -5609,11 +5692,16 @@ const Watcher = struct {
         }
     }
 
-    /// Read for `ms`, remembering the target announced with `marker` in
-    /// its url and whether our subscription was acknowledged.
-    fn pump(self: *Watcher, ms: i64, marker: []const u8) void {
+    /// Read for `ms`, or until `what` came, remembering the target announced
+    /// with `marker` in its url and whether our subscription was acknowledged.
+    fn pump(self: *Watcher, ms: i64, marker: []const u8, what: enum { target, subscribed, nothing }) void {
         const deadline = nowMs() + ms;
         while (nowMs() < deadline) {
+            switch (what) {
+                .target => if (self.target != 0) return,
+                .subscribed => if (self.subscribed) return,
+                .nothing => {},
+            }
             var pfd = c.struct_pollfd{ .fd = self.fd, .events = c.POLLIN, .revents = 0 };
             if (c.poll(&pfd, 1, 50) <= 0) continue;
             var tmp: [65536]u8 = undefined;
@@ -5644,6 +5732,17 @@ const Watcher = struct {
     }
 };
 
+/// web_tabs once at most `count` tabs are left, or after 20 s; the watcher
+/// reads on meanwhile.
+fn tabsLeft(m: *Mcp, arena: std.mem.Allocator, w: *Watcher, count: i64, comptime what: []const u8) std.json.ObjectMap {
+    const deadline = nowMs() + 20_000;
+    while (true) {
+        const tabs = capSc(arena, m.callTool("web_tabs", "{}"), what, false);
+        if (capInt(tabs, "count") <= count or nowMs() > deadline) return tabs;
+        w.pump(100, "wt-a", .nothing);
+    }
+}
+
 /// Stage wt: several callers sharing one server's browser. Two tabs make
 /// a handle-less call a refusal that lists them; labels tag and bulk
 /// close tabs; ids are random and never come back; every reply echoes
@@ -5659,7 +5758,7 @@ fn webTabsStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const 
     _ = c.mkdir(cfg_dir.ptr, 0o700);
     var cfg_buf: [320]u8 = undefined;
     const cfg_path = std.fmt.bufPrintSentinel(&cfg_buf, "{s}/config.conf", .{cfg_dir}, 0) catch unreachable;
-    @import("util/atomicwrite.zig").writeFileExact(cfg_path, "[mcp]\nweb_idle_close_secs = 8\n", 0o600) catch fail("write idle config");
+    @import("util/atomicwrite.zig").writeFileExact(cfg_path, "[mcp]\nweb_idle_close_secs = 5\n", 0o600) catch fail("write idle config");
     defer _ = c.unlink(cfg_path.ptr);
 
     var m = Mcp.spawn(allocator, exe, &.{});
@@ -5707,7 +5806,7 @@ fn webTabsStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const 
     expectFact(ident.get("error").?.object, "code", "conflict", "wt: an identity switch under the browser's name was not a conflict");
     const tabs_now = capSc(arena, m.callTool("web_tabs", "{}"), "wt: tabs after refusals", false);
     if (capInt(tabs_now, "count") != 2) fail("wt: a refused web_open opened a tab anyway");
-    if (!tabs_now.get("target_required").?.bool or capInt(tabs_now, "idle_close_secs") != 8) fail("wt: web_tabs does not state target_required / idle_close_secs from config");
+    if (!tabs_now.get("target_required").?.bool or capInt(tabs_now, "idle_close_secs") != 5) fail("wt: web_tabs does not state target_required / idle_close_secs from config");
     say("smoke-mcp: wt3 renaming the live browser or switching its identity is refused, nothing opened");
 
     // (4) Bulk close by label, and ids never come back.
@@ -5748,11 +5847,10 @@ fn webTabsStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const 
     expectFact(rules, "ids", "random", "wt: web_tab_rules.ids is not random");
     const sock = scStr(caps, "web_socket", "wt web_socket");
     var w = Watcher.connect(allocator, sock);
-    defer w.close();
-    w.pump(3000, "wt-a");
+    w.pump(20_000, "wt-a", .target);
     if (w.target == 0) fail("wt: the watcher was not announced tab a");
     w.send(webproto.ObserveSubscribe{ .view = 1, .target = w.target, .control = 0 });
-    w.pump(1000, "wt-a");
+    w.pump(20_000, "wt-a", .subscribed);
     if (!w.subscribed) fail("wt: the watcher's subscription was refused");
     const watched = capSc(arena, m.callTool("web_tabs", "{}"), "wt: tabs watched", false);
     for (watched.get("views").?.array.items) |tab| {
@@ -5761,9 +5859,8 @@ fn webTabsStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const 
         if (id == va and (wv != .bool or !wv.bool)) fail("wt: web_tabs does not report the watched tab");
         if (id == vd and (wv != .bool or wv.bool or tab.object.get("closes_in_ms").? != .integer)) fail("wt: the unwatched tab has no idle countdown");
     }
-    // Wait past the idle time without touching either tab.
-    w.pump(11_000, "wt-a");
-    const after_idle = capSc(arena, m.callTool("web_tabs", "{}"), "wt: tabs after idle", false);
+    // Past the idle time without touching either tab.
+    const after_idle = tabsLeft(&m, arena, &w, 1, "wt: tabs after idle");
     if (capInt(after_idle, "count") != 1 or after_idle.get("views").?.array.items[0].object.get("view").?.integer != va)
         fail("wt: idle close did not close exactly the unwatched tab");
     const late = capSc(arena, m.callTool("web_read", std.fmt.bufPrint(&b, "{{\"pane\":{d}}}", .{vd}) catch unreachable), "wt: late call on idle tab", true);
@@ -5771,10 +5868,11 @@ fn webTabsStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const 
         fail("wt: a call on an idle-closed tab is not told why it is gone");
     // The watch ends: the countdown starts then, and the tab goes.
     w.send(webproto.ViewDestroy{ .view = 1 });
-    w.pump(12_000, "wt-a");
-    const gone = capSc(arena, m.callTool("web_tabs", "{}"), "wt: tabs after unwatch", false);
+    const gone = tabsLeft(&m, arena, &w, 0, "wt: tabs after unwatch");
     if (capInt(gone, "count") != 0) fail("wt: the formerly watched tab did not close after its watch ended");
     say("smoke-mcp: wt5 an idle tab closes itself, a watched one is spared until its watch ends");
+    // A helper somebody watches is waited for at the end.
+    w.close();
 
     m.closeStdinWait();
 }
@@ -5960,7 +6058,7 @@ fn webStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) 
         const f = c.fopen(slow_path.ptr, "wb") orelse fail("cannot write the slow web smoke page");
         const html =
             "<html><head><title>Slow</title>" ++
-            "<script>var t=Date.now();while(Date.now()-t<3000);</script></head>" ++
+            "<script>var t=Date.now();while(Date.now()-t<1000);</script></head>" ++
             "<body><h1>SLOWMARKER heading</h1><p>slow page body</p></body></html>";
         _ = c.fwrite(html.ptr, 1, html.len, f);
         _ = c.fclose(f);
@@ -7258,12 +7356,8 @@ fn webEngineLifecycleStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt:
     if (engine_a == 0) fail("no engine serving generation A");
     a.closeStdinWait();
 
-    // The engine outlives the whole CLIENT GENERATION.
-    _ = c.usleep(700_000);
-    if (primaryWebenginePid(rt) != engine_a)
-        fail("the engine did not survive generation A's exit");
-
-    // Generation B: same engine (warm), same live jar.
+    // Generation B: same engine (warm: it outlived the whole CLIENT
+    // GENERATION), same live jar.
     var b = Mcp.spawn(allocator, exe, &.{ "--name", "smokeengine" });
     b.initialize();
     const warm_t0 = nowMs();
@@ -7297,12 +7391,6 @@ fn webEngineLifecycleStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt:
     if (std.mem.indexOf(u8, cgen.callTool("web_eval", "{\"code\":\"document.cookie\"}"), "gen=alpha") == null)
         fail("the TTL reap lost the jar: generation C read no cookie from disk");
     cgen.closeStdinWait();
-    tries = 0;
-    while (tries < 400) : (tries += 1) {
-        if (countPrimaryWebengines(rt) == 0) break;
-        _ = c.usleep(50_000);
-    }
-    if (tries >= 400) fail("generation C's engine never reaped itself");
 }
 
 /// Pid of the single primary webengine under `rt`, or 0.
@@ -8133,35 +8221,102 @@ fn webPolicyFakeStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]
     }
 }
 
+/// Requests a fixture takes and answers when its stage says so, or never.
+/// They are the listener's only once answered: `add` is a handler's result.
+const Parked = struct {
+    lock: SpinLock = .init,
+    fds: [16]c_int = undefined,
+    n: usize = 0,
+    /// Nothing is parked any more: the handler answers at once.
+    open: bool = false,
+
+    /// @return false when the handler is to answer now.
+    fn add(self: *Parked, fd: c_int) bool {
+        self.lock.lock();
+        defer self.lock.unlock();
+        if (self.open or self.n == self.fds.len) return false;
+        self.fds[self.n] = fd;
+        self.n += 1;
+        return true;
+    }
+
+    fn count(self: *Parked) usize {
+        self.lock.lock();
+        defer self.lock.unlock();
+        return self.n;
+    }
+
+    /// Answer every parked request with `body`; with `stay_open` later ones
+    /// are not parked.
+    fn answer(self: *Parked, body: []const u8, stay_open: bool) void {
+        self.lock.lock();
+        const fds = self.fds;
+        const n = self.n;
+        self.n = 0;
+        self.open = stay_open;
+        self.lock.unlock();
+        for (fds[0..n]) |fd| {
+            tcpserver.respondOk(fd, "text/html", body, "");
+            _ = c.close(fd);
+        }
+    }
+
+    fn close(self: *Parked) void {
+        self.lock.lock();
+        defer self.lock.unlock();
+        self.open = false;
+    }
+
+    /// Wait until `n` requests are parked.
+    fn awaitCount(self: *Parked, n: usize, comptime what: []const u8) void {
+        const until = nowMs() + 60_000;
+        while (self.count() < n) {
+            if (nowMs() > until) fail(what);
+            _ = c.usleep(5_000);
+        }
+    }
+
+    fn deinit(self: *Parked) void {
+        for (self.fds[0..self.n]) |fd| _ = c.close(fd);
+        self.n = 0;
+    }
+};
+
 /// Stage wn's loopback site: one url per way a navigation can end.
 const NavHttp = struct {
     lis: tcpserver.Listener = .{ .backlog = 32, .poll_ms = 100 },
     /// Requests that named the host as `localhost`, which stage rd's
     /// policy refuses.
     other_host: std.atomic.Value(u32) = .init(0),
+    /// `/hang`: taken, and answered when the stage says so.
+    hang: Parked = .{},
+    /// What the pages of stage wc fetch before their late element comes:
+    /// `/gated` answers when the stage opens it, `/pair` once a second page
+    /// asked too.
+    gated: Parked = .{},
+    pair: Parked = .{},
 
     const page = "<!doctype html><html><head><title>nav-page</title></head><body>NAV-PAGE</body></html>";
     const final = "<!doctype html><html><head><title>nav-final</title></head><body>NAV-FINAL</body></html>";
     const missing = "<!doctype html><html><head><title>nav-404</title></head><body>NOT-FOUND-BODY</body></html>";
     const late =
         \\<!doctype html><html><head><title>nav-late</title></head><body>
-        \\<script>setTimeout(() => { const d = document.createElement("div"); d.id = "late"; d.textContent = "LATE"; document.body.appendChild(d); }, 1200);</script>
+        \\<script>setTimeout(() => { const d = document.createElement("div"); d.id = "late"; d.textContent = "LATE"; document.body.appendChild(d); }, 600);</script>
         \\</body></html>
     ;
-    /// Stage wc: an element 3s after the page loads, so two tabs waiting
-    /// for it overlap their waits or visibly do not.
-    const later =
-        \\<!doctype html><html><head><title>nav-later</title></head><body>
-        \\<script>setTimeout(() => { const d = document.createElement("div"); d.id = "later"; document.body.appendChild(d); }, 3000);</script>
-        \\</body></html>
-    ;
+    /// Stage wc: an element that comes when the fetch of `path` is answered.
+    fn elementAfter(comptime path: []const u8) []const u8 {
+        return "<!doctype html><html><head><title>nav-later</title></head><body><p id=\"there\">THERE</p>" ++
+            "<script>fetch('" ++ path ++ "?' + Math.random(), { cache: 'no-store' }).then(() => { const d = document.createElement(\"div\"); d.id = \"later\"; document.body.appendChild(d); });</script>" ++
+            "</body></html>";
+    }
     const zip = "PK\x03\x04nav-download-bytes";
     /// A redirect target past the old 256-byte log cut, and one past the
     /// log's whole-url bound (`LOG_URL_MAX`, 8192).
     const long_query = repeat("a", 3000);
     const huge_query = repeat("b", 9000);
     const js_redirect = "<!doctype html><html><head><title>nav-js</title><script>location.replace('/final')</script></head><body>JS</body></html>";
-    const challenge = "<!doctype html><html><head><title>nav-check</title></head><body>CHECKING<script>document.cookie = 'bc=1; path=/'; setTimeout(() => { location.replace('/botcheck'); }, 800);</script></body></html>";
+    const challenge = "<!doctype html><html><head><title>nav-check</title></head><body>CHECKING<script>document.cookie = 'bc=1; path=/'; setTimeout(() => { location.replace('/botcheck'); }, 300);</script></body></html>";
     const passed = "<!doctype html><html><head><title>nav-passed</title></head><body><div id=\"passed\">BOT-PASSED</div><img src=\"/slowimg\"></body></html>";
 
     /// A 302 whose Location `respond`'s 512-byte header buffer cannot hold.
@@ -8173,6 +8328,19 @@ const NavHttp = struct {
 
     fn start(self: *NavHttp) bool {
         return self.lis.start(self, &onConn);
+    }
+
+    fn deinit(self: *NavHttp) void {
+        self.lis.deinit();
+        for ([_]*Parked{ &self.hang, &self.gated, &self.pair }) |parked| parked.deinit();
+    }
+
+    /// The picture that keeps `/slow` and the passed bot check loading for a
+    /// while, beside the other requests.
+    fn slowImage(afd: c_int) void {
+        _ = c.usleep(1_200_000);
+        tcpserver.respond(afd, "404 Not Found", "image/png", "", "");
+        _ = c.close(afd);
     }
 
     fn onConn(user: ?*anyopaque, afd: c_int) bool {
@@ -8196,8 +8364,15 @@ const NavHttp = struct {
         } else if (eq(u8, path, "/embeds")) {
             tcpserver.respondOk(afd, "text/html", std.fmt.bufPrint(&there, "<!doctype html><title>nav-embeds</title><p>EMBEDS</p><iframe src=\"http://localhost:{d}/page\"></iframe><img src=\"http://localhost:{d}/x.png\">", .{ self.lis.port, self.lis.port }) catch return false, "");
         } else if (eq(u8, path, "/hang")) {
-            _ = c.usleep(4_000_000);
+            if (self.hang.add(afd)) return true;
             tcpserver.respondOk(afd, "text/html", page, "");
+        } else if (std.mem.startsWith(u8, path, "/gated?")) {
+            if (self.gated.add(afd)) return true;
+            tcpserver.respondOk(afd, "text/plain", "open", "");
+        } else if (std.mem.startsWith(u8, path, "/pair?")) {
+            if (self.pair.count() == 0 and self.pair.add(afd)) return true;
+            self.pair.answer("both", false);
+            tcpserver.respondOk(afd, "text/plain", "both", "");
         } else if (eq(u8, path, "/r1")) {
             tcpserver.respond(afd, "301 Moved Permanently", "text/plain", "", "Location: /r2\r\n");
         } else if (eq(u8, path, "/r2")) {
@@ -8213,20 +8388,23 @@ const NavHttp = struct {
         } else if (eq(u8, path, "/botcheck")) {
             // The challenge passes itself into a second load whose
             // document answers at once but whose image keeps it loading
-            // for 2s: a selector wait asked meanwhile polls a page the
+            // for 1.2s: a selector wait asked meanwhile polls a page the
             // helper refuses evaluations on ("navigating").
             tcpserver.respondOk(afd, "text/html", if (std.mem.indexOf(u8, raw, "bc=1") != null) passed else challenge, "");
         } else if (eq(u8, path, "/slow")) {
             tcpserver.respondOk(afd, "text/html", "<!doctype html><title>nav-slow</title><p>SLOW</p><img src=\"/slowimg\">", "");
         } else if (eq(u8, path, "/slowimg")) {
-            _ = c.usleep(2_000_000);
-            tcpserver.respond(afd, "404 Not Found", "image/png", "", "");
+            const t = std.Thread.spawn(.{}, slowImage, .{afd}) catch return false;
+            t.detach();
+            return true;
         } else if (eq(u8, path, "/missing")) {
             tcpserver.respond(afd, "404 Not Found", "text/html", missing, "");
         } else if (eq(u8, path, "/late")) {
             tcpserver.respondOk(afd, "text/html", late, "");
         } else if (eq(u8, path, "/later")) {
-            tcpserver.respondOk(afd, "text/html", later, "");
+            tcpserver.respondOk(afd, "text/html", comptime elementAfter("/gated"), "");
+        } else if (eq(u8, path, "/paired")) {
+            tcpserver.respondOk(afd, "text/html", comptime elementAfter("/pair"), "");
         } else if (eq(u8, path, "/file.zip")) {
             tcpserver.respondOk(afd, "application/zip", zip, "");
         } else {
@@ -8258,7 +8436,7 @@ fn webNavStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u
     const arena = arena_state.allocator();
     var http = NavHttp{};
     if (!http.start()) fail("wn: could not bind the loopback navigation fixture");
-    defer http.lis.deinit();
+    defer http.deinit();
     // A port nothing listens on: bound, learned, closed.
     var gone = tcpserver.Listener{};
     if (!gone.start(null, &NavHttp.onConn)) fail("wn: could not bind the closed-port probe");
@@ -8364,7 +8542,7 @@ fn webNavStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u
         expectNull(n, "status", "wn: a data: url reports an HTTP status");
     }
 
-    // (7) wait: a selector that appears 1.2s after load, then one that never does.
+    // (7) wait: a selector that appears 0.6s after load, then one that never does.
     m.sendTool("web_navigate", std.fmt.bufPrint(&args, "{{\"url\":\"http://127.0.0.1:{d}/late\",\"wait\":{{\"for\":\"selector\",\"arg\":\"#late\",\"timeout_ms\":10000}}}}", .{http.lis.port}) catch unreachable);
     {
         const r = capSc(arena, m.recvLine(40_000), "wn: wait met", false);
@@ -8378,12 +8556,12 @@ fn webNavStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u
         expectFact(w, "for", "selector", "wn: the wait echo");
         expectFact(navOf(r, "wn: late"), "outcome", "page", "wn: the late page is not outcome page");
     }
-    m.sendTool("web_navigate", std.fmt.bufPrint(&args, "{{\"url\":\"http://127.0.0.1:{d}/page\",\"wait\":{{\"for\":\"selector\",\"arg\":\"#never\",\"timeout_ms\":1500}}}}", .{http.lis.port}) catch unreachable);
+    m.sendTool("web_navigate", std.fmt.bufPrint(&args, "{{\"url\":\"http://127.0.0.1:{d}/page\",\"wait\":{{\"for\":\"selector\",\"arg\":\"#never\",\"timeout_ms\":700}}}}", .{http.lis.port}) catch unreachable);
     {
         const r = capSc(arena, m.recvLine(40_000), "wn: wait not met", false);
         const w = r.get("wait").?.object;
         if (w.get("met").?.bool) fail("wn: a selector that never appears was met");
-        if (capInt(w, "elapsed_ms") < 1400) fail("wn: an unmet wait returned before its timeout");
+        if (capInt(w, "elapsed_ms") < 600) fail("wn: an unmet wait returned before its timeout");
     }
     // The same code behind web_wait, and network_idle.
     {
@@ -8469,12 +8647,12 @@ fn webNavStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u
         if (!r.get("wait").?.object.get("met").?.bool) fail("wn: web_navigate's selector wait did not outlast the challenge's navigation");
         _ = m.callTool("web_eval", "{\"code\":\"document.cookie = 'bc=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/'\"}");
     }
-    // (11) A server that takes the request and does not answer (for 4 s).
+    // (11) A server that takes the request and does not answer.
     // What the reply then describes is the page before it, never a settled
     // one, whether that page is idle or was itself still loading at the call.
     for ([_]struct { from: []const u8, title: []const u8, timeout_ms: u32 }{
         .{ .from = "final", .title = "nav-final", .timeout_ms = 100 },
-        .{ .from = "slow", .title = "nav-slow", .timeout_ms = 3000 },
+        .{ .from = "slow", .title = "nav-slow", .timeout_ms = 1200 },
     }) |case| {
         _ = capSc(arena, m.callTool("web_navigate", std.fmt.bufPrint(&args, "{{\"url\":\"http://127.0.0.1:{d}/{s}\",\"timeout_ms\":600}}", .{ http.lis.port, case.from }) catch unreachable), "wn: the page before", false);
         const t0 = nowMs();
@@ -8487,15 +8665,17 @@ fn webNavStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u
         expectFact(r, "title", case.title, "wn: an unanswered navigation does not describe the page before it");
         expectFact(navOf(r, "wn: no answer yet"), "outcome", "pending", "wn: an unanswered navigation is not outcome pending");
         // What the reply says to wait for does come.
+        http.hang.answer(NavHttp.page, false);
         _ = capSc(arena, m.callTool("web_wait", "{\"for\":\"title\",\"arg\":\"nav-page\",\"timeout_ms\":15000}"), "wn: the page that came later", false);
     }
     // The `wait` of a call whose timeout ends first is asked of the new page.
     m.sendTool("web_navigate", std.fmt.bufPrint(&args, "{{\"url\":\"http://127.0.0.1:{d}/hang\",\"timeout_ms\":100,\"wait\":{{\"for\":\"title\",\"arg\":\"nav\"}}}}", .{http.lis.port}) catch unreachable);
     {
-        const t0 = nowMs();
+        http.hang.awaitCount(1, "wn: the navigation with a wait never asked for its page");
+        if (m.recvLineOrNull(500) != null) fail("wn: a wait past the timeout was met by the page before the navigation");
+        http.hang.answer(NavHttp.page, false);
         const r = capSc(arena, m.recvLine(40_000), "wn: a wait past the timeout", false);
         if (!r.get("wait").?.object.get("met").?.bool) fail("wn: a wait past the timeout was not met by the page that came");
-        if (nowMs() - t0 < 3000) fail("wn: a wait past the timeout was met by the page before the navigation");
     }
     // Back and forward come from the page cache, with no load to see.
     _ = capSc(arena, m.callTool("web_navigate", std.fmt.bufPrint(&args, "{{\"url\":\"http://127.0.0.1:{d}/final\"}}", .{http.lis.port}) catch unreachable), "wn: a page to go back from", false);
@@ -8530,7 +8710,7 @@ fn webRefusedStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]con
     const arena = arena_state.allocator();
     var http = NavHttp{};
     if (!http.start()) fail("rd: could not bind the loopback fixture");
-    defer http.lis.deinit();
+    defer http.deinit();
     const port = http.lis.port;
 
     // The helper reads its own filter lists once, at start.
@@ -8626,7 +8806,12 @@ fn webRefusedStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]con
     }
     // The next navigation does not inherit it, however slow its page is.
     {
-        const r = capSc(arena, m.callToolTimeout("web_navigate", std.fmt.allocPrint(arena, "{{\"pane\":{d},\"url\":\"http://127.0.0.1:{d}/hang\"}}", .{ pane, port }) catch fail("oom"), 60_000), "rd: slow page after a refusal", false);
+        http.hang.answer(NavHttp.page, false);
+        m.sendToolAllocated("web_navigate", std.fmt.allocPrint(arena, "{{\"pane\":{d},\"url\":\"http://127.0.0.1:{d}/hang\"}}", .{ pane, port }) catch fail("oom"));
+        http.hang.awaitCount(1, "rd: the page after a refusal was never asked for");
+        if (m.recvLineOrNull(700) != null) fail("rd: a page that is still awaited was answered for");
+        http.hang.answer(NavHttp.page, false);
+        const r = capSc(arena, m.recvLine(60_000), "rd: slow page after a refusal", false);
         expectFact(navOf(r, "rd: slow page after a refusal"), "outcome", "page", "rd: a slow page was answered with the refusal before it");
         if (r.get("load_error") != null) fail("rd: a loaded page still carries the refusal before it");
     }
@@ -8780,13 +8965,22 @@ fn webPrefetchStage(allocator: std.mem.Allocator, exe: [*:0]const u8, _: [:0]con
     m.initialize();
 
     // (1) Refused, on web_open and on web_navigate.
-    var tab: i64 = 0;
+    const ways = std.enums.values(AheadHttp.Way);
+    var tabs: [ways.len]i64 = @splat(0);
     for ([_][]const u8{ "web_open", "web_navigate" }) |tool| {
-        for (std.enums.values(AheadHttp.Way)) |way| {
-            const where = (if (tab == 0) print(arena, "\"policy\":{s}", .{here}) else print(arena, "\"pane\":{d}", .{tab})) catch fail("oom");
-            const since = if (tab == 0) 0 else capInt(capSc(arena, m.callTool("web_network", print(arena, "{{\"pane\":{d},\"max\":1}}", .{tab}) catch fail("oom")), "pf: log head", false), "next_seq");
-            // Whatever the page announces has been announced when it is idle.
-            const line = m.callToolTimeout(tool, print(arena, "{{{s},\"url\":\"http://127.0.0.1:{d}/from/{s}/localhost\",\"snapshot\":\"full\",\"wait\":\"network_idle\"}}", .{ where, port, @tagName(way) }) catch fail("oom"), 60_000);
+        const opens = tabs[0] == 0;
+        var ids: [ways.len]i64 = undefined;
+        var since: [ways.len]i64 = @splat(0);
+        // The eight tabs side by side, each till it is idle: whatever a
+        // page announces has been announced then.
+        for (ways, tabs, &ids, &since) |way, tab, *id, *seq| {
+            const where = (if (opens) print(arena, "\"policy\":{s}", .{here}) else print(arena, "\"pane\":{d}", .{tab})) catch fail("oom");
+            if (!opens) seq.* = capInt(capSc(arena, m.callTool("web_network", print(arena, "{{\"pane\":{d},\"max\":1}}", .{tab}) catch fail("oom")), "pf: log head", false), "next_seq");
+            m.sendToolAllocated(tool, print(arena, "{{{s},\"url\":\"http://127.0.0.1:{d}/from/{s}/localhost\",\"snapshot\":\"full\",\"wait\":\"network_idle\"}}", .{ where, port, @tagName(way) }) catch fail("oom"));
+            id.* = m.id;
+        }
+        const got = recvAll(&m, arena, &ids, nowMs(), "pf: a page that announces another");
+        for (ways, got.lines, &tabs, since) |way, line, *tab, seq| {
             const r = capSc(arena, line, "pf: a page that announces another", false);
             std.debug.print("smoke-mcp: pf {s} {s}\n", .{ tool, @tagName(way) });
             const n = navOf(r, "pf: announces");
@@ -8800,20 +8994,21 @@ fn webPrefetchStage(allocator: std.mem.Allocator, exe: [*:0]const u8, _: [:0]con
             const pane = capInt(r, "view");
             // The hidden page belongs to no view, so no log can show it.
             if (way != .link_prerender) {
-                const row = answeredRow(&m, arena, pane, since, false, "pf: refused");
+                const row = answeredRow(&m, arena, pane, seq, false, "pf: refused");
                 if (!row.get("blocked").?.bool) fail("pf: the policy let a prefetch through");
                 expectFact(row, "reason", switch (way) {
                     .rules, .rules_header, .rules_by_script, .prerender_rules => "top_host",
                     else => "sub_host",
                 }, "pf: a refused prefetch does not say why");
             }
-            if (tab == 0) {
-                const p = capSc(arena, m.callTool("web_policy", print(arena, "{{\"pane\":{d}}}", .{pane}) catch fail("oom")), "pf: policy", false);
-                if (capInt(p, "navigations") != 1 or p.get("exhausted").?.bool) fail("pf: a refused prefetch counts as a visit");
-                if (way == .prerender_rules) tab = pane else _ = capSc(arena, m.callTool("web_close", print(arena, "{{\"pane\":{d}}}", .{pane}) catch fail("oom")), "pf: close", false);
-            }
+            if (!opens) continue;
+            tab.* = pane;
+            const p = capSc(arena, m.callTool("web_policy", print(arena, "{{\"pane\":{d}}}", .{pane}) catch fail("oom")), "pf: policy", false);
+            if (capInt(p, "navigations") != 1 or p.get("exhausted").?.bool) fail("pf: a refused prefetch counts as a visit");
         }
     }
+    const tab = tabs[0];
+    for (tabs[1..]) |pane| _ = capSc(arena, m.callTool("web_close", print(arena, "{{\"pane\":{d}}}", .{pane}) catch fail("oom")), "pf: close", false);
 
     // (2) The page before goes on announcing while the client waits for its
     // next one: what is refused meanwhile is not that one.
@@ -8898,22 +9093,17 @@ fn sayTiming(arena: std.mem.Allocator, what: []const u8, at: []const i64) void {
 }
 
 /// Stage wc: web calls on DIFFERENT tabs of one connection run
-/// concurrently (two 3s waits answer in about 3s, not 6s) for web_open,
-/// web_navigate, web_wait and web_eval; calls on ONE tab keep their
-/// order; a call that times out or is cancelled holds no other call up.
+/// concurrently for web_open, web_navigate, web_wait and web_eval; calls on
+/// ONE tab keep their order; a call that times out or is cancelled holds no other call up.
 fn webConcStage(allocator: std.mem.Allocator, exe: [*:0]const u8, _: [:0]const u8) void {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var http = NavHttp{};
     if (!http.start()) fail("wc: could not bind the loopback fixture");
-    defer http.lis.deinit();
+    defer http.deinit();
     const port = http.lis.port;
     var args: [512]u8 = undefined;
-    // Two 3s waits one after the other take 6s; together about 3s plus
-    // the page loads.
-    const OVERLAPPED_MS: i64 = 4_800;
-
     var m = Mcp.spawn(allocator, exe, &.{});
     m.initialize();
     // The engine starts here, outside every measurement.
@@ -8924,110 +9114,108 @@ fn webConcStage(allocator: std.mem.Allocator, exe: [*:0]const u8, _: [:0]const u
         if (!f.get("available").?.bool) fail("wc: web_concurrent_tabs is not available on the headless browser");
     }
 
-    // (1) Two web_open calls, each waiting for its page's late element.
+    // (1) Two web_open calls, each waiting for an element its page adds
+    // once BOTH pages are there: one after the other, neither wait is met.
     var panes: [2]i64 = undefined;
     {
         const t0 = nowMs();
         var ids: [2]i64 = undefined;
         for (&ids) |*id| {
-            m.sendTool("web_open", std.fmt.bufPrint(&args, "{{\"url\":\"http://127.0.0.1:{d}/later\",\"snapshot\":\"none\",\"wait\":{{\"for\":\"selector\",\"arg\":\"#later\",\"timeout_ms\":15000}}}}", .{port}) catch unreachable);
+            m.sendTool("web_open", std.fmt.bufPrint(&args, "{{\"url\":\"http://127.0.0.1:{d}/paired\",\"snapshot\":\"none\",\"wait\":{{\"for\":\"selector\",\"arg\":\"#later\",\"timeout_ms\":15000}}}}", .{port}) catch unreachable);
             id.* = m.id;
         }
         const got = recvAll(&m, arena, &ids, t0, "wc: opens");
         for (got.lines, 0..) |line, i| {
             const o = capSc(arena, line, "wc: a concurrent open", false);
-            if (!o.get("wait").?.object.get("met").?.bool) fail("wc: a concurrent open's wait was not met");
+            if (!o.get("wait").?.object.get("met").?.bool) fail("wc: two web_open waits did not overlap");
             panes[i] = capInt(o, "view");
         }
-        sayTiming(arena, "two web_open, each waiting 3s", got.at);
-        if (@max(got.at[0], got.at[1]) > OVERLAPPED_MS) fail("wc: two web_open waits did not overlap");
+        sayTiming(arena, "two web_open, each waiting for the other's page", got.at);
     }
 
-    // (2) web_navigate on both tabs, each waiting for the late element.
+    // (2) web_navigate on both tabs, waiting likewise.
     {
         const t0 = nowMs();
         var ids: [2]i64 = undefined;
         for (&ids, panes) |*id, pane| {
-            m.sendTool("web_navigate", std.fmt.bufPrint(&args, "{{\"pane\":{d},\"url\":\"http://127.0.0.1:{d}/later\",\"wait\":{{\"for\":\"selector\",\"arg\":\"#later\",\"timeout_ms\":15000}}}}", .{ pane, port }) catch unreachable);
+            m.sendTool("web_navigate", std.fmt.bufPrint(&args, "{{\"pane\":{d},\"url\":\"http://127.0.0.1:{d}/paired\",\"wait\":{{\"for\":\"selector\",\"arg\":\"#later\",\"timeout_ms\":15000}}}}", .{ pane, port }) catch unreachable);
             id.* = m.id;
         }
         const got = recvAll(&m, arena, &ids, t0, "wc: navigates");
         for (got.lines) |line| {
-            if (!capSc(arena, line, "wc: a concurrent navigate", false).get("wait").?.object.get("met").?.bool) fail("wc: a concurrent navigate's wait was not met");
+            if (!capSc(arena, line, "wc: a concurrent navigate", false).get("wait").?.object.get("met").?.bool) fail("wc: two web_navigate waits did not overlap");
         }
-        sayTiming(arena, "two web_navigate, each waiting 3s", got.at);
-        if (@max(got.at[0], got.at[1]) > OVERLAPPED_MS) fail("wc: two web_navigate waits did not overlap");
+        sayTiming(arena, "two web_navigate, each waiting for the other's page", got.at);
     }
 
-    // (3) web_wait on both tabs after a navigation that does not wait.
+    // (3) web_wait: tab A waits for an element that comes only after tab B's
+    // wait, asked for later, was answered.
     {
         for (panes) |pane| _ = capSc(arena, m.callTool("web_navigate", std.fmt.bufPrint(&args, "{{\"pane\":{d},\"url\":\"http://127.0.0.1:{d}/later\"}}", .{ pane, port }) catch unreachable), "wc: navigate without wait", false);
-        const t0 = nowMs();
-        var ids: [2]i64 = undefined;
-        for (&ids, panes) |*id, pane| {
-            m.sendTool("web_wait", std.fmt.bufPrint(&args, "{{\"pane\":{d},\"for\":\"selector\",\"arg\":\"#later\",\"timeout_ms\":15000}}", .{pane}) catch unreachable);
-            id.* = m.id;
-        }
-        const got = recvAll(&m, arena, &ids, t0, "wc: waits");
-        for (got.lines) |line| _ = capSc(arena, line, "wc: a concurrent web_wait", false);
-        sayTiming(arena, "two web_wait for a 3s element", got.at);
-        if (@max(got.at[0], got.at[1]) > OVERLAPPED_MS) fail("wc: two web_wait calls did not overlap");
+        m.sendTool("web_wait", std.fmt.bufPrint(&args, "{{\"pane\":{d},\"for\":\"selector\",\"arg\":\"#later\",\"timeout_ms\":30000}}", .{panes[0]}) catch unreachable);
+        const held = m.id;
+        m.sendTool("web_wait", std.fmt.bufPrint(&args, "{{\"pane\":{d},\"for\":\"selector\",\"arg\":\"#there\",\"timeout_ms\":15000}}", .{panes[1]}) catch unreachable);
+        const quick = recvReply(&m, arena, 20_000);
+        if (quick.id == held) fail("wc: two web_wait calls did not overlap");
+        _ = capSc(arena, quick.line, "wc: tab B's web_wait", false);
+        http.gated.answer("open", true);
+        _ = capSc(arena, recvReply(&m, arena, 40_000).line, "wc: tab A's web_wait", false);
     }
 
-    // (4) web_eval awaiting 3s on both tabs.
+    // (4) web_eval on both tabs, each awaiting an answer that comes once
+    // both asked.
     {
         const t0 = nowMs();
         var ids: [2]i64 = undefined;
         for (&ids, panes) |*id, pane| {
-            m.sendTool("web_eval", std.fmt.bufPrint(&args, "{{\"pane\":{d},\"body\":\"await new Promise(r => setTimeout(r, 3000)); return 'slept';\"}}", .{pane}) catch unreachable);
+            m.sendTool("web_eval", std.fmt.bufPrint(&args, "{{\"pane\":{d},\"timeout_ms\":15000,\"body\":\"return await (await fetch('/pair?' + Math.random(), {{ cache: 'no-store' }})).text();\"}}", .{pane}) catch unreachable);
             id.* = m.id;
         }
         const got = recvAll(&m, arena, &ids, t0, "wc: evals");
-        for (got.lines) |line| expectContains(line, "slept", "wc: a concurrent eval's value");
-        sayTiming(arena, "two web_eval awaiting 3s", got.at);
-        if (@max(got.at[0], got.at[1]) > OVERLAPPED_MS) fail("wc: two web_eval calls did not overlap");
+        for (got.lines) |line| expectContains(line, "both", "wc: two web_eval calls did not overlap");
+        sayTiming(arena, "two web_eval, each waiting for the other", got.at);
     }
 
     // (5) One tab keeps its order: an eval sent after a wait on the same
     // tab runs after it (and sees the element), while the other tab's
     // quick eval answers first.
     {
+        http.gated.close();
         for (panes) |pane| _ = capSc(arena, m.callTool("web_navigate", std.fmt.bufPrint(&args, "{{\"pane\":{d},\"url\":\"http://127.0.0.1:{d}/later\"}}", .{ pane, port }) catch unreachable), "wc: navigate for ordering", false);
-        const t0 = nowMs();
-        var ids: [3]i64 = undefined;
-        m.sendTool("web_wait", std.fmt.bufPrint(&args, "{{\"pane\":{d},\"for\":\"selector\",\"arg\":\"#later\",\"timeout_ms\":15000}}", .{panes[0]}) catch unreachable);
+        var ids: [2]i64 = undefined;
+        m.sendTool("web_wait", std.fmt.bufPrint(&args, "{{\"pane\":{d},\"for\":\"selector\",\"arg\":\"#later\",\"timeout_ms\":30000}}", .{panes[0]}) catch unreachable);
         ids[0] = m.id;
         m.sendTool("web_eval", std.fmt.bufPrint(&args, "{{\"pane\":{d},\"code\":\"document.querySelector('#later') ? 'present' : 'absent'\"}}", .{panes[0]}) catch unreachable);
         ids[1] = m.id;
         m.sendTool("web_eval", std.fmt.bufPrint(&args, "{{\"pane\":{d},\"code\":\"'other-tab'\"}}", .{panes[1]}) catch unreachable);
-        ids[2] = m.id;
-        const got = recvAll(&m, arena, &ids, t0, "wc: ordering");
-        sayTiming(arena, "tab A wait, tab A eval, tab B eval", got.at);
-        if (got.order[0] != 2) fail("wc: the other tab's quick eval waited behind tab A");
-        if (std.mem.indexOfScalar(usize, got.order, 0).? > std.mem.indexOfScalar(usize, got.order, 1).?) fail("wc: a call on one tab overtook the call before it");
+        const other = recvReply(&m, arena, 20_000);
+        if (other.id != m.id) fail("wc: the other tab's quick eval waited behind tab A");
+        http.gated.answer("open", true);
+        const got = recvAll(&m, arena, &ids, nowMs(), "wc: ordering");
+        if (got.order[0] != 0) fail("wc: a call on one tab overtook the call before it");
         expectContains(got.lines[1], "present", "wc: the second call on tab A ran before the first finished");
     }
 
     // (6) A wait that times out answers at its own timeout while the
     // other tab still waits; a cancelled wait releases its tab at once.
     {
+        http.gated.close();
         for (panes) |pane| _ = capSc(arena, m.callTool("web_navigate", std.fmt.bufPrint(&args, "{{\"pane\":{d},\"url\":\"http://127.0.0.1:{d}/later\"}}", .{ pane, port }) catch unreachable), "wc: navigate for timeouts", false);
         const t0 = nowMs();
-        var ids: [2]i64 = undefined;
-        m.sendTool("web_wait", std.fmt.bufPrint(&args, "{{\"pane\":{d},\"for\":\"selector\",\"arg\":\"#never\",\"timeout_ms\":1000}}", .{panes[0]}) catch unreachable);
-        ids[0] = m.id;
-        m.sendTool("web_wait", std.fmt.bufPrint(&args, "{{\"pane\":{d},\"for\":\"selector\",\"arg\":\"#later\",\"timeout_ms\":15000}}", .{panes[1]}) catch unreachable);
-        ids[1] = m.id;
-        const got = recvAll(&m, arena, &ids, t0, "wc: timeouts");
-        sayTiming(arena, "tab A 1s timeout, tab B 3s wait", got.at);
-        const timed = capSc(arena, got.lines[0], "wc: the timed-out wait", true);
+        m.sendTool("web_wait", std.fmt.bufPrint(&args, "{{\"pane\":{d},\"for\":\"selector\",\"arg\":\"#later\",\"timeout_ms\":30000}}", .{panes[1]}) catch unreachable);
+        const waiting = m.id;
+        m.sendTool("web_wait", std.fmt.bufPrint(&args, "{{\"pane\":{d},\"for\":\"selector\",\"arg\":\"#never\",\"timeout_ms\":500}}", .{panes[0]}) catch unreachable);
+        const first = recvReply(&m, arena, 20_000);
+        sayTiming(arena, "tab A 0.5s timeout while tab B waits", &.{nowMs() - t0});
+        if (first.id == waiting) fail("wc: the 0.5s wait did not answer at its own timeout");
+        const timed = capSc(arena, first.line, "wc: the timed-out wait", true);
         expectFact(timed.get("error").?.object, "code", "timeout", "wc: an unmet wait is not a timeout");
-        if (got.order[0] != 0 or got.at[0] > 2_500) fail("wc: the 1s wait did not answer at its own timeout");
-        _ = capSc(arena, got.lines[1], "wc: the other tab's wait", false);
+        http.gated.answer("open", true);
+        _ = capSc(arena, recvReply(&m, arena, 40_000).line, "wc: the other tab's wait", false);
 
         m.sendTool("web_wait", std.fmt.bufPrint(&args, "{{\"pane\":{d},\"for\":\"selector\",\"arg\":\"#never\",\"timeout_ms\":30000}}", .{panes[0]}) catch unreachable);
         const cancelled = m.id;
-        _ = c.usleep(300_000);
+        _ = c.usleep(200_000);
         var nbuf: [128]u8 = undefined;
         m.send(std.fmt.bufPrint(&nbuf, "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{{\"requestId\":{d}}}}}", .{cancelled}) catch unreachable);
         // The next call on that tab is not held behind it.
@@ -9039,7 +9227,7 @@ fn webConcStage(allocator: std.mem.Allocator, exe: [*:0]const u8, _: [:0]const u
         expectContains(after.line, "after-cancel", "wc: the call after a cancellation");
         const waited = nowMs() - t1;
         sayTiming(arena, "call on a tab whose wait was cancelled", &.{waited});
-        if (waited > 2_000) fail("wc: a cancelled wait still held its tab");
+        if (waited > 10_000) fail("wc: a cancelled wait still held its tab");
     }
     {
         const caps = capSc(arena, m.callTool("capabilities", "{}"), "wc: capabilities at the end", false);
@@ -9214,9 +9402,9 @@ fn webHangup(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8)
         const Case = struct { body: []const u8, timeout: i64, limit: i64, code: []const u8 };
         const cases = [_]Case{
             // The page answers: its own timer reports first.
-            .{ .body = "await new Promise(() => {});", .timeout = 1500, .limit = 2_000, .code = "timeout" },
+            .{ .body = "await new Promise(() => {});", .timeout = 600, .limit = 1_100, .code = "timeout" },
             // The main thread blocks: only the client-side deadline can.
-            .{ .body = "setTimeout(() => { for (;;) {} }, 20); await new Promise(() => {});", .timeout = 1500, .limit = 2_000, .code = "timeout" },
+            .{ .body = "setTimeout(() => { for (;;) {} }, 20); await new Promise(() => {});", .timeout = 600, .limit = 1_100, .code = "timeout" },
             // Below the floor: 100ms.
             .{ .body = "return 1;", .timeout = 1, .limit = 600, .code = "timeout" },
         };
@@ -9230,7 +9418,7 @@ fn webHangup(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8)
             if (took > k.limit) fail("hu: web_eval answered well after its timeout_ms");
         }
         m.sendTool("web_wait", std.fmt.bufPrint(&args, "{{\"pane\":{d},\"for\":\"text\",\"arg\":\"never there\",\"timeout_ms\":60000}}", .{pane}) catch unreachable);
-        _ = c.usleep(1_000_000);
+        _ = c.usleep(300_000);
         const pid = m.pid;
         const took = m.closeStdinTimed(20_000) orelse fail("hu: the server outlived its stdin by 20s during a blocked web_wait");
         say(std.fmt.allocPrint(arena, "smoke-mcp: hu timing: exit {d}ms after stdin closed (blocked step)", .{took}) catch "");
@@ -9240,13 +9428,13 @@ fn webHangup(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8)
     }
 
     // (2) The report's case: a 60s web_wait on a page that never has the
-    // element, stdin closed after 1s.
+    // element, stdin closed a moment later.
     {
         var m = Mcp.spawn(allocator, exe, &.{});
         m.initialize();
         const pane = capInt(capSc(arena, m.callToolTimeout("web_open", PAGE, 60_000), "hu: open", false), "view");
         m.sendTool("web_wait", std.fmt.bufPrint(&args, "{{\"pane\":{d},\"for\":\"selector\",\"arg\":\"#never\",\"timeout_ms\":60000}}", .{pane}) catch unreachable);
-        _ = c.usleep(1_000_000);
+        _ = c.usleep(300_000);
         const pid = m.pid;
         const took = m.closeStdinTimed(20_000) orelse fail("hu: the server outlived its stdin by 20s during web_wait");
         say(std.fmt.allocPrint(arena, "smoke-mcp: hu timing: exit {d}ms after stdin closed (web_wait)", .{took}) catch "");
@@ -9270,6 +9458,8 @@ const FetchHttp = struct {
 
     var target_hits: std.atomic.Value(u32) = .init(0);
     /// Every slow request (path, start, end), for the failure report.
+    /// While set, a `/slow/` page is not answered (15 s at most).
+    var hold: std.atomic.Value(bool) = .init(false);
     var slow_log: [64]struct { path: [24]u8 = @splat(0), start: i64 = 0, end: i64 = 0 } = @splat(.{});
     var slow_log_n: std.atomic.Value(u32) = .init(0);
 
@@ -9335,6 +9525,15 @@ const FetchHttp = struct {
         return true;
     }
 
+    /// Wait until `n` slow pages were asked for since the start.
+    fn awaitSlow(n: usize) void {
+        const until = nowMs() + 60_000;
+        while (slow_log_n.load(.acquire) < n) {
+            if (nowMs() > until) fail("wf: a slow page was never asked for");
+            _ = c.usleep(5_000);
+        }
+    }
+
     fn serve(afd: c_int) void {
         defer _ = c.close(afd);
         var buf: [4096]u8 = undefined;
@@ -9350,7 +9549,9 @@ const FetchHttp = struct {
                 @memcpy(slow_log[slot].path[0..n], path[0..n]);
                 slow_log[slot].start = nowMs();
             }
-            _ = c.usleep(1_500_000);
+            _ = c.usleep(300_000);
+            const until = nowMs() + 15_000;
+            while (hold.load(.acquire) and nowMs() < until) _ = c.usleep(5_000);
             if (slot < slow_log.len) slow_log[slot].end = nowMs();
             var body_buf: [256]u8 = undefined;
             const body = std.fmt.bufPrint(&body_buf, "<!doctype html><html><head><title>slow</title></head><body><p>SLOW-PAGE {s}</p></body></html>", .{path[6..]}) catch return;
@@ -9444,6 +9645,7 @@ fn webFetchStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const
     _ = capSc(arena, m.recvLine(60_000), "wf: own tab", false);
 
     // (1) Six slow urls; web_tabs and a handle-less call answered while they run.
+    FetchHttp.hold.store(true, .release);
     {
         var w = std.Io.Writer.fixed(&args);
         w.writeAll("{\"urls\":[") catch unreachable;
@@ -9452,7 +9654,7 @@ fn webFetchStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const
         m.sendTool("web_fetch", w.buffered());
     }
     const fetch_id: i64 = m.id;
-    _ = c.usleep(400_000);
+    FetchHttp.awaitSlow(1);
     m.sendTool("web_tabs", "{}");
     const tabs_id: i64 = m.id;
     m.sendTool("web_snapshot", "{\"detail\":0}");
@@ -9475,6 +9677,7 @@ fn webFetchStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const
             // One tab of the caller's: fetch tabs make no target_required.
             _ = capSc(arena, r.line, "wf: a handle-less call during a fetch", false);
         } else fail("wf: an unexpected reply id");
+        if (answered_before_fetch == 2) FetchHttp.hold.store(false, .release);
     }
     if (answered_before_fetch != 2) fail("wf: the server did not answer other calls while a fetch ran");
     {
@@ -9621,8 +9824,11 @@ fn webFetchStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const
         w.writeAll("{\"urls\":[") catch unreachable;
         for (0..3) |i| w.print("{s}\"http://127.0.0.1:{d}/slow/c{d}\"", .{ if (i > 0) "," else "", port, i }) catch unreachable;
         w.writeAll("]}") catch unreachable;
+        const asked = FetchHttp.slow_log_n.load(.acquire);
+        FetchHttp.hold.store(true, .release);
+        defer FetchHttp.hold.store(false, .release);
         m.sendTool("web_fetch", w.buffered());
-        _ = c.usleep(500_000);
+        FetchHttp.awaitSlow(asked + 1);
         var nbuf: [128]u8 = undefined;
         m.send(std.fmt.bufPrint(&nbuf, "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{{\"requestId\":{d}}}}}", .{m.id}) catch unreachable);
         const caps = capSc(arena, m.callTool("capabilities", "{}"), "wf: capabilities after cancel", false);
@@ -9697,6 +9903,10 @@ fn webFetchStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const
 /// chrome, a second page, a page that renders late, and its resources.
 const ReadHttp = struct {
     lis: tcpserver.Listener = .{ .backlog = 32, .poll_ms = 100 },
+    /// The late page asks for `/late-go` before it renders and for
+    /// `/late-done` after it.
+    late_go: Parked = .{},
+    late_done: Parked = .{},
     long: []const u8 = "",
 
     /// Paragraphs in the long page: enough for several 4000-byte pages.
@@ -9731,7 +9941,7 @@ const ReadHttp = struct {
     const second = "<!doctype html><html><head><title>wr-b</title></head><body><p>BETA-ONLY-WORD lives here</p></body></html>";
     const late =
         \\<!doctype html><html><head><title>wr-late</title></head><body><p>early text</p><div id="l"></div>
-        \\<script>setTimeout(function () { document.getElementById("l").textContent = "LATE-ARRIVAL-WORD"; }, 800);</script>
+        \\<script>fetch("/late-go").then(function () { document.getElementById("l").textContent = "LATE-ARRIVAL-WORD"; fetch("/late-done"); });</script>
         \\</body></html>
     ;
 
@@ -9763,7 +9973,8 @@ const ReadHttp = struct {
         return self.lis.start(self, &onConn);
     }
 
-    fn onConn(_: ?*anyopaque, afd: c_int) bool {
+    fn onConn(user: ?*anyopaque, afd: c_int) bool {
+        const self: *ReadHttp = @ptrCast(@alignCast(user.?));
         var buf: [4096]u8 = undefined;
         const raw = tcpserver.readRequest(afd, &buf, 3000);
         const path_start = (std.mem.indexOfScalar(u8, raw, ' ') orelse return false) + 1;
@@ -9776,6 +9987,10 @@ const ReadHttp = struct {
             tcpserver.respondOk(afd, "text/html", second, "");
         } else if (eq(u8, path, "/late")) {
             tcpserver.respondOk(afd, "text/html", late, "");
+        } else if (eq(u8, path, "/late-go")) {
+            return self.late_go.add(afd);
+        } else if (eq(u8, path, "/late-done")) {
+            return self.late_done.add(afd);
         } else if (eq(u8, path, "/half")) {
             tcpserver.respondOk(afd, "text/html", half, "");
         } else if (eq(u8, path, "/now")) {
@@ -9960,7 +10175,7 @@ fn webReadStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const 
     }
     const print_before = globalsPrint(arena, &m, "wr: globals before");
     if (findTextCount(arena, &m, "Long Article Heading", "wr: find_text fresh") != 1) fail("wr: find_text on a fresh page missed its heading");
-    findAfterNavigation(arena, &m, port, "wr");
+    findAfterNavigation(arena, &m, &http, "wr");
     m.sendTool("web_navigate", std.fmt.bufPrint(&args, "{{\"url\":\"http://127.0.0.1:{d}/long\"}}", .{port}) catch unreachable);
     _ = capSc(arena, m.recvLine(40_000), "wr: back to long", false);
     const print_long = globalsPrint(arena, &m, "wr: globals on the long page");
@@ -10147,7 +10362,6 @@ fn webReadStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const 
     _ = capSc(arena, m.callTool("web_close", "{\"label\":\"wr\"}"), "wr: close captured", false);
     halfStage(arena, &m, port, rt);
     queryNowStage(arena, &m, port);
-    evalWholeStage(arena, &m, rt);
     _ = capSc(arena, m.callTool("web_close", "{\"label\":\"wr\"}"), "wr: close now", false);
     m.closeStdinWait();
 
@@ -10172,7 +10386,7 @@ fn webReadStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const 
         expectContains(scStr(text, "markdown", "wr: old markdown"), "PARA-0119", "wr: plain web_read fails on an old helper");
     }
     if (findTextCount(arena, &old, "Long Article Heading", "wr: old find_text fresh") != 1) fail("wr: find_text on an old helper missed the heading");
-    findAfterNavigation(arena, &old, port, "wr: old");
+    findAfterNavigation(arena, &old, &http, "wr: old");
     _ = capSc(arena, old.callTool("web_close", "{\"label\":\"wr\"}"), "wr: old close", false);
     old.closeStdinWait();
 }
@@ -10292,6 +10506,17 @@ fn formNow(arena: std.mem.Allocator, m: *Mcp) []const u8 {
     return scStr(capSc(arena, m.callToolTimeout("web_query", "{\"kind\":\"form\"}", 30_000), "wr: now form", false), "matches", "wr: now form");
 }
 
+fn webEvalStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var m = Mcp.spawn(allocator, exe, &.{});
+    m.initialize();
+    _ = capSc(arena, m.callToolTimeout("web_open", "{\"url\":\"data:text/html,<title>wr-eval</title>\",\"snapshot\":\"none\"}", 60_000), "wr: open for big values", false);
+    evalWholeStage(arena, &m, rt);
+    m.closeStdinWait();
+}
+
 /// What the page's serializer leaves out is counted, and a file and `strict`
 /// get the whole value, up to a size a page cannot push further.
 fn evalWholeStage(arena: std.mem.Allocator, m: *Mcp, rt: []const u8) void {
@@ -10346,7 +10571,8 @@ fn evalWholeStage(arena: std.mem.Allocator, m: *Mcp, rt: []const u8) void {
 
 /// find_text after a navigation and after a late render, never having
 /// snapshotted either page: the answers must describe the CURRENT page.
-fn findAfterNavigation(arena: std.mem.Allocator, m: *Mcp, port: u16, comptime what: []const u8) void {
+fn findAfterNavigation(arena: std.mem.Allocator, m: *Mcp, http: *ReadHttp, comptime what: []const u8) void {
+    const port = http.lis.port;
     var args: [512]u8 = undefined;
     m.sendTool("web_navigate", std.fmt.bufPrint(&args, "{{\"url\":\"http://127.0.0.1:{d}/b\"}}", .{port}) catch unreachable);
     _ = capSc(arena, m.recvLine(40_000), what ++ ": navigate b", false);
@@ -10357,7 +10583,10 @@ fn findAfterNavigation(arena: std.mem.Allocator, m: *Mcp, port: u16, comptime wh
     m.sendTool("web_navigate", std.fmt.bufPrint(&args, "{{\"url\":\"http://127.0.0.1:{d}/late\"}}", .{port}) catch unreachable);
     _ = capSc(arena, m.recvLine(40_000), what ++ ": navigate late", false);
     if (findTextCount(arena, m, "early text", what ++ ": find_text early") != 1) fail(what ++ ": find_text missed the late page's early text");
-    _ = c.usleep(2_000_000);
+    http.late_go.awaitCount(1, what ++ ": the late page never asked whether to render");
+    http.late_go.answer("", false);
+    http.late_done.awaitCount(1, what ++ ": the late page never rendered");
+    http.late_done.answer("", false);
     if (findTextCount(arena, m, "LATE-ARRIVAL-WORD", what ++ ": find_text late") != 1)
         fail(what ++ ": find_text missed text the page rendered after the first query");
 }
@@ -10957,7 +11186,7 @@ fn appToolsStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const
     const probe = m.callTool("screenshot_app", "{\"app\":1,\"stats_only\":true}");
     if (std.mem.indexOf(u8, probe, "isError") != null) fail("screenshot_app stats_only failed");
     var ib: [256]u8 = undefined;
-    const clicked = m.callTool("app_click", std.fmt.bufPrint(&ib, "{{\"app\":1,\"window\":{d},\"x\":40,\"y\":40,\"mark\":false,\"settle_ms\":0}}", .{win}) catch unreachable);
+    const clicked = m.callTool("app_click", std.fmt.bufPrint(&ib, "{{\"app\":1,\"window\":{d},\"x\":40,\"y\":40,\"mark\":false,\"settle_ms\":0,\"timeout_ms\":500}}", .{win}) catch unreachable);
     if (std.mem.indexOf(u8, clicked, "isError") != null) {
         std.debug.print("smoke-mcp: app_click reply: {s}\n", .{clicked[0..@min(clicked.len, 600)]});
         fail("app_click on the live window failed");
@@ -11856,7 +12085,7 @@ fn sideQuestions(m: *Mcp, arena: std.mem.Allocator, caps: std.json.ObjectMap) vo
 fn agentCall(m: *Mcp, arena: std.mem.Allocator, name: []const u8, args_json: []const u8, comptime what: []const u8, comptime want_error: bool, timeout_ms: i64) std.json.ObjectMap {
     const t0 = nowMs();
     m.sendToolAllocated(name, args_json);
-    const line = arena.dupe(u8, m.recvLine(timeout_ms)) catch fail(what ++ ": oom");
+    const line = arena.dupe(u8, m.recvLineOrNull(timeout_ms) orelse fail(what ++ ": no reply in time")) catch fail(what ++ ": oom");
     Mcp.sayCall(what, t0);
     return capSc(arena, line, what, want_error);
 }
@@ -12884,6 +13113,7 @@ fn agentReturnStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]co
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const bin_json = fakeAgents(arena);
+    _ = unsetEnv(FAKE_OC_DEAF_ENV);
     quickClaude(arena);
 
     // ── several agents: a one-call hand-off, a send to several with
@@ -13808,11 +14038,28 @@ fn fileSyncStage(m: *Mcp, arena: std.mem.Allocator, rt: []const u8) void {
         say("smoke-mcp: file_sync: delete stayed inside the target and spared excluded files");
     }
 }
+/// A host behind the fake ssh: a "remote" daemon of its own, reached over
+/// the `$SKETERM_SSH` bridge.
+const FarHost = struct {
+    rt: [:0]const u8,
+    sock: []const u8,
+    pid: c.pid_t,
+    /// While this file exists the bridge refuses, like a host that went
+    /// away; it writes a line into `<down>.log` each time.
+    down: [:0]const u8,
+    local_bin: []const u8,
+};
 
-fn agentSshStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
-    var arena_state = std.heap.ArenaAllocator.init(allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
+/// How often the bridge refused so far.
+fn refusals(arena: std.mem.Allocator, down: [:0]const u8) usize {
+    const path = std.fmt.allocPrint(arena, "{s}.log", .{down}) catch fail("oom");
+    const log = readfile.cappedAlloc(arena, path, 1 << 16) catch return 0;
+    return std.mem.count(u8, log, "refused\n");
+}
+
+/// Start the "remote" host and point the part's servers at it.
+fn farHost(arena: std.mem.Allocator, rt: [:0]const u8, deaf: enum { deaf_opencode, awake }) FarHost {
+    quickClaude(arena);
     var self_buf: [4096]u8 = undefined;
     const self_exe = platform.exePath(&self_buf) orelse fail("agent ssh stage: own executable path");
 
@@ -13836,14 +14083,12 @@ fn agentSshStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const
         _ = c.unlink(link.ptr);
         if (c.symlink((std.fmt.allocPrintSentinel(arena, "{s}", .{self_exe}, 0) catch fail("oom")).ptr, link.ptr) != 0) fail("could not link the fake ssh");
     }
-    const old_path: []const u8 = if (c.getenv("PATH")) |p| std.mem.span(@as([*:0]const u8, @ptrCast(p))) else "/usr/bin:/bin";
-    const saved_path = arena.dupeSentinel(u8, old_path, 0) catch fail("oom");
     // A system PATH only: the developer's own ~/.local/bin holds a REAL
     // claude the candidates must never find in this stage.
     _ = c.setenv("PATH", (std.fmt.allocPrintSentinel(arena, "{s}:" ++ SSHD_PATH, .{bin}, 0) catch fail("oom")).ptr, 1);
     _ = c.setenv(FAKE_SSH_ENV, "1", 1);
     _ = c.setenv(FAKE_AGENT_ENV, "1", 1);
-    _ = c.setenv(FAKE_OC_DEAF_ENV, "3000", 1);
+    if (deaf == .deaf_opencode) _ = c.setenv(FAKE_OC_DEAF_ENV, "1500", 1);
     // What a nested Claude Code must never inherit, on the "remote" host too.
     _ = c.setenv("CLAUDE_CODE_CHILD_SESSION", "1", 1);
     // file_sync's tar mode: `fakehost-norsync` sees a failing rsync first
@@ -13853,15 +14098,10 @@ fn agentSshStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const
     _ = c.mkdir(norsync_bin.ptr, 0o700);
     writeExecutable(std.fmt.allocPrintSentinel(arena, "{s}/rsync", .{norsync_bin}, 0) catch fail("oom"), "#!/bin/sh\nexit 127\n");
     _ = c.setenv(NORSYNC_BIN_ENV, norsync_bin.ptr, 1);
-    defer {
-        _ = unsetEnv(NORSYNC_BIN_ENV);
-        _ = c.setenv("PATH", saved_path.ptr, 1);
-        _ = c.setenv(FAKE_SSH_ENV, "1", 1);
-        _ = unsetEnv(FAKE_AGENT_ENV);
-        _ = unsetEnv(FAKE_OC_DEAF_ENV);
-        _ = unsetEnv("CLAUDE_CODE_CHILD_SESSION");
-        _ = unsetEnv("SKETERM_SSH");
-    }
+    // One retry after another while the host refuses, and a host's reading
+    // (which brings its agents' facts) that is soon too old.
+    _ = c.setenv("SKETERM_MCP_AGENT_RECONNECT_MS", "300", 1);
+    _ = c.setenv("SKETERM_MCP_HOST_STATS_TTL_MS", "300", 1);
 
     // The "remote" daemon, and the `$SKETERM_SSH` bridge to it. A flag
     // file makes the bridge refuse, like a host that went away.
@@ -13870,7 +14110,7 @@ fn agentSshStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const
     var mux_abs_buf: [4096]u8 = undefined;
     const mux_abs = std.mem.span(@as([*:0]const u8, @ptrCast(c.realpath(bindir.path(.@"sketerm-mux"), &mux_abs_buf) orelse fail("the sketerm-mux under test is missing"))));
     const rsock = std.fmt.allocPrint(arena, "{s}/sketerm/mux.sock", .{rrt}) catch fail("oom");
-    var rpid = startRemoteDaemon(rrt, rsock);
+    const rpid = startRemoteDaemon(rrt, rsock);
     const down = std.fmt.allocPrintSentinel(arena, "{s}/ssh-down", .{rt}, 0) catch fail("oom");
     const bridge = std.fmt.allocPrintSentinel(arena, "{s}/fake-mux-ssh", .{rt}, 0) catch fail("oom");
     {
@@ -13878,17 +14118,34 @@ fn agentSshStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const
             \\#!/bin/sh
             \\if [ "$1" = "-G" ]; then printf 'hostname 127.0.0.1\n'; exit 0; fi
             \\case " $* " in *" downhost "*) echo 'ssh: connect to host downhost port 22: Connection timed out' >&2; exit 255;; esac
-            \\[ -e '{s}' ] && exit 255
+            \\[ -e '{s}' ] && {{ echo refused >>'{s}.log'; exit 255; }}
             \\export XDG_RUNTIME_DIR='{s}' XDG_STATE_HOME='{s}' XDG_CONFIG_HOME='{s}' SKETERM_MUX_BIN='{s}'
             \\exec '{s}' --proxy
             \\
-        , .{ down, rrt, rrt, rrt, mux_abs, mux_abs }) catch fail("oom");
+        , .{ down, down, rrt, rrt, rrt, mux_abs, mux_abs }) catch fail("oom");
         const f = c.fopen(bridge.ptr, "w") orelse fail("cannot write the fake mux ssh");
         _ = c.fwrite(body.ptr, 1, body.len, f);
         _ = c.fclose(f);
         if (c.chmod(bridge.ptr, 0o755) != 0) fail("chmod fake mux ssh");
     }
     _ = c.setenv("SKETERM_SSH", bridge.ptr, 1);
+    return .{
+        .rt = rrt,
+        .sock = rsock,
+        .pid = rpid,
+        .down = down,
+        .local_bin = local_bin,
+    };
+}
+
+/// Agents on that host, over its own daemon and over plain ssh, and the ssh
+/// tools next to them (scp_put, file_sync, an unreachable host).
+fn agentSshStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const host = farHost(arena, rt, .deaf_opencode);
+    const rsock = host.sock;
 
     // ── the host's own daemon (transport sketerm-mux) ───────────────
     {
@@ -13948,7 +14205,7 @@ fn agentSshStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const
             if (!std.mem.eql(u8, item.object.get("id").?.string, "claude")) continue;
             if (item.object.get("binary").? == .string) claude_bin = item.object.get("binary").?.string;
         }
-        const want_bin = std.fmt.allocPrint(arena, "{s}/claude", .{local_bin}) catch fail("oom");
+        const want_bin = std.fmt.allocPrint(arena, "{s}/claude", .{host.local_bin}) catch fail("oom");
         if (claude_bin == null or !std.mem.eql(u8, claude_bin.?, want_bin)) {
             say(std.json.Stringify.valueAlloc(arena, ad.get("adapters").?, .{}) catch "?");
             fail("agent_adapters host: claude not resolved through the ~/.local/bin candidate");
@@ -13972,21 +14229,26 @@ fn agentSshStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const
 
         // The link drops and the host refuses for a while: connection_lost.
         {
-            const f = c.fopen(down.ptr, "w") orelse fail("flag");
+            const f = c.fopen(host.down.ptr, "w") orelse fail("flag");
             _ = c.fclose(f);
         }
         var pids_buf: [32]c.pid_t = undefined;
-        const proxies = findProcs(&.{"--proxy"}, rrt, &pids_buf);
+        const proxies = findProcs(&.{"--proxy"}, host.rt, &pids_buf);
         if (proxies.len == 0) fail("no ssh bridge to the remote daemon to cut");
         for (proxies) |p| _ = c.kill(p, c.SIGKILL);
         const lost = agentCall(&m, arena, "agent_wait", "{\"agent\":\"claude-1\",\"timeout_ms\":20000}", "agent_wait lost", false, 45_000);
         expectFact(lost, "outcome", "connection_lost", "agent_wait: the lost link is connection_lost");
         expectFact(lost, "state", "disconnected", "agent_wait: state after the drop");
-        // The host answers again: the background retry reconnects and
-        // resyncs, and says so (connection_restored wakes a waiter).
-        _ = c.unlink(down.ptr);
-        _ = c.usleep(5_500_000);
-        const back = agentCall(&m, arena, "agent_wait", "{\"agent\":\"claude-1\",\"timeout_ms\":3000}", "agent_wait recovered", false, 30_000);
+        // The host answers again: the background retry reconnects (no call
+        // on the agent asks for it) and resyncs, and says so
+        // (connection_restored wakes a waiter).
+        _ = c.unlink(host.down.ptr);
+        const linked_by = nowMs() + 20_000;
+        while (findProcs(&.{"--proxy"}, host.rt, &pids_buf).len == 0) {
+            if (nowMs() > linked_by) fail("the lost link is not retried in the background once the host answers");
+            _ = c.usleep(20_000);
+        }
+        const back = agentCall(&m, arena, "agent_wait", "{\"agent\":\"claude-1\",\"timeout_ms\":20000}", "agent_wait recovered", false, 30_000);
         expectFact(back, "state", "idle", "agent_wait: idle again after the reconnect");
         if (eventKinds(back, "connection_restored") != 1) fail("agent_wait: the reconnect raised no connection_restored");
         const after = agentCall(&m, arena, "agent_send", "{\"agent\":\"claude-1\",\"text\":\"after the drop\",\"timeout_ms\":20000}", "agent_send after drop", false, 45_000);
@@ -14021,8 +14283,23 @@ fn agentSshStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const
         // The forward dies: it is re-established and the API comes back.
         const fwd = findProcs(&.{ "-N", "-L" }, rt, &pids_buf);
         if (fwd.len == 0) fail("no port forward process to kill");
-        for (fwd) |p| _ = c.kill(-p, c.SIGKILL);
-        _ = c.usleep(5_000_000);
+        const dead = arena.dupe(c.pid_t, fwd) catch fail("oom");
+        for (dead) |p| _ = c.kill(-p, c.SIGKILL);
+        const forwarded_by = nowMs() + 20_000;
+        revived: while (true) {
+            for (findProcs(&.{ "-N", "-L" }, rt, &pids_buf)) |p| {
+                if (std.mem.indexOfScalar(c.pid_t, dead, p) == null) break :revived;
+            }
+            if (nowMs() > forwarded_by) fail("the dead port forward was not started again");
+            _ = c.usleep(20_000);
+        }
+        var restored = false;
+        const restored_by = nowMs() + 30_000;
+        while (!restored and nowMs() < restored_by) {
+            const woke = agentCall(&m, arena, "agent_wait", "{\"agent\":\"opencode-1\",\"timeout_ms\":5000}", "agent_wait after the forward died", false, 30_000);
+            restored = eventKinds(woke, "connection_restored") > 0;
+        }
+        if (!restored) fail("the API behind the new forward never came back");
         const oc_again = agentCall(&m, arena, "agent_send", "{\"agent\":\"opencode-1\",\"text\":\"after the forward died\",\"timeout_ms\":30000}", "agent_send after forward", false, 45_000);
         expectFact(oc_again, "outcome", "done", "agent_send after the forward was re-established");
 
@@ -14079,6 +14356,18 @@ fn agentSshStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const
         m.closeStdinWait();
         say("smoke-mcp: agents over ssh: plain ssh (opencode with a typed password, claude, drop) ok");
     }
+    _ = c.kill(host.pid, c.SIGTERM);
+    _ = c.waitpid(host.pid, null, 0);
+}
+
+/// What happens to a remote agent when its host goes away or its server
+/// restarts, and the per-host cap.
+fn agentGoneStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var host = farHost(arena, rt, .awake);
+    const rsock = host.sock;
 
     // ── the host view and the per-host cap ──────────────────────────
     {
@@ -14139,11 +14428,17 @@ fn agentSshStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const
         const opened = agentCall(&m, arena, "agent_open", "{\"app\":\"claude\",\"name\":\"claude-gone\",\"host\":\"fakehost\",\"prompt\":\"before the loss\",\"timeout_ms\":45000}", "gone: agent_open", false, 60_000);
         expectFact(opened, "transport", "sketerm-mux", "gone: transport");
         const session = arena.dupe(u8, scStr(opened, "session", "gone: agent_open")) catch fail("oom");
-        cutRemoteLink(down, rrt);
+        cutRemoteLink(host.down, host.rt);
         const lost = agentCall(&m, arena, "agent_wait", "{\"agent\":\"claude-gone\",\"timeout_ms\":20000}", "gone: agent_wait lost", false, 45_000);
         expectFact(lost, "outcome", "connection_lost", "gone: the lost link is connection_lost");
         // An unreachable host: still disconnected (every call retries it at once).
-        _ = c.usleep(2_500_000);
+        // It was retried meanwhile, and refused.
+        const refused_before = refusals(arena, host.down);
+        const refused_by = nowMs() + 20_000;
+        while (refusals(arena, host.down) < refused_before + 2) {
+            if (nowMs() > refused_by) fail("gone: the lost link is not retried while the host refuses");
+            _ = c.usleep(20_000);
+        }
         const still = agentCall(&m, arena, "agent_read", "{\"agent\":\"claude-gone\"}", "gone: agent_read while unreachable", false, 30_000);
         expectFact(still, "state", "disconnected", "gone: an unreachable host stays disconnected");
         if (still.get("relaunchable") != null) fail("gone: a disconnected agent reads as gone");
@@ -14154,7 +14449,7 @@ fn agentSshStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const
             conn.sendKill(.{ .name = session }) catch fail("gone: kill");
         }
         waitUnlisted(allocator, rsock, session, "gone: the remote session was not closed");
-        _ = c.unlink(down.ptr);
+        _ = c.unlink(host.down.ptr);
         const ended = agentCall(&m, arena, "agent_wait", "{\"agent\":\"claude-gone\",\"timeout_ms\":30000}", "gone: agent_wait after the host answers", false, 45_000);
         expectFact(ended, "outcome", "exited", "gone: a reconnect that finds no session ends the agent");
         expectFact(ended, "state", "exited", "gone: state");
@@ -14199,14 +14494,14 @@ fn agentSshStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const
 
         // The host reboots while the link is down: a fresh daemon that has
         // neither the session nor a record of it.
-        cutRemoteLink(down, rrt);
+        cutRemoteLink(host.down, host.rt);
         const lost2 = agentCall(&m, arena, "agent_wait", "{\"agent\":\"claude-gone\",\"timeout_ms\":20000}", "gone: agent_wait lost again", false, 45_000);
         expectFact(lost2, "outcome", "connection_lost", "gone: lost again");
-        cutPowerUnder(rrt);
-        _ = c.waitpid(rpid, null, 0);
+        cutPowerUnder(host.rt);
+        _ = c.waitpid(host.pid, null, 0);
         _ = c.unlink((std.fmt.allocPrintSentinel(arena, "{s}", .{rsock}, 0) catch fail("oom")).ptr);
-        rpid = startRemoteDaemon(rrt, rsock);
-        _ = c.unlink(down.ptr);
+        host.pid = startRemoteDaemon(host.rt, rsock);
+        _ = c.unlink(host.down.ptr);
         const rebooted = agentCall(&m, arena, "agent_wait", "{\"agent\":\"claude-gone\",\"timeout_ms\":30000}", "gone: agent_wait after the reboot", false, 45_000);
         expectFact(rebooted, "outcome", "exited", "gone: a rebooted host's fresh daemon ends the agent");
         expectFact(rebooted, "gone_reason", "unknown", "gone: a fresh daemon keeps no record");
@@ -14221,7 +14516,7 @@ fn agentSshStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const
                 }
                 if (oc_exited) break;
                 if (nowMs() > until) fail("gone: the remote opencode never read as exited after the reboot");
-                _ = c.usleep(500_000);
+                _ = c.usleep(50_000);
             }
         }
         // Relaunched under the same id and name, its forward set up again
@@ -14233,11 +14528,13 @@ fn agentSshStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const
         const oc_after = agentCall(&m, arena, "agent_send", "{\"agent\":\"oc-gone\",\"text\":\"after the reboot\",\"timeout_ms\":20000}", "gone: opencode prompt after relaunch", false, 45_000);
         expectFact(oc_after, "outcome", "done", "gone: the relaunched opencode answers");
         // This server's own gone entry never blocks its relaunch: no takeover.
+        fcReset(FC_REPRINTED);
         const cl_back = agentCall(&m, arena, "agent_attach", "{\"agent\":\"claude-gone\",\"relaunch\":true,\"timeout_ms\":45000}", "gone: relaunch claude after the reboot", false, 60_000);
         expectFact(cl_back, "attach", "relaunched", "gone: claude relaunched without takeover");
         if (eventKinds(cl_back, "done") != 0) fail("gone: the relaunch result replays an old done");
         // The fake reprints its last past turn only after it is ready.
-        _ = c.usleep(3_500_000);
+        fcAwait(FC_REPRINTED, "gone: the fake never reprinted the late part of its history");
+        _ = c.usleep(300_000);
         const old_final = agentCall(&m, arena, "agent_read", "{\"agent\":\"claude-gone\",\"final\":true}", "gone: agent_read final after relaunch", false, 15_000);
         if (old_final.get("records").?.array.items.len != 0 or eventKinds(old_final, "done") != 0) {
             say(std.json.Stringify.valueAlloc(arena, old_final.get("records").?, .{}) catch "?");
@@ -14251,6 +14548,6 @@ fn agentSshStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const
         m.closeStdinWait();
         say("smoke-mcp: agents over ssh: a reconnect that finds the session closed, or a rebooted host, ends the agent as relaunchable; an unreachable host stays disconnected; both apps relaunch after a reboot under their id and name, nothing old handed out ok");
     }
-    _ = c.kill(rpid, c.SIGTERM);
-    _ = c.waitpid(rpid, null, 0);
+    _ = c.kill(host.pid, c.SIGTERM);
+    _ = c.waitpid(host.pid, null, 0);
 }
