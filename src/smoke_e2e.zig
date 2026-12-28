@@ -6162,7 +6162,19 @@ fn newWebPane(resp: []const u8, known: []const u32) ?u32 {
 /// (`web-request` op=eval, then `web-result` polls). Returns the
 /// result payload, or null when nothing came back within `ms` (a page
 /// that closed itself mid-eval legitimately never answers).
+/// A page has its title before its load has ended, and the browser refuses
+/// every evaluation until then: that one is asked again.
 fn webEval(allocator: std.mem.Allocator, sock: [:0]const u8, pane: u32, code: []const u8, ms: u32) ?[]u8 {
+    const deadline = clock.nowMs() + patience.wait(ms);
+    while (true) {
+        const r = webEvalOnce(allocator, sock, pane, code, ms) orelse return null;
+        if (std.mem.indexOf(u8, r, "while the page is navigating") == null or clock.nowMs() >= deadline) return r;
+        allocator.free(r);
+        if (drive) |app| _ = app.pumpOnce(25) else _ = c.usleep(25_000);
+    }
+}
+
+fn webEvalOnce(allocator: std.mem.Allocator, sock: [:0]const u8, pane: u32, code: []const u8, ms: u32) ?[]u8 {
     var req_buf: [1024]u8 = undefined;
     const req = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"web-request\",\"pane\":{d},\"op\":\"eval\",\"data\":\"{s}\"}}\n", .{ pane, code }) catch return null;
     const started = roundtrip(allocator, sock, req) orelse return null;
