@@ -854,6 +854,8 @@ pub const Compositor = struct {
     /// it. It answers on one of those invisible objects, so `drag` never
     /// learns; null until it answers.
     drop_answer: ?bool = null,
+    /// How often it answered.
+    drop_answers: u32 = 0,
     /// Replica only: the client began a drag. `drag` never learns that
     /// either, since no button is held here.
     drag_begun: bool = false,

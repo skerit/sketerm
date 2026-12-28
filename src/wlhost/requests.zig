@@ -115,6 +115,7 @@ fn noteDropAnswer(self: *Compositor, hdr: wire.Header, body: []const u8) void {
     const mime_len = std.mem.readInt(u32, body[4..8], .little);
     if (body.len != 8 + ((@as(usize, mime_len) + 3) & ~@as(usize, 3))) return;
     self.drop_answer = mime_len != 0;
+    self.drop_answers +%= 1;
 }
 
 pub fn request(self: *Compositor, hdr: wire.Header, body: []const u8) Error!void {

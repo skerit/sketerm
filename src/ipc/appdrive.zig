@@ -2561,7 +2561,7 @@ pub const App = struct {
             try self.sendIntents(chan, units.items);
             self.pumpFor(30);
         }
-        self.pumpFor(150);
+        if (!expect_dnd) self.pumpFor(150);
         // Evidence, not wall time: a starved client (CPU-loaded host)
         // can still be mid dnd-conversation when the fixed pumps run
         // out, and a release it has not caught up to CANCELS the drag.
@@ -2578,14 +2578,23 @@ pub const App = struct {
         }
         if (expect_dnd) {
             // The client's own answer to the offer, so this is ground
-            // truth, not a heuristic, and says more than a frame would. The timeout is the fallback for a
+            // truth, not a heuristic, and says more than a frame would. A
+            // busy one still answers the motions on the way here, each for
+            // the target it was over: the last answer counts, and that is
+            // one after which none came. The timeout is the fallback for a
             // drop point no target accepts — the release still goes
             // out, as a real hand's would.
             const dnd_deadline = nowMs() + 8_000;
+            var answers: u32 = 0;
+            var last = nowMs();
             while (nowMs() < dnd_deadline and !self.exited) {
                 const w = self.winById(win_id) orelse break;
                 const ch = self.chans.get(w.chan) orelse break;
-                if (ch.comp.drop_answer orelse false) break;
+                if (ch.comp.drop_answers != answers) {
+                    answers = ch.comp.drop_answers;
+                    last = nowMs();
+                }
+                if ((ch.comp.drop_answer orelse false) and nowMs() - last >= 150) break;
                 _ = self.pumpOnce(20);
             }
         }
