@@ -805,6 +805,19 @@
     );
   }
 
+  // The engine throws away the clicks of a document that has painted nothing
+  // yet, and tells nobody. One that never paints is waited for once.
+  var paintDue = true;
+  function whenPainted(then) {
+    var until = Date.now() + 1000;
+    function look() {
+      if (paintDue && performance.getEntriesByName("first-paint").length === 0 && Date.now() < until) return setTimeout(look, 10);
+      paintDue = false;
+      then();
+    }
+    look();
+  }
+
   // Bounded: a press can end where this window does not see it (a frame).
   function afterPress(then) {
     var until = Date.now() + 1500;
@@ -3903,7 +3916,9 @@
         current(m.req, m.walk);
         break;
       case "locate":
-        rectReply(m.req, elFor(m.eid), !!m.click);
+        whenPainted(function () {
+          rectReply(m.req, elFor(m.eid), !!m.click);
+        });
         break;
       case "act":
         afterPress(function () {

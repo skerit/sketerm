@@ -11277,6 +11277,24 @@ fn runSemanticStages(cl: *Client) void {
     }
     pass("stage 10 sem_expand");
 
+    // ── Stage 10a: a click as soon as the page has loaded ──────────
+    // The engine drops the clicks of a page that has painted nothing yet.
+    for (0..10) |_| {
+        const load = cl.load_seq;
+        cl.resetTitle();
+        cl.send(proto.Navigate{ .view = view_id, .url = form_page });
+        if (!cl.waitSeq(&cl.load_seq, load, 20_000)) fail("stage 10a early click: the page never loaded");
+        cl.resetSem();
+        cl.snapshot(1, 1);
+        if (!cl.waitSem("button \"Go\"", 20_000)) fail("stage 10a early click: no snapshot");
+        const seq = cl.act_seq;
+        const id = cl.idOfLine("button \"Go\"") orelse fail("stage 10a early click: no id on the button line");
+        cl.send(proto.SemAction{ .view = view_id, .id = id, .action = @intFromEnum(proto.SemAct.click), .arg = "" });
+        if (!cl.waitSeq(&cl.act_seq, seq, 20_000) or cl.act_ok != 1) fail("stage 10a early click: the act failed");
+        if (!cl.waitTitle("clicked:trusted=true", 10_000)) fail("stage 10a early click: it was answered ok and never reached the page");
+    }
+    pass("stage 10a a click as soon as the page has loaded");
+
     // ── Stage 10b: act never scrolls a target that is already hit ──
     // Centring a sticky-column button scrolled its table to the far end;
     // a visible, hit target must be clicked where it is, and a target

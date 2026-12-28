@@ -579,9 +579,14 @@ reachable: the engine has nothing to hit-test until it has composited once, so t
 synthesized click landed on nothing and the act reported a delta of no changes (the wasted
 about:blank document used to hide this by delaying every caller). `webdrive.awaitFirstPaint`
 therefore bounds-waits for the view's first frame before any synthesized input; it is free after
-that frame (`frame_gen` never returns to 0). **A handle-less call means a tab only while ONE is
-open.** `resolveTarget` in mcp_web.zig is the one place a call's tab is decided: with more than
-one distinct handle open the call is refused as `ErrCode.target_required` with `details.tabs`
+that frame (`frame_gen` never returns to 0). That is the view's first frame, not the page's:
+Chromium drops the clicks of a DOCUMENT that has painted nothing yet too, so the helper's page
+script answers a click's `locate` once the document has its `first-paint` entry (`whenPainted`
+in semantic.js, 1 s at most and once per document). Without it a click right after the load is
+answered ok and lost, each time on an idle machine (smoke-web stage 10a). **A handle-less call
+means a tab only while ONE is open.** `resolveTarget` in mcp_web.zig is the one place a call's
+tab is decided: with more than one distinct handle open the call is refused as
+`ErrCode.target_required` with `details.tabs`
 (handle, label, url, title) — sub-agents sharing one server trampled each other through the old
 "last touched = current" default, which another caller could move at any moment. `web_tabs`
 reports `target_required` and marks `current:true` only on the single open tab. Headless view
