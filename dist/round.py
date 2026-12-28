@@ -15,7 +15,7 @@ runs in a cgroup of its own, which says what it used and ends what it leaves.
 The round fails when a part does, and when it takes longer than 10 minutes.
 Logs: zig-out/round/logs.
 """
-import argparse, contextlib, dataclasses, fcntl, glob, json, os, re, shutil, signal, subprocess, sys, tempfile, time
+import argparse, contextlib, dataclasses, fcntl, glob, json, os, re, resource, shutil, signal, subprocess, sys, tempfile, time
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -127,10 +127,13 @@ def fixed_parts():
     for some in (public[i:i + 6] for i in range(0, len(public), 6)):  # short ones, on one browser
         parts.append(Part(f"public/{some[0][5:7]}-{some[-1][5:7]}", [*python, ROOT / "dist/test-web-public.py", *browser,
                                                                     *(w for t in some for w in ("--test", t))], needs, "helper"))
+    parts.append(Part("round/map", [*python, ROOT / "dist/test-round-map.py"]))
     zig16 = older_zig()
     if zig16:
         parts.append(Part("zig16/format", [zig16, "fmt", "--check", "src", "build.zig"]))
         parts.append(Part("zig16/compiles", [zig16, "build", "check-all", "-j4", "--summary", "failures"], env={"ZIG_PROGRESS": "0"}))
+    else:
+        say("round: NOT CHECKED: no Zig 0.16 here ($SKETERM_ZIG16), so nobody knows whether it still compiles the tree")
     return parts
 
 
@@ -252,7 +255,8 @@ def look_into(part):
             if (pid, name) not in part.seen:
                 part.seen.add((pid, name))
                 part.programs.add(name)
-                part.folders.update(re.findall(r"=(/tmp/[^/\0:]+)/", open(f"/proc/{pid}/environ").read()))
+                for of in "environ", "cmdline":
+                    part.folders.update(re.findall(r"(/tmp/(?:sk|w[a-z]-)[^/\0:=]+)/", open(f"/proc/{pid}/{of}", errors="replace").read()))
 
 
 def left_behind(part):
@@ -396,6 +400,11 @@ class Round:
             self.build = None
             if set(os.listdir(OUT / "ready")) - self.ready:
                 self.look_at_build()
+            if code:
+                for name, rig in RIGS.items():
+                    short = name.removeprefix("smoke-")
+                    if rig.program not in self.ready and (not self.options.parts or any(short.startswith(p.split("/")[0]) for p in self.options.parts)):
+                        self.failed[short] = f"not run: {rig.program} did not build"
             for p in [p for p in self.waiting if p.needs - self.ready]:
                 self.waiting.remove(p)
                 self.failed[p.name] = "not run: " + ", ".join(sorted(p.needs - self.ready)) + " did not build"
@@ -406,6 +415,7 @@ class Round:
         part.log.parent.mkdir(parents=True, exist_ok=True)
         part.group = self.groups.make(part.name, weight)
         procs = str(part.group / "cgroup.procs") if part.group else None
+        part.tmp_before = set(os.listdir("/tmp"))
         parent = os.getpid()
 
         def child():
@@ -421,7 +431,7 @@ class Round:
         with open(part.log, "wb") as log:
             part.process = subprocess.Popen(part.argv, cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                             preexec_fn=child, start_new_session=True)
-        part.started, part.wall = time.monotonic(), time.time() - 1
+        part.started = time.monotonic()
         self.running.append(part)
 
     def fits(self, part):
@@ -591,7 +601,7 @@ class Round:
                 say(f"  {name}: {why}")
         cpu = sum(p.cpu for p in self.finished)
         say(f"\nround: {len(self.done)} passed, {len(self.failed)} failed, {total:.0f} s; processor {cpu:.0f} s in the parts, "
-            f"memory at most {self.most_memory / 1024:.1f} GB")
+            f"memory at most {self.most_memory / 1024:.1f} GB, {resource.getrusage(resource.RUSAGE_CHILDREN).ru_oublock / (2 << 20):.1f} GB written to disk")
         if late:
             say(f"round: FAILED, it takes at most {LIMIT} s")
         return 1 if self.failed or late else 0
@@ -619,6 +629,9 @@ def rel(path):
 def failure_of(log):
     """The last line of a log that says what failed."""
     lines = [l.strip() for l in open(log, errors="replace") if l.strip()]
+    compiler = [l for l in lines if re.match(r"\S+\.(zig|c|h):\d+:\d+: error: ", l)]
+    if compiler:
+        return compiler[0][:300]
     for l in reversed(lines):
         if re.search(r"\bFAIL(ED)?\b|\berror:|^Traceback|Error: ", l):
             return l[:300]
@@ -630,19 +643,26 @@ def skipped(log):
     return dict.fromkeys(l.strip()[:200] for l in open(log, errors="replace") if re.search(r"\bSKIP(PED|S)?\b", l))
 
 
+def mounts_in(path):
+    return [m for m in (line.split()[1] for line in open("/proc/mounts")) if m == path or m.startswith(path + "/")]
+
+
 def sweep(part, notes):
-    """Remove what an ended part left in /tmp: the folders its own processes used, and those named after its process."""
-    pid = part.process.pid
-    mine = {f for f in part.folders if os.path.isdir(f) and os.stat(f).st_uid == os.getuid() and os.stat(f).st_ctime >= part.wall}
-    for path in {*mine, *glob.glob(f"/tmp/sk*-{pid}"), *glob.glob(f"/tmp/sk*-{pid}[-.]*")}:
-        for mount in reversed([line.split()[1] for line in open("/proc/mounts")]):
-            if mount == path or mount.startswith(path + "/"):
-                subprocess.run(["fusermount3", "-u", "-z", mount], stderr=subprocess.DEVNULL)
-        if os.path.isdir(path) and not os.path.islink(path):
-            shutil.rmtree(path, ignore_errors=True)
-        else:
-            with contextlib.suppress(OSError):
-                os.unlink(path)
+    """Remove what an ended part left in /tmp: the folders its own processes used, and those named after one of them."""
+    pids = {part.process.pid, *(int(pid) for pid, _ in part.seen)}
+    mine = part.folders | {f for f in glob.glob("/tmp/sk*") if any(int(n) in pids for n in re.findall(r"\d+", f))}
+    for path in mine:
+        if not os.path.lexists(path) or os.path.basename(path) in part.tmp_before or os.lstat(path).st_uid != os.getuid():
+            continue
+        for mount in reversed(mounts_in(path)):
+            subprocess.run(["fusermount3", "-u", "-z", mount], stderr=subprocess.DEVNULL)
+        if mounts_in(path):  # a pretend remote computer is the real root of this one: never delete through it
+            notes.append(f"{part.name} left {path} with something mounted in it; it stays")
+            continue
+        for link in (l for depth in ("", "/*", "/*/*") for l in glob.glob(f"{glob.escape(path)}{depth}/SingletonSocket")):  # Chromium's own
+            if os.path.islink(link) and re.fullmatch(r"/tmp/org\.chromium\.[\w.]+/SingletonSocket", os.readlink(link)):
+                subprocess.run(["rm", "-rf", "--one-file-system", "--", os.path.dirname(os.readlink(link))])
+        subprocess.run(["rm", "-rf", "--one-file-system", "--", path])
         notes.append(f"{part.name} left {path}")
 
 

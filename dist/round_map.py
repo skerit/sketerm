@@ -10,7 +10,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 FN = re.compile(r"(\s*)(?:pub |export |inline |noinline |extern \"c\" |extern )*fn (@\"[^\"]*\"|\w+)\(")
-IMPORT = re.compile(r'(pub const \S+ = )?@import\("([^"]+\.zig)"\)')
+IMPORT = re.compile(r'(?:const (@"[^"]+"|\w+)(?:: type)? = )?@import\("([^"]+\.zig)"\)')
 
 
 def functions(text):
@@ -35,18 +35,26 @@ def functions(text):
     return owner
 
 
-def hashes(root=ROOT / "src"):
-    """{file: {function: hash of its text without comments}} of a source tree."""
-    out = {}
+def pieces():
+    """{file: {function: its text without comments}} of src/."""
+    root, out = ROOT / "src", {}
     for path in glob.glob(str(root) + "/**/*.zig", recursive=True):
         text = Path(path).read_text(errors="replace")
-        pieces = collections.defaultdict(list)
+        found = collections.defaultdict(list)
         for owner, line in zip(functions(text), text.split("\n")):
             line = line.strip()
             if line and not line.startswith("//"):
-                pieces[owner].append(line)
-        out[os.path.relpath(path, root)] = {k: hashlib.sha1("\n".join(v).encode()).hexdigest()[:12] for k, v in pieces.items()}
+                found[owner].append(line)
+        out[os.path.relpath(path, root)] = {k: "\n".join(v) for k, v in found.items()}
     return out
+
+
+def hashes():
+    return {path: hashed(found) for path, found in pieces().items()}
+
+
+def hashed(found):
+    return {k: hashlib.sha1(v.encode()).hexdigest()[:12] for k, v in found.items()}
 
 
 def others():
@@ -61,17 +69,17 @@ def others():
 
 
 class Imports:
-    def __init__(self, root=ROOT / "src"):
-        self.of, self.by, self.passed_on = {}, collections.defaultdict(set), collections.defaultdict(set)
-        for path in glob.glob(str(root) + "/**/*.zig", recursive=True):
-            name = os.path.relpath(path, root)
+    """Who imports whom in src/, and under which name."""
+
+    def __init__(self, tree):
+        self.of, self.by = {}, collections.defaultdict(dict)
+        for name, found in tree.items():
             self.of[name] = set()
-            for public, target in IMPORT.findall(Path(path).read_text(errors="replace")):
-                to = os.path.normpath(os.path.join(os.path.dirname(name), target))
-                self.of[name].add(to)
-                self.by[to].add(name)
-                if public:
-                    self.passed_on[to].add(name)
+            for text in found.values():
+                for alias, target in IMPORT.findall(text):
+                    to = os.path.normpath(os.path.join(os.path.dirname(name), target))
+                    self.of[name].add(to)
+                    self.by[to].setdefault(name, set()).add(alias)
 
     def below(self, name):
         """Every file a program with this root can contain."""
@@ -82,18 +90,6 @@ class Imports:
                 seen.add(f)
                 more += self.of.get(f, ())
         return seen
-
-    def users(self, name):
-        """The files that see the declarations of `name`: those that import it, or a file that passes it on."""
-        out, more, seen = {name}, [name], set()
-        while more:
-            f = more.pop()
-            if f in seen:
-                continue
-            seen.add(f)
-            out |= self.by[f]
-            more += self.passed_on[f]
-        return out
 
 
 def coverage():
@@ -159,7 +155,8 @@ class Change:
         self.map = json.loads(map_file.read_text())
         self.everything = None  # why everything must run
         self.parts, self.prefixes, self.files = set(), {"unit/"}, set()
-        self.imports = Imports()
+        self.tree = pieces()
+        self.imports = Imports(self.tree)
         then, now = self.map["others"], others()
         self.elsewhere = sorted(f for f in then.keys() | now.keys() if then.get(f) != now.get(f))
         for f in self.elsewhere:
@@ -175,9 +172,9 @@ class Change:
         return text + (f"; {self.everything} can touch everything" if self.everything else "")
 
     def compare(self):
-        then, now = self.map["hashes"], hashes()
-        asked_for = set(re.findall(r'@hasDecl\([^,]+, "(\w+)"\)', "".join(
-            p.read_text(errors="replace") for p in (ROOT / "src").rglob("*.zig"))))
+        then, now = self.map["hashes"], {path: hashed(found) for path, found in self.tree.items()}
+        asked_for = set(re.findall(r'@hasDecl\([^,]+, "(\w+)"\)', "\n".join(t for found in self.tree.values() for t in found.values())))
+        self.wide = set()
         for path in sorted(set(then) | set(now)):
             a, b = then.get(path, {}), now.get(path, {})
             if a == b:
@@ -187,19 +184,44 @@ class Change:
                 if a.get(name) == b.get(name) or name == "test":
                     continue
                 who = self.map["ran"].get(f"{path}\t{name}")
-                if name == "" or name in asked_for:
-                    self.whole(path)
-                elif who is not None:
-                    self.parts.update(who)
-                elif name in a and name in b and name not in self.map["code"].get(path, ()):
-                    self.whole(path)  # no machine code: worked out by the compiler, somewhere
-                # A function that is new or gone changed those that call it, too; one that has
-                # code which no part runs is no part's.
+                if name == "" or name in asked_for or path not in now:
+                    self.declarations(path)
+                    continue
+                self.parts.update(who or ())
+                # Worked out by the compiler, somewhere: no machine code at all, or a name that a declaration or
+                # a `comptime` uses. A function that is new or gone changed those that call it, too.
+                if name in a and name in b and name not in self.map["code"].get(path, ()):
+                    self.declarations(path)
+                for f in (path, *self.imports.by[path]):
+                    used = re.compile(rf"\b{re.escape(name)}\(")
+                    if f in self.tree and (used.search(self.tree[f].get("", "")) or any(
+                            re.search(rf"comptime [^;]*{used.pattern}", t) for t in self.tree[f].values())):
+                        self.declarations(f)
 
     def whole(self, path):
-        for f in self.imports.users(path):
-            for name in self.map["code"].get(f, ()):
-                self.parts.update(self.map["ran"].get(f"{f}\t{name}", ()))
+        for name in self.map["code"].get(path, ()):
+            self.parts.update(self.map["ran"].get(f"{path}\t{name}", ()))
+
+    def declarations(self, path):
+        """What is outside of functions in `path` changed: that is all of the file, and in the files that import it the
+        functions that name it; where a declaration names it, that file's declarations changed as well."""
+        if path in self.wide:
+            return
+        self.wide.add(path)
+        self.whole(path)
+        for f, aliases in self.imports.by[path].items():
+            if None in aliases or "" in aliases:  # imported in the middle of something
+                self.declarations(f)
+                continue
+            names = re.compile(r"(?<![\w.])(?:" + "|".join(re.escape(a) for a in aliases) + r")\b")
+            for name, text in self.tree[f].items():
+                text = "\n".join(l for l in text.split("\n") if not re.match(r"const \S+ = @import\(\"[^\"]+\"\);$", l))
+                if name == "" and names.search(text):
+                    self.declarations(f)
+                elif name != "test" and names.search(text):
+                    self.parts.update(self.map["ran"].get(f"{f}\t{name}", ()))
+                    if name not in self.map["code"].get(f, ()):
+                        self.declarations(f)
 
     def below(self, root):
         """Whether a program with this root file contains anything that changed."""

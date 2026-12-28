@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+import contextlib
 import hashlib
 import html
 import http.server
@@ -2687,11 +2688,9 @@ Use dist/test-web-untrusted.c for native socket/address/loader assertions.""")
     # Browser and core tools only: the peer tools would autostart a per-user daemon that outlives the server by design.
     command_args = ([] if binary == standalone else ["mcp"]) + ["--no-record", "--structured", "--tools", "browser,core"]
     # CEF re-execs its own path; rebuilding zig-out during a run must not delete it.
-    with tempfile.TemporaryDirectory(prefix="wp-", dir="/tmp") as temporary:
-        pinned_binary = Path(temporary) / binary.name
-        pinned_helper = Path(temporary) / "sketerm-webengine"
-        if OPTIONS.in_place:
-            pinned_binary, pinned_helper = binary, OPTIONS.helper
+    with contextlib.nullcontext() if OPTIONS.in_place else tempfile.TemporaryDirectory(prefix="wp-", dir="/tmp") as temporary:
+        pinned_binary = Path(temporary or bin_dir) / binary.name
+        pinned_helper = Path(temporary) / "sketerm-webengine" if temporary else OPTIONS.helper
         for source, target in () if OPTIONS.in_place else ((binary, pinned_binary), (OPTIONS.helper, pinned_helper)):
             shutil.copy2(source, target)
             print("Pinned executable: %s sha256=%s" % (source, hashlib.sha256(target.read_bytes()).hexdigest()), flush=True)
