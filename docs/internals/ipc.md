@@ -1501,3 +1501,9 @@ settle times and pauses. What keeps it that way:
   there first when a part gets slow.
 - WEBFPS, HANGUP, WEBPERF, WEBREFUSED and WEBSTREAM measure time or processor use: a machine that
   is too busy can fail them.
+- **Chromium draws a page that changed nothing once more, whole, four seconds after it came**
+  (4.1 to 4.4 s in 60 runs, with or without a screenshot). WEBSTREAM lets that frame
+  pass (`streamLateRepaint`) before it measures damage; anything else that counts frames of a
+  still page must do the same.
+- A port that must refuse is `tcpserver.RefusingPort`: bound, never listening. One that was closed
+  again belongs to another program a moment later.

@@ -1064,13 +1064,32 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             std.mem.indexOf(u8, resumed, "\"exit_status\":0") == null or
             std.mem.indexOf(u8, resumed, "GOT:y") == null)
             fail("term_exec_wait did not resume the answered command");
+        // A shell that is slow to its next prompt: the command is over when
+        // its end marker comes, and the next one is not refused for it.
+        const slowed = m.callTool("term_run", "{\"term\":3,\"command\":\"PROMPT_COMMAND=\\\"sleep 0.4;$PROMPT_COMMAND\\\"\",\"wait_for\":\"command\"}");
+        if (std.mem.indexOf(u8, slowed, "\"exit_status\":0") == null) fail("could not slow the shell's prompt down");
+        for (0..2) |_| {
+            const next = m.callTool("term_exec", "{\"term\":3,\"command\":\"echo RIGHT-AFTER\"}");
+            if (std.mem.indexOf(u8, next, "\"exit_status\":0") == null) {
+                say(next);
+                fail("a term_exec right after another was refused");
+            }
+        }
+        const quick = m.callTool("term_run", "{\"term\":3,\"command\":\"PROMPT_COMMAND=${PROMPT_COMMAND#sleep 0.4;}\",\"wait_for\":\"command\"}");
+        if (std.mem.indexOf(u8, quick, "\"exit_status\":0") == null) {
+            say(quick);
+            fail("a term_run right after a term_exec was refused");
+        }
         // output_file: full output to a local file, tail inline.
         var of_buf: [640]u8 = undefined;
         const of_args = std.fmt.bufPrint(&of_buf, "{{\"term\":3,\"command\":\"seq 1 500\",\"output_file\":\"{s}/exec-out.txt\"}}", .{rt}) catch unreachable;
         const filed = m.callTool("term_exec", of_args);
         if (std.mem.indexOf(u8, filed, "\"output_file\":") == null or
             std.mem.indexOf(u8, filed, "\"output_bytes\":") == null)
+        {
+            say(filed);
             fail("term_exec output_file was not honored");
+        }
         var of_path_buf: [512]u8 = undefined;
         const of_path = std.fmt.bufPrint(&of_path_buf, "{s}/exec-out.txt", .{rt}) catch unreachable;
         if (!fileExists(of_path)) fail("term_exec output_file missing on disk");
@@ -3821,6 +3840,11 @@ const StreamRig = struct {
                 const serial = std.mem.readInt(u64, b[0..8], .little);
                 if (serial != self.serial + 1) fail("stream frame serials are not contiguous");
                 self.serial = serial;
+                var seen = self.damage;
+                if (seen.takeBounds()) |r| {
+                    var what: [64]u8 = undefined;
+                    Mcp.sayCall(std.fmt.bufPrint(&what, "stream frame {d}: {d},{d} {d}x{d}", .{ serial, r.x, r.y, r.w, r.h }) catch unreachable, nowMs());
+                }
             },
             .cursor => {
                 if (b.len < 4 or b[0] > 1 or b[1] > 1) fail("invalid stream cursor");
@@ -4064,6 +4088,25 @@ fn streamPaint(m: *Mcp, color: []const u8) void {
     if (std.mem.indexOf(u8, line, "isError") != null) fail("stream fixture mutation failed");
 }
 
+/// Chromium draws a page that changed nothing once more, whole, four seconds
+/// after it came (4.1 to 4.4 s measured, with or without a screenshot). On a
+/// busy machine that frame lands in the middle of what
+/// measures damage, so let it pass first: until it is here, or the page is
+/// too old for it.
+fn streamLateRepaint(rig: *StreamRig, m: *Mcp, arena: std.mem.Allocator) void {
+    const age = capSc(arena, m.callTool("web_eval", "{\"code\":\"Math.round(performance.now())\"}"), "page age", false).get("value").?.object.get("value").?.integer;
+    const came = nowMs() - age;
+    while (nowMs() - came < 7_000) {
+        const tag = rig.next(100) orelse continue;
+        if (tag != .frame_end) continue;
+        const r = rig.damage.takeBounds() orelse continue;
+        rig.ack();
+        if (r.w != rig.w or r.h != rig.h) continue;
+        std.debug.print("smoke-mcp: the engine drew the still page whole again {d} ms after it came\n", .{nowMs() - came});
+        return;
+    }
+}
+
 fn streamBlock(rig: *StreamRig, damage: frameflow.Rect, before: []const u8, bgra: [4]u8) void {
     if (damage.x != 40 or damage.y != 40 or damage.w != 20 or damage.h != 20) {
         std.debug.print("smoke-mcp: stream damage {d},{d} {d}x{d}\n", .{ damage.x, damage.y, damage.w, damage.h });
@@ -4239,10 +4282,18 @@ fn expectFirstDocument(m: *Mcp, arena: std.mem.Allocator, want: []const u8, comp
 }
 
 /// Click the page's Probe button (real engine input) and read what its
-/// click event said: `screenX - clientX`, `screenY - clientY`.
+/// click event said: `screenX - clientX`, `screenY - clientY`. An
+/// evaluation can overtake the click on its way to the page, so ask until
+/// the event has been there.
 fn expectMouseOffset(m: *Mcp, arena: std.mem.Allocator, want: []const u8, comptime what: []const u8) void {
     _ = capSc(arena, m.callToolTimeout("web_act", "{\"name\":\"Probe\"}", 30_000), "screen stage probe click", false);
-    const got = capSc(arena, m.callTool("web_eval", "{\"code\":\"String(window.off)\"}"), "mouse offset probe", false).get("value").?.object.get("value").?.string;
+    const until = nowMs() + 15_000;
+    const got = while (true) {
+        const off = capSc(arena, m.callTool("web_eval", "{\"code\":\"String(window.off)\"}"), "mouse offset probe", false).get("value").?.object.get("value").?.string;
+        if (!std.mem.eql(u8, off, "undefined")) break off;
+        if (nowMs() > until) fail("the click never reached the page: " ++ what);
+        _ = c.usleep(20_000);
+    };
     if (!std.mem.eql(u8, got, want)) {
         std.debug.print("smoke-mcp: {s}: a click's screen - client offset is {s}, want {s}\n", .{ what, got, want });
         fail("a mouse event does not carry the view's screen origin: " ++ what);
@@ -5412,6 +5463,7 @@ fn webStreamStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]cons
     if (full.x != 0 or full.y != 0 or full.w != 800 or full.h != 600 or !std.mem.eql(u8, rig.pixels[0..4], &.{ 0x33, 0x22, 0x11, 0xff }))
         fail("first stream frame was not the full real page");
     rig.ack();
+    streamLateRepaint(&rig, &m, arena);
     // Late layout paints are consumed before the exact damage assertion.
     while (rig.next(300)) |tag| if (tag == .frame_end) {
         _ = rig.damage.takeBounds();
@@ -5428,56 +5480,10 @@ fn webStreamStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]cons
         std.debug.print("smoke-mcp: idle stream helper CPU: {d} ticks in 1s\n", .{idle});
         if (idle >= 20) fail("the helper spins while its stream is idle");
     }
-    if (linux) {
-        streamWebglPixels(rig.pixels, rig.w, rig.h, 1, "binary stream");
-        inline for (.{ "web_screenshot", "web_frame" }) |tool| {
-            const line = m.callTool(tool, if (std.mem.eql(u8, tool, "web_frame")) "{\"format\":\"png\",\"max_width\":800,\"timeout_ms\":5000}" else "{}");
-            _ = capSc(arena, line, "WebGL " ++ tool, false);
-            const result = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{}) catch fail("WebGL image JSON");
-            var checked = false;
-            for (result.object.get("result").?.object.get("content").?.array.items) |item| {
-                if (!std.mem.eql(u8, item.object.get("type").?.string, "image")) continue;
-                const b64 = item.object.get("data").?.string;
-                const dec = std.base64.standard.Decoder;
-                const bytes = arena.alloc(u8, dec.calcSizeForSlice(b64) catch fail("WebGL PNG base64")) catch fail("WebGL PNG allocation");
-                dec.decode(bytes, b64) catch fail("WebGL PNG base64");
-                const img = @import("util/png.zig").decodeRgba(arena, bytes) catch fail("WebGL PNG decode");
-                streamWebglPixels(img.rgba, img.w, img.h, 1, tool);
-                checked = true;
-            }
-            if (!checked) fail("WebGL screenshot/frame had no image");
-        }
-        // A subsequent WebGL clear must reach the existing pushed damage path too.
-        if (g_webgl) {
-            _ = capSc(arena, m.callTool("web_eval", "{\"body\":\"gl.clearColor(0,1,1,1);gl.clear(gl.COLOR_BUFFER_BIT);gl.finish();await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));return true\"}"), "WebGL repaint", false);
-            const gl_deadline = nowMs() + 5000;
-            var gl_repaint = false;
-            while (!gl_repaint and nowMs() < gl_deadline) {
-                const tag = rig.next(100) orelse continue;
-                if (tag != .frame_end) continue;
-                _ = rig.damage.takeBounds();
-                rig.ack();
-                gl_repaint = std.mem.eql(u8, rig.pixels[(40 * rig.w + 500) * 4 ..][0..4], &.{ 255, 255, 0, 255 });
-            }
-            if (!gl_repaint) fail("WebGL repaint never reached binary stream CPU pixels");
-            say("smoke-mcp: REAL WebGL: exact 64x64 magenta screenshot/frame/stream, subsequent cyan stream repaint ok");
-        } else say("smoke-mcp: no WebGL context on this GPU-less host (as a real Chrome here): no WebGL colour in screenshot/frame/stream");
-    } else say("smoke-mcp: WebGL policy checks are Linux-only; existing stream journey still runs");
     if (fileExists(socket_path)) fail("stream token authentication did not unlink its single-use listener");
     const conflict = capSc(arena, m.callTool("web_stream", "{}"), "second stream conflict", true);
     if (!std.mem.eql(u8, conflict.get("error").?.object.get("code").?.string, "conflict")) fail("second stream was not refused as conflict");
 
-    // The screenshot above made the engine redraw the whole page. That frame
-    // came before, or together with, a paint asked for now.
-    streamPaint(&m, "#00ff00");
-    while (!std.mem.eql(u8, rig.pixels[(50 * rig.w + 50) * 4 ..][0..4], &.{ 0, 255, 0, 255 })) {
-        _ = rig.frame();
-        rig.ack();
-    }
-    while (rig.next(300)) |tag| if (tag == .frame_end) {
-        _ = rig.damage.takeBounds();
-        rig.ack();
-    };
     const baseline = allocator.dupe(u8, rig.pixels) catch fail("stream baseline");
     defer allocator.free(baseline);
     streamPaint(&m, "#ff0000");
@@ -5514,6 +5520,44 @@ fn webStreamStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]cons
         std.debug.print("smoke-mcp: stalled stream helper RSS growth: {d} KiB\n", .{peak - rss});
         if (peak - rss >= 64 * 1024) fail("a stalled stream reader grew the helper");
     }
+
+    // After the exact damage: a screenshot makes the engine draw the whole
+    // page anew, and that frame may come after the picture.
+    if (linux) {
+        streamWebglPixels(rig.pixels, rig.w, rig.h, 1, "binary stream");
+        inline for (.{ "web_screenshot", "web_frame" }) |tool| {
+            const line = m.callTool(tool, if (std.mem.eql(u8, tool, "web_frame")) "{\"format\":\"png\",\"max_width\":800,\"timeout_ms\":5000}" else "{}");
+            _ = capSc(arena, line, "WebGL " ++ tool, false);
+            const result = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{}) catch fail("WebGL image JSON");
+            var checked = false;
+            for (result.object.get("result").?.object.get("content").?.array.items) |item| {
+                if (!std.mem.eql(u8, item.object.get("type").?.string, "image")) continue;
+                const b64 = item.object.get("data").?.string;
+                const dec = std.base64.standard.Decoder;
+                const bytes = arena.alloc(u8, dec.calcSizeForSlice(b64) catch fail("WebGL PNG base64")) catch fail("WebGL PNG allocation");
+                dec.decode(bytes, b64) catch fail("WebGL PNG base64");
+                const img = @import("util/png.zig").decodeRgba(arena, bytes) catch fail("WebGL PNG decode");
+                streamWebglPixels(img.rgba, img.w, img.h, 1, tool);
+                checked = true;
+            }
+            if (!checked) fail("WebGL screenshot/frame had no image");
+        }
+        // A subsequent WebGL clear must reach the existing pushed damage path too.
+        if (g_webgl) {
+            _ = capSc(arena, m.callTool("web_eval", "{\"body\":\"gl.clearColor(0,1,1,1);gl.clear(gl.COLOR_BUFFER_BIT);gl.finish();await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));return true\"}"), "WebGL repaint", false);
+            const gl_deadline = nowMs() + 5000;
+            var gl_repaint = false;
+            while (!gl_repaint and nowMs() < gl_deadline) {
+                const tag = rig.next(100) orelse continue;
+                if (tag != .frame_end) continue;
+                _ = rig.damage.takeBounds();
+                rig.ack();
+                gl_repaint = std.mem.eql(u8, rig.pixels[(40 * rig.w + 500) * 4 ..][0..4], &.{ 255, 255, 0, 255 });
+            }
+            if (!gl_repaint) fail("WebGL repaint never reached binary stream CPU pixels");
+            say("smoke-mcp: REAL WebGL: exact 64x64 magenta screenshot/frame/stream, subsequent cyan stream repaint ok");
+        } else say("smoke-mcp: no WebGL context on this GPU-less host (as a real Chrome here): no WebGL colour in screenshot/frame/stream");
+    } else say("smoke-mcp: WebGL policy checks are Linux-only; existing stream journey still runs");
 
     // No more MCP requests can be dispatched until this wait finishes.
     m.sendTool("web_wait", "{\"for\":\"title\",\"arg\":\"stream-input-ok\",\"timeout_ms\":10000}");
@@ -8454,11 +8498,10 @@ fn webNavStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u
     var http = NavHttp{};
     if (!http.start()) fail("wn: could not bind the loopback navigation fixture");
     defer http.deinit();
-    // A port nothing listens on: bound, learned, closed.
-    var gone = tcpserver.Listener{};
-    if (!gone.start(null, &NavHttp.onConn)) fail("wn: could not bind the closed-port probe");
-    const closed_port = gone.port;
-    gone.deinit();
+    var refusing = tcpserver.RefusingPort{};
+    if (!refusing.start()) fail("wn: could not bind the port that refuses");
+    defer refusing.deinit();
+    const closed_port = refusing.port;
     var args: [1024]u8 = undefined;
 
     var m = Mcp.spawn(allocator, exe, &.{});
@@ -8644,7 +8687,12 @@ fn webNavStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u
     // the replacement's, reported as replaced (web_open's reporting).
     m.sendTool("web_navigate", std.fmt.bufPrint(&args, "{{\"url\":\"http://127.0.0.1:{d}/jsredir\",\"timeout_ms\":10000}}", .{http.lis.port}) catch unreachable);
     {
-        const n = navOf(capSc(arena, m.recvLine(40_000), "wn: js redirect", false), "wn: js redirect");
+        const line = arena.dupe(u8, m.recvLine(40_000)) catch fail("oom");
+        const n = navOf(capSc(arena, line, "wn: js redirect", false), "wn: js redirect");
+        if (!std.mem.eql(u8, scStr(n, "outcome", "wn: js redirect"), "replaced")) {
+            say(line);
+            say(m.callTool("web_network", "{}"));
+        }
         expectFact(n, "outcome", "replaced", "wn: a script-replaced navigation is not outcome replaced");
         if (!std.mem.endsWith(u8, scStr(n, "replaced_url", "wn: replaced_url"), "/jsredir")) fail("wn: replaced_url is not the page the script left");
         if (!std.mem.endsWith(u8, scStr(n, "url", "wn: replaced final url"), "/final")) fail("wn: the replaced navigation does not report the replacement's url");
@@ -9637,10 +9685,10 @@ fn webFetchStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const
     var http = FetchHttp{};
     if (!http.start()) fail("wf: could not bind the loopback fetch fixture");
     defer http.lis.deinit();
-    var gone = tcpserver.Listener{};
-    if (!gone.start(null, &FetchHttp.onConn)) fail("wf: could not bind the closed-port probe");
-    const closed_port = gone.port;
-    gone.deinit();
+    var refusing = tcpserver.RefusingPort{};
+    if (!refusing.start()) fail("wf: could not bind the port that refuses");
+    defer refusing.deinit();
+    const closed_port = refusing.port;
     const port = http.lis.port;
     var args: [4096]u8 = undefined;
 

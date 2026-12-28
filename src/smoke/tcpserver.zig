@@ -132,6 +132,35 @@ pub const Listener = struct {
     }
 };
 
+/// A port of 127.0.0.1 that refuses every connection. It stays bound and never
+/// listens: a port that was closed again may be another program's by the time
+/// it is asked.
+pub const RefusingPort = struct {
+    fd: c_int = -1,
+    port: u16 = 0,
+
+    pub fn start(self: *RefusingPort) bool {
+        self.fd = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
+        if (self.fd < 0) return false;
+        _ = c.fcntl(self.fd, c.F_SETFD, c.FD_CLOEXEC);
+        var sa = std.mem.zeroes(c.struct_sockaddr_in);
+        sa.sin_family = c.AF_INET;
+        sa.sin_addr.s_addr = std.mem.nativeToBig(u32, c.INADDR_LOOPBACK);
+        var len: c.socklen_t = @sizeOf(c.struct_sockaddr_in);
+        if (c.bind(self.fd, @ptrCast(&sa), len) != 0 or c.getsockname(self.fd, @ptrCast(&sa), &len) != 0) {
+            self.deinit();
+            return false;
+        }
+        self.port = std.mem.bigToNative(u16, sa.sin_port);
+        return true;
+    }
+
+    pub fn deinit(self: *RefusingPort) void {
+        if (self.fd >= 0) _ = c.close(self.fd);
+        self.fd = -1;
+    }
+};
+
 /// Read whatever the client sent, up to `buf.len`, waiting at most
 /// `timeout_ms`. Empty slice when nothing arrived.
 pub fn readRequest(afd: c_int, buf: []u8, timeout_ms: c_int) []const u8 {
