@@ -107,9 +107,16 @@ pub fn openBareFilesWindow(self: *Window) !*BrowserView {
     return bv;
 }
 
+/// The file browser on screen in `win`: the pane used last, else another one
+/// of the tab in front. Null while that tab has none.
+pub fn shownBrowser(win: *Window) ?*BrowserView {
+    const pane = win.selectedTabPane() orelse return null;
+    return BrowserView.fromPane(pane) orelse browserBeside(win, pane);
+}
+
 /// The file browser `win` has in front, else one of its others.
 pub fn frontBrowser(win: *Window) ?*BrowserView {
-    if (win.selectedTabPane()) |pane| if (BrowserView.fromPane(pane)) |bv| return bv;
+    if (shownBrowser(win)) |bv| return bv;
     for (win.panes.items) |pane| if (BrowserView.fromPane(pane)) |bv| return bv;
     return null;
 }
@@ -552,12 +559,15 @@ pub fn installBrowserHooks(self: *Window, bv: *@import("browser.zig").BrowserVie
     bv.on_host_exec = &browserHostExecCb;
 }
 
+fn browserPeerCb(ctx: *anyopaque, pane: *Pane) ?*BrowserView {
+    return browserBeside(@ptrCast(@alignCast(ctx)), pane);
+}
+
 /// The other browser face in `pane`'s tab, from the pane-tree
 /// MODEL (correct while a pane is zoomed). Exactly two browser
 /// faces make a dual-pane pair; with more, the first other one
 /// wins so the destination stays deterministic.
-fn browserPeerCb(ctx: *anyopaque, pane: *Pane) ?*@import("browser.zig").BrowserView {
-    const self: *Window = @ptrCast(@alignCast(ctx));
+fn browserBeside(self: *Window, pane: *Pane) ?*BrowserView {
     const page = tabPageForPane(self, pane) orelse return null;
     const tree = Window.tabTreeOf(page) orelse return null;
     var leaves: std.ArrayList(*Pane) = .empty;
@@ -565,7 +575,7 @@ fn browserPeerCb(ctx: *anyopaque, pane: *Pane) ?*@import("browser.zig").BrowserV
     tree.appendLeaves(self.allocator, &leaves) catch return null;
     for (leaves.items) |leaf| {
         if (leaf == pane) continue;
-        if (@import("browser.zig").BrowserView.fromPane(leaf)) |bv| return bv;
+        if (BrowserView.fromPane(leaf)) |bv| return bv;
     }
     return null;
 }

@@ -862,6 +862,9 @@ const PARTS = [_]Part{
     .{ .name = "WEB_PRINT", .needs_web = true, .stages = &.{
         stage(webPrintStage, .{ .app, .sock, .rt }, "web print: the desktop's dialog came up, and the page went where it prints to"),
     } },
+    .{ .name = "FILES_PANES", .own_windows = true, .stages = &.{
+        stage(filesPanesStage, .{ .app, .rt, .wl }, "files panes: File, Edit and Move to Trash of the menu bar acted on the pane used last, by a click on blank space, the keyboard or a click on a file"),
+    } },
     .{ .name = "FILES_REUSE", .stages = &.{
         stage(filesReuseStage, .{ .app, .sock, .rt }, "files reuse: a second file-manager tab on the same host rode the first one's connection"),
     } },
@@ -10268,6 +10271,92 @@ fn filesBandStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const 
     if (world.wrong) |wrong| return wrong;
     if (!child.files.selects("BASKET.txt", 10_000)) return "files band: the band that scrolled did not select what it passed";
     if (!closeRenameFiles(app, child)) return "files band: the Files window did not close cleanly";
+    return null;
+}
+
+/// Two folders side by side: the menu bar acts on the one used last, by a click on blank space, by the keyboard,
+/// and by a click on a file. Opening a menu takes the keyboard from both.
+fn filesPanesStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const u8, wl: [*:0]const u8) ?[]const u8 {
+    if (!@import("util/ocr.zig").available()) {
+        say("files panes: tesseract unavailable; skipping");
+        return null;
+    }
+    var p: [7][600:0]u8 = undefined;
+    const Dir = struct {
+        fn sub(buf: *[600:0]u8, base: []const u8, name: []const u8) [:0]const u8 {
+            return std.fmt.bufPrintSentinel(buf, "{s}/panes/{s}", .{ base, name }, 0) catch unreachable;
+        }
+    };
+    const top = Dir.sub(&p[0], rt, "");
+    const one = Dir.sub(&p[1], rt, "one");
+    const two = Dir.sub(&p[2], rt, "two");
+    for ([_][:0]const u8{ top, one, two }) |dir| _ = c.mkdir(dir.ptr, 0o700);
+    const alpha = Dir.sub(&p[3], rt, "one/ALPHA.txt");
+    const bravo = Dir.sub(&p[4], rt, "two/BRAVO.txt");
+    if (!writeFile(alpha, "a\n") or !writeFile(bravo, "b\n")) return "files panes: seed create";
+
+    const child = launchRenameFiles(app, one, "panes", "", wl) orelse return "files panes: the Files window never appeared";
+    defer if (renamefiles_pid > 0) reap(renamefiles_pid, c.SIGTERM, 3000);
+    const left = child.files;
+    if (left.row("ALPHA.txt", 40_000) == null) return "files panes: the listing never rendered";
+    const sock = std.mem.sliceTo(&child.files.sock, 0);
+    if (!told(allocator, sock, .{ .cmd = "action", .data = "new_browser_split" })) return "files panes: no second pane";
+    const right = FilesPane.init(allocator, app, child.win, 2, sock);
+    if (!told(allocator, sock, .{ .cmd = "browser-here", .pane = 2, .data = two })) return "files panes: the second pane shows no other folder";
+    app.resizeWindow(child.win, 1500, 800) catch return "files panes: widening the window failed";
+    if (!right.folderIs("two", 15_000) or right.row("BRAVO.txt", 15_000) == null) return "files panes: the second listing never rendered";
+    const win = app.winById(child.win) orelse return "files panes: window vanished";
+    const w: f64 = @floatFromInt(win.w);
+    const h: f64 = @floatFromInt(win.h);
+
+    const Menu = struct {
+        fn pick(a: std.mem.Allocator, ap: *appdrive.App, menu: u32, item: []const u8) bool {
+            _ = ap.waitVisualSettle(menu, 120, 5_000, 0.1, null);
+            return clickOcrWord(a, ap, menu, item, 1, 8_000) and waitToplevelGone(ap, menu, 10_000);
+        }
+    };
+
+    app.click(child.win, w * 0.85, h * 0.8, 1) catch return "files panes: the click on blank space failed";
+    app.pressKey(child.win, "F10") catch return "files panes: F10 failed";
+    const file = waitPopup(app, true, 15_000) orelse return "files panes: F10 opened no menu";
+    if (!Menu.pick(allocator, app, file, "Create")) return "files panes: File has no Create New Folder";
+    const name = waitPopup(app, true, 10_000) orelse return "files panes: nothing asked for the name";
+    _ = app.waitVisualSettle(name, 120, 3_000, 0.1, null);
+    app.typeText(name, "MADE") catch return "files panes: typing the name failed";
+    app.pressKey(name, "Enter") catch return "files panes: confirming the name failed";
+    if (!waitPathState(Dir.sub(&p[5], rt, "two/MADE"), true, 10_000, app)) {
+        viewerShot(allocator, app, child.win, "files-panes-folder");
+        return if (c.access(Dir.sub(&p[5], rt, "one/MADE").ptr, c.F_OK) == 0)
+            "files panes: the menu bar made the folder in the pane beside the one that was clicked"
+        else
+            "files panes: the folder was never made";
+    }
+
+    // Into the other pane with the keyboard alone.
+    if (!waitToplevelGone(app, name, 10_000)) return "files panes: the question for the name never closed";
+    child.files.acted();
+    app.pressKey(child.win, "ctrl+shift+Right") catch return "files panes: the key for the next pane failed";
+    child.files.acted();
+    if (!clickOcrWordScaled(allocator, app, child.win, "Edit", 1, 8_000)) return "files panes: no Edit in the menu bar";
+    const edit = waitPopup(app, true, 15_000) orelse return "files panes: Edit opened no menu";
+    if (!Menu.pick(allocator, app, edit, "All")) return "files panes: Edit has no Select All";
+    if (!left.selects("ALPHA.txt", 10_000)) {
+        viewerShot(allocator, app, child.win, "files-panes-all");
+        return "files panes: Select All did not act on the pane the keyboard went to";
+    }
+    if (right.selects("BRAVO.txt", 0)) return "files panes: Select All acted on the pane the keyboard had left";
+
+    // What must never go wrong: both have files selected, and one is thrown away.
+    const row = right.row("BRAVO.txt", 10_000) orelse return "files panes: no BRAVO";
+    app.click(child.win, row.x, row.y, 1) catch return "files panes: the click on a file failed";
+    if (!right.selectedIs("BRAVO.txt", 10_000) or !left.selects("ALPHA.txt", 5_000)) return "files panes: a click did not select in its own pane alone";
+    if (!clickOcrWordScaled(allocator, app, child.win, "Edit", 1, 8_000)) return "files panes: no Edit in the menu bar";
+    const again = waitPopup(app, true, 15_000) orelse return "files panes: Edit opened no second menu";
+    if (!Menu.pick(allocator, app, again, "Trash")) return "files panes: Edit has no Move to Trash";
+    if (!waitPathState(bravo, false, 15_000, app)) return "files panes: Move to Trash left the file of the pane used last";
+    if (c.access(alpha.ptr, c.F_OK) != 0) return "files panes: Move to Trash took the file of the other pane";
+
+    if (!closeRenameFiles(app, child)) return "files panes: the Files window did not close cleanly";
     return null;
 }
 

@@ -711,6 +711,28 @@ pub fn onPaneFocused(ctx: ?*anyopaque, pane: *Pane) void {
     self.sidebarRefresh();
 }
 
+/// A pane's place in a split is the last one used, for the style sheets.
+pub const FRONT_CLASS = "sketerm-pane-front";
+
+/// The pane that has the keyboard is the one its tab was used in last,
+/// whatever it shows: `onPaneFocused` hears of the terminal only, which a
+/// file browser, a page or an editor covers. The menu bar takes the
+/// keyboard and asks for this pane, so a face that was left out here had
+/// its commands run on the first pane of the split.
+pub fn rememberFocusedPane(self: *Window) void {
+    const pane = self.focusedPane() orelse return;
+    const page = tabPageForPane(self, pane) orelse return;
+    const tree = Window.tabTreeOf(page) orelse return;
+    var leaves: std.ArrayList(*Pane) = .empty;
+    defer leaves.deinit(self.allocator);
+    tree.appendLeaves(self.allocator, &leaves) catch {};
+    for (leaves.items) |leaf| if (leaf != pane) c.gtk_widget_remove_css_class(leaf.widget(), FRONT_CLASS);
+    c.gtk_widget_add_css_class(pane.widget(), FRONT_CLASS);
+    if (tree.last_focused == pane) return;
+    tree.last_focused = pane;
+    self.sidebarRefresh();
+}
+
 /// A pane's visible grid changed (true content change, not just bytes).
 /// Stamp the tab with a monotonic-us timestamp; the tab bar reads it to
 /// drive the activity glow and decays it once output stops. The tab

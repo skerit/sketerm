@@ -338,8 +338,10 @@ pub fn applyPendingSelect(self: *BrowserView, tab: *BTab) void {
         .details, .compact, .miller => {
             const colview = @import("colview.zig");
             colview.syncSelectionFromPaths(tab);
+            // The keyboard comes along only if it is not in another pane: a copy
+            // that ends there must not take it from the files in this one.
             if (colview.positionForPath(tab, first)) |pos|
-                c.gtk_column_view_scroll_to(tab.colview, pos, null, c.GTK_LIST_SCROLL_FOCUS, null);
+                c.gtk_column_view_scroll_to(tab.colview, pos, null, if (usedElsewhere(self)) c.GTK_LIST_SCROLL_NONE else c.GTK_LIST_SCROLL_FOCUS, null);
         },
         .icons => {
             const flowbox = tab.flowbox orelse return;
@@ -352,6 +354,13 @@ pub fn applyPendingSelect(self: *BrowserView, tab: *BTab) void {
     } else {
         self.setStatusFmt("selected {d} items", .{tab.selected.items.len});
     }
+}
+
+/// Whether another pane of the window is the one that is being used.
+fn usedElsewhere(self: *BrowserView) bool {
+    const win = self.ownerWindow() orelse return false;
+    const front = win.currentPane() orelse return false;
+    return self.pane != front;
 }
 
 /// Does the rendered listing (any view mode) carry an entry at `path`?

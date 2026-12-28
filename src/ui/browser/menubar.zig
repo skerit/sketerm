@@ -311,7 +311,9 @@ fn closeActive(state: *BarState, clear_target: bool) void {
 
 fn switchMenu(ctx: *BarCtx, button: *c.GtkWidget) void {
     const had_menu = ctx.state.active_popover != null;
-    if (!had_menu) ctx.state.target_pane = browserPane(ctx.win, winfaces.frontBrowser(ctx.win));
+    // The pane used last, and never a folder of a tab that is not in front:
+    // nobody sees what a Delete would act on there.
+    if (!had_menu) ctx.state.target_pane = browserPane(ctx.win, winfaces.shownBrowser(ctx.win));
     closeActive(ctx.state, false);
     const pop = openMenu(@ptrCast(@alignCast(button)), ctx) orelse return;
     ctx.state.active_button = button;

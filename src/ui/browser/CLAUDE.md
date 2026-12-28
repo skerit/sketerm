@@ -462,6 +462,10 @@ Gotchas that bite:
   its end was seen, Retry asks that one at once (`jobs.retryAfterAck`).
 - **The keyboard goes back to the files through `focusListing`**, never by a grab on `tab.colview`:
   icons hide it.
+- **The menu bar acts on the pane used last** (`winfaces.shownBrowser`). It takes the keyboard
+  itself, so `termsinks.rememberFocusedPane` follows every move of the keyboard in the window. What
+  selects in a listing by itself (a copy that ended) leaves the keyboard where it is when another
+  pane is used (`render.usedElsewhere`).
 - **A tile gets the keyboard through `render.focusTile`.** GtkFlowBox (4.24) has a cursor of its own
   that a plain grab leaves behind and that goes on pointing at a tile that was taken out: the next
   arrow key read freed memory and crashed. `settleGridCursor` puts it right before GTK answers such

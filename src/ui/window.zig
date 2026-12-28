@@ -910,13 +910,14 @@ pub const Window = struct {
             null,
             c.G_CONNECT_DEFAULT,
         );
-        // The window title names the focused pane. `notify::focus-widget`
-        // fires for every focus move, including ones the window is not
-        // active for (IPC and MCP focus), which a pane's focus-enter does not.
+        // The window title names the focused pane, and the tab remembers
+        // it. `notify::focus-widget` fires for every focus move, including
+        // ones the window is not active for (IPC and MCP focus), which a
+        // pane's focus-enter does not.
         _ = c.g_signal_connect_data(
             app_window,
             "notify::focus-widget",
-            @ptrCast(&onFocusWidgetForTitle),
+            @ptrCast(&onFocusWidget),
             @ptrCast(self),
             null,
             c.G_CONNECT_DEFAULT,
@@ -3825,9 +3826,10 @@ fn onWebextFocusChanged(_: *c.GObject, _: ?*anyopaque, _: ?*anyopaque) callconv(
 /// Like the window's other `self`-carrying handlers this relies on the
 /// GtkWindow dying before the Window is freed; `destroying` covers the
 /// focus moves pane teardown itself causes.
-fn onFocusWidgetForTitle(_: *c.GObject, _: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
+fn onFocusWidget(_: *c.GObject, _: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
     const self = cast.userData(Window, user);
     if (self.destroying) return;
+    termsinks_mod.rememberFocusedPane(self);
     termsinks_mod.refreshWindowTitle(self);
 }
 

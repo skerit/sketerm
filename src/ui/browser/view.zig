@@ -1715,6 +1715,11 @@ pub const BrowserView = struct {
             \\  border: 1px solid rgba(128,128,128,0.35);
             \\  border-radius: 7px;
             \\}
+            \\.sketerm-pane-split .sketerm-pane-front .sketerm-fb-path {
+            \\  border-color: @theme_selected_bg_color;
+            \\  box-shadow: inset 0 -2px 0 @theme_selected_bg_color;
+            \\  background-color: alpha(@theme_selected_bg_color, 0.12);
+            \\}
             \\.sketerm-fb-path button {
             \\  border-radius: 6px;
             \\  margin: 0;

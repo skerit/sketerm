@@ -30,6 +30,8 @@ pub const PanedRatioCtx = struct {
 };
 
 const SPLIT_KEY = "sketerm-split-ratio";
+/// On the GtkPaned of a split, for the style sheets of what is in it.
+pub const SPLIT_CLASS = "sketerm-pane-split";
 
 /// A GtkPaned for a pane split that holds `ratio` of its space for the
 /// start child across resizes, clamps and remaps.
@@ -37,6 +39,7 @@ pub fn newSplitPaned(allocator: std.mem.Allocator, orientation: c_uint, ratio: f
     const ctx = try allocator.create(PanedRatioCtx);
     ctx.* = .{ .allocator = allocator, .tracker = splitratio.Tracker.init(ratio) };
     const paned = c.gtk_paned_new(orientation);
+    c.gtk_widget_add_css_class(paned, SPLIT_CLASS);
     c.g_object_set_data_full(@ptrCast(paned), SPLIT_KEY, ctx, @ptrCast(cast.destroyCtx(PanedRatioCtx)));
     c.gtk_paned_set_resize_start_child(@ptrCast(paned), 1);
     c.gtk_paned_set_resize_end_child(@ptrCast(paned), 1);
