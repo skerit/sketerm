@@ -680,6 +680,7 @@ fn startSave(view: *EditorView, tab: *ETab, expected_mtime: ?i64) void {
     job.lsp_text = @import("editorlsp.zig").saveSnapshot(tab, a);
     tab.file.saving_state = job.state;
     view.setStatusText("Saving\u{2026}");
+    if (save_for_test) |take| return take(job);
     const thread = std.Thread.spawn(.{}, ioThread, .{job}) catch {
         tab.file.io_gen = 0;
         job.destroy();
@@ -688,6 +689,9 @@ fn startSave(view: *EditorView, tab: *ETab, expected_mtime: ?i64) void {
     };
     thread.detach();
 }
+
+/// Only a test sets it: takes over the job in place of a worker.
+var save_for_test: ?*const fn (*IoJob) void = null;
 
 fn onIoDone(file: *OpenFile, job: *IoJob) void {
     if (file.io_gen != job.gen) return;
@@ -930,8 +934,11 @@ fn onSaveDone(view: *EditorView, tab: *ETab, job: *IoJob) void {
     const closes = for (tab.file.tabs()) |t| {
         if (t.close_after_save) break t;
     } else return;
+    // What was typed during this save goes with the next one, and the tab after that.
+    const dirty = closes.isDirty();
+    if (dirty and tab.file.save_again) return;
     closes.close_after_save = false;
-    if (!closes.isDirty()) closes.view.closeTabForce(closes);
+    if (!dirty) closes.view.closeTabForce(closes);
 }
 
 /// The document changed without an edit (saved, reloaded): every view of it shows so.
@@ -1482,7 +1489,7 @@ test "editorio: lost install reply after undo keeps recovery and rejects automat
     try testing.expect(!tab.isDirty());
 }
 
-test "editorio: a look at the disk that a save put off is taken when it ends" {
+test "editorio: a look at the disk and a save that a save put off come when it ends" {
     const a = testing.allocator;
     var td = @import("../util/pathz.zig").TempDir.make("lookagain") orelse return error.SkipZigTest;
     defer td.remove();
@@ -1575,6 +1582,42 @@ test "editorio: a look at the disk that a save put off is taken when it ends" {
         try testing.expect(probe.items.len == 1 and probe.items[0].ok and probe.items[0].current(tab));
         applyDiskState(&view, tab, probe.items[0].state);
         try testing.expect(file.alert == .changed and !file.look_again);
+    }
+
+    // A save that was asked for during another is made after it, with the text of then.
+    const Asked = struct {
+        var save: ?*IoJob = null;
+        fn take(job: *IoJob) void {
+            testing.expect(save == null) catch @panic("two saves for one");
+            save = job;
+        }
+    };
+    save_for_test = &Asked.take;
+    defer save_for_test = null;
+    tab.close_after_save = true;
+    for ([_]bool{ true, false }) |went| {
+        beginIo(file);
+        file.saving_state = file.doc.state();
+        var job: IoJob = .{ .gen = file.io_gen, .file = file.id, .kind = .save, .spec = @constCast(path), .ok = went, .conflict = !went, .state = file.doc.state(), .revision = file.doc.revision, .disk = file.disk };
+        try @import("../editor/view_model.zig").insertText(a, &file.doc, &tab.sels, "y");
+        saveTab(&view, tab);
+        try testing.expect(Asked.save == null and file.save_again);
+        onIoDone(file, &job);
+        try testing.expect(!file.save_again and tab.close_after_save == went);
+        const next = Asked.save orelse {
+            try testing.expect(!went);
+            break;
+        };
+        Asked.save = null;
+        defer next.destroy();
+        const now = try file.doc.materializeFile(a);
+        defer a.free(now);
+        try testing.expectEqualStrings(now, next.save_bytes);
+        // Done with it, the tab would be closed.
+        tab.close_after_save = false;
+        next.ok = true;
+        onIoDone(file, next);
+        try testing.expect(Asked.save == null and !tab.isDirty());
     }
 }
 
