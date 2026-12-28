@@ -25033,10 +25033,11 @@ is `zig fmt`-clean under 0.16.
 - Zig 0.16 now looks at every program and rig for compile errors and writes none of them.
 - Found on the way: the coverage library put its traps into OLD daemons of the same name (the skew
   gate's), and smoke-fs read a git record from a loop's copy of it.
-- What running side by side found in the program: the browser helper died when an untrusted view with
-  hundreds of waiting loads ran out of time (they were let go after `stop_load`, now before it), and
-  an ended MCP server left its folder when the daemon still tidied up in it.
-- `smoke-unit-screen` runs the 17 unit tests that need a screen; nothing had ever set their variables.
+- What running side by side found in the program: the browser helper died when an untrusted view
+  with hundreds of waiting loads ran out of time (they were let go after `stop_load`, now before
+  it), and an ended MCP server left its folder when the daemon still tidied up in it.
+- `smoke-unit-screen` runs the 17 unit tests that need a screen; nothing had ever set their
+  variables.
 - zstd and stb_image are objects of their own in `build.zig`: a build from nothing compiled them 25
   times, a third of its processor time. The rigs' watch over the browser's processes cost a core.
 - On Zig 0.17 a release build after a commit carried the stamp of the commit before: git is asked
@@ -25055,8 +25056,49 @@ is `zig fmt`-clean under 0.16.
 - A few files are synced through what wrote them, so that another program cannot hear the error
   first. A new cut onto the same names is a new job, and still trusts what it reads.
 - The words say to mount the disk anew before the copies are looked at: until then they come from
-  memory and look right. exFAT can also lose names without telling the job, so the folders of the
-  copy are listed once before anything is deleted there.
+  memory and look right.
+- On exFAT, FAT and NTFS a cut lists the folders of its copy before it deletes anything. A name that
+  is missing twice and still opens was lost by the disk, and the job keeps every original it still
+  has. One that no longer opens was renamed or deleted by somebody: its source stays and the rest
+  moves. A folder that cannot be listed stops the cut. The listing looks at every file, 74 ms for a
+  folder of 10,000 on exFAT: that look also shows where an old text came back under a replaced name.
 - The daemon stopped answering at about a thousand kept file jobs: each had a place in `poll`, which
   takes no more than files may be open. A job that ended has none now, the daemon may open as many
   files as the system lets it, and a `poll` that fails is asked in parts.
+
+## 2026-12-28: green results of the round that were none
+
+- A review of the fast round found green results that were none. `rest` forgot parts that failed in
+  a named run, a rig in no program never ran, and a missing Zig 0.16 ended green; all three fail
+  now, and `dist/test-round.py` tests them on a small tree of its own.
+- A page with a variable called `performance` no longer stops every `web_act` click.
+- Folders left by ended MCP servers no longer hold up the start (16 s with eight of them, 0.14 now).
+- A window that hangs at its end fails its part, a wait for a missing word ends with its own
+  message, and a still page's paints are counted instead of its silence.
+
+## 2026-12-28: one program that hangs, one policy that is refused
+
+- One program that hangs emptied the accessibility tree of all others in its session. Now a program
+  that owes answers is asked nothing more until it gave them, the others are listed meanwhile, and a
+  slow one is still listed as far as the time allows. The assistant's request says how long it
+  waits, so it gets the tree in time, with the names of the programs that did not answer.
+- A refused policy stopped an untrusted page in the order that makes CEF abort the whole browser
+  helper, 2 times in 30. Every stop now goes through one function that lets the waiting loads go
+  first; the round had shown the same fault for a page that ran out of time.
+
+## 2026-12-28: a row in the file manager acts on the file it shows
+
+- A row in the file manager could show one file and act on another, for good: after a file was
+  written while one scrolled, during a rename, or when the column that sorts was hidden. Rows no
+  longer keep pointers to entries; each looks its file up when it is drawn, as fast as before with
+  50,000 files.
+- Back during a rename takes the old folder's rows along, and an Enter just before it still counts.
+
+## 2026-12-28: how often the glow of a busy tab is drawn
+
+- How often a busy tab's glow is drawn is a setting now (`tab_glow_fps`, 5 to 60, default 30). The
+  glow goes by the clock, so 15 is less smooth but not slower, and a changing title no longer moves
+  it in between. Numbers typed in Preferences count at last.
+- Drawing the glow from pictures kept on the graphics card was tried and left out: it saved 18% of
+  the main thread at best, because GTK's own frame is most of the cost. Changing titles, and the
+  frame of the user's theme around a window that is not maximised, cost more than the glow.
