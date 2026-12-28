@@ -2612,8 +2612,11 @@ pub const App = struct {
 
     /// Fetch the app's AT-SPI accessibility tree as JSON (the daemon
     /// reads it from the session's private a11y bus). Caller owns.
+    /// A daemon that does not know `wait_ms` may answer after `timeout_ms`.
     pub fn a11yTree(self: *App, timeout_ms: i64) Error![]u8 {
-        return self.a11yRequest("", timeout_ms);
+        var buf: [64]u8 = undefined;
+        const ask = std.fmt.bufPrint(&buf, "{{\"op\":\"tree\",\"wait_ms\":{d}}}", .{timeout_ms}) catch unreachable;
+        return self.a11yRequest(ask, timeout_ms);
     }
 
     /// One AT-SPI node op — payload is the JSON op object the daemon

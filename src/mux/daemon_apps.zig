@@ -49,7 +49,9 @@ pub fn handleAppA11y(self: *Daemon, cl: *Client, payload: []const u8) void {
     });
 
     // Optional op payload: {op:"action"|"set_text"|"set_value",
-    // id, index?, text?, value?}. Empty / op:"tree" = tree walk.
+    // id, index?, text?, value?}. Empty / op:"tree" = tree walk, which
+    // answers within `wait_ms`, what the client has patience for.
+    var wait_ms: ?i64 = null;
     if (payload.len > 0) {
         const Op = struct {
             op: []const u8 = "tree",
@@ -57,6 +59,7 @@ pub fn handleAppA11y(self: *Daemon, cl: *Client, payload: []const u8) void {
             index: i32 = 0,
             text: []const u8 = "",
             value: f64 = 0,
+            wait_ms: ?i64 = null,
         };
         var parsed = std.json.parseFromSlice(Op, self.allocator, payload, .{
             .ignore_unknown_fields = true,
@@ -66,6 +69,7 @@ pub fn handleAppA11y(self: *Daemon, cl: *Client, payload: []const u8) void {
         };
         defer parsed.deinit();
         const op = parsed.value;
+        wait_ms = op.wait_ms;
         if (!std.mem.eql(u8, op.op, "tree")) {
             if (op.id.len == 0) {
                 cl.queueJson(.app_a11y_tree, .{ .@"error" = "a11y op requires 'id' (from the tree)" });
@@ -89,7 +93,7 @@ pub fn handleAppA11y(self: *Daemon, cl: *Client, payload: []const u8) void {
         }
     }
 
-    const tree = hub.treeJson(self.allocator) orelse {
+    const tree = hub.treeWithin(self.allocator, wait_ms) orelse {
         cl.queueJson(.app_a11y_tree, .{ .@"error" = "no accessibility tree (the app has not published one; GTK/Qt apps only)" });
         return;
     };

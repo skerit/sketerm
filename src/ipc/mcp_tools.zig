@@ -1014,9 +1014,9 @@ const TOOL_DECLS = [_]ToolDef{
         \\Read the app's accessibility (AT-SPI) tree, one line per widget: its role, name, AT-SPI accessible identifier when exposed, description, states and screen rectangle. Desktop app identities come from the rendered windows' Wayland app_id instead. Target elements by name/role instead of pixel-hunting a screenshot. Works for GTK/Qt apps. When NOTHING published a tree (raw SDL/OpenGL/framebuffer apps and games have no toolkit to do so) the reply says exactly that, so an empty tree is never confused with having asked too early — in that case drive the app with screenshot_app + app_click coordinates and app_template_save/app_find_image, and do not expect app_perform_action/app_set_value to work.
         ,
         .input_schema =
-        \\{"type":"object","properties":{"app":{"type":"integer"},"timeout_ms":{"type":"integer","description":"Max wait (max 120000 - larger values are clamped)"}}}
+        \\{"type":"object","properties":{"app":{"type":"integer"},"timeout_ms":{"type":"integer","description":"Max wait (default 5000, max 120000 - larger values are clamped). A little before it is over you get what is known, and `unanswered` names the programs that hang or are slower"}}}
         ,
-        .output_schema = "{\"type\":\"object\",\"properties\":{\"bare\":{\"type\":\"boolean\"},\"tree\":{\"type\":\"object\"}},\"required\":[\"bare\",\"tree\"]}",
+        .output_schema = "{\"type\":\"object\",\"properties\":{\"bare\":{\"type\":\"boolean\"},\"unanswered\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"tree\":{\"type\":\"object\"}},\"required\":[\"bare\",\"tree\"]}",
     },
     .{
         .name = "app_record_start",

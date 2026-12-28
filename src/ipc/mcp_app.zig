@@ -1947,6 +1947,11 @@ fn appA11yTree(arena: std.mem.Allocator, _: Tool, args: std.json.Value, app: *ap
     var res = Res.init(arena);
     const bare = a11yTreeIsBare(arena, copy);
     try res.fact("bare", bare);
+    const missing = try a11yUnanswered(arena, copy);
+    if (missing.len > 0) {
+        try res.fact("unanswered", missing);
+        try res.text(try std.fmt.allocPrint(arena, "INCOMPLETE: no full answer in time from {s} (ids begin with that; what is missing is marked \"unanswered\"). It hangs, or needs longer than timeout_ms.", .{try std.mem.join(arena, ", ", missing)}));
+    }
     try res.raw("tree", copy);
     // "The app published nothing" and "you asked too early" look
     // identical in the raw JSON — both are a registry root with a
@@ -4278,7 +4283,26 @@ pub fn a11yTreeIsBare(arena: std.mem.Allocator, reply_json: []const u8) bool {
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, reply_json, .{}) catch return false;
     if (parsed != .object) return false;
     const tree = parsed.object.get("tree") orelse return false;
-    return a11yDepth(tree) <= 1;
+    const missing = a11yUnanswered(arena, reply_json) catch return false;
+    return a11yDepth(tree) <= 1 and missing.len == 0;
+}
+
+/// The programs (bus names) that did not answer everything about their part of the tree in time.
+fn a11yUnanswered(arena: std.mem.Allocator, reply_json: []const u8) error{OutOfMemory}![]const []const u8 {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, reply_json, .{}) catch return &.{};
+    var programs: std.StringArrayHashMapUnmanaged(void) = .empty;
+    if (parsed == .object) if (parsed.object.get("tree")) |tree| try unansweredBelow(arena, tree, &programs);
+    return programs.keys();
+}
+
+fn unansweredBelow(arena: std.mem.Allocator, node: std.json.Value, programs: *std.StringArrayHashMapUnmanaged(void)) error{OutOfMemory}!void {
+    if (node != .object) return;
+    if (node.object.get("unanswered") != null) {
+        const id = jsonStr(node.object.get("id"));
+        try programs.put(arena, id[0 .. std.mem.indexOfScalar(u8, id, '#') orelse id.len], {});
+    }
+    const kids = node.object.get("children") orelse return;
+    if (kids == .array) for (kids.array.items) |kid| try unansweredBelow(arena, kid, programs);
 }
 
 /// DFS for the first node matching `role` (when non-null) and/or a
@@ -5250,6 +5274,14 @@ test "a11yTreeIsBare only flags a registry with no widgets under it" {
         \\{"tree":{"id":"reg","role":14,"children":[{"id":"app","role":75,"children":[{"id":"win","role":14}]}]}}
     ));
     try t.expect(!a11yTreeIsBare(arena, "not json"));
+    // Nor when a program hangs: what it would publish is not known.
+    const hangs =
+        \\{"tree":{"id":"org.a11y.atspi.Registry#root","role":14,"children":[{"id":":1.2#root","role":75},{"id":":1.5#root","role":0,"unanswered":true}]}}
+    ;
+    try t.expect(!a11yTreeIsBare(arena, hangs));
+    const missing = try a11yUnanswered(arena, hangs);
+    try t.expectEqual(@as(usize, 1), missing.len);
+    try t.expectEqualStrings(":1.5", missing[0]);
 }
 
 test "a11y node lines carry role name, states, value and rect, empty parts left out" {

@@ -1492,6 +1492,9 @@ The walk asks sixteen siblings at once and has 30 s in all. A program that owes 
 second is asked nothing more until it gave that, and the others are. Nothing is asked twice: an
 answer counts however late it comes, or a program that always needs over a second would never be
 done. So one that hangs is a single empty node (role 0), a slow one is listed in full.
+The request says how long its client waits (`wait_ms`, optional), and the daemon answers after four
+fifths of that at the latest. A node with open questions carries `"unanswered":true`, from which
+the tool makes its `unanswered` fact; such a tree is never `bare`.
 
 ## smoke-mcp: short timers, and waits that prove something
 

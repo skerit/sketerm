@@ -347,8 +347,16 @@ pub const Hub = struct {
     }
 
     pub fn treeJson(self: *Hub, allocator: std.mem.Allocator) ?[]u8 {
+        return self.treeWithin(allocator, null);
+    }
+
+    /// `treeJson` for a caller that waits for `wait_ms`: a little before that
+    /// is over it is answered with what is known, the rest is marked `unanswered`.
+    pub fn treeWithin(self: *Hub, allocator: std.mem.Allocator, wait_ms: ?i64) ?[]u8 {
+        const began = nowMs();
         var bus = self.openA11yBus(allocator) orelse return null;
         defer bus.deinit();
+        if (wait_ms) |ms| bus.deadline_ms = @min(bus.deadline_ms, began + @divTrunc(std.math.clamp(ms, 0, 60_000) * 4, 5));
 
         // No errdefer: this returns `?[]u8`, so one would never run.
         // Every failure below releases `out` explicitly.
@@ -883,6 +891,8 @@ const Walker = struct {
     const Node = struct {
         ref: Ref,
         asked: bool = false,
+        /// What it did not answer yet.
+        open: usize = Answers.len,
         answers: Answers = .initFill(null),
         kids: []Node = &.{},
     };
@@ -933,6 +943,7 @@ const Walker = struct {
             question.node = null;
             one.answers.set(question.kind, reply.body);
             if (question.kind == .children) one.kids = try self.children(reply.body);
+            one.open -= 1;
             self.open -= 1;
             const owed = self.owed.getPtr(one.ref.dest).?;
             owed.* -= 1;
@@ -1040,6 +1051,7 @@ const Walker = struct {
             try w.appendSlice(a, ",\"value\":");
             try w.appendSlice(a, vs);
         }
+        if (one.open > 0) try w.appendSlice(a, ",\"unanswered\":true");
         const kids = one.kids;
         if (kids.len > 0 and depth < MAX_DEPTH and self.count < MAX_NODES) {
             try w.appendSlice(a, ",\"children\":[");
@@ -1203,7 +1215,7 @@ test "of programs on one bus, one that hangs is missing, one that is late or slo
     };
     const all = "{\"id\":\"stuck#/stuck\",\"role\":7,\"name\":\"/stuck\",\"states\":[0,0],\"children\":[{\"id\":\"stuck#/stuck/1\",\"role\":7,\"name\":\"/stuck/1\",\"states\":[0,0]}]}";
     for ([_]struct { how: Bus.How, stuck: []const u8 }{
-        .{ .how = .hangs, .stuck = "{\"id\":\"stuck#/stuck\",\"role\":0,\"name\":\"\",\"states\":[0,0]}" },
+        .{ .how = .hangs, .stuck = "{\"id\":\"stuck#/stuck\",\"role\":0,\"name\":\"\",\"states\":[0,0],\"unanswered\":true}" },
         .{ .how = .late, .stuck = all },
         .{ .how = .slow, .stuck = all },
     }) |case| {
