@@ -349,27 +349,39 @@ const mount_box =
     \\
 ;
 
+const as_server =
+    \\server=1
+    \\
+;
+
 /// `late` is a disk that takes writes late (`latefs.py`), and refuses them while the file `bad` is there. The
-/// jobs, and the daemons here and on `box`, are told that it is an ext4 one.
+/// jobs, and the daemons here and on `box`, are told that it is an ext4 one, but for a `server`.
 const late_disk =
     \\inject=fstatfs:poke_exit=@arg2=53ef000000000000
     \\command -v python3 >/dev/null && strace -qq -o log -e inject=$inject true 2>/dev/null || { echo skip; exit; }
     \\printf '#!/bin/sh\nexec strace -f -qq -o /dev/null -e trace=fstatfs -e inject=%s "%s" "$@"\n' "$inject" "$mux" > poked
-    \\chmod +x poked; mux=$PWD/poked; mkdir late; python3 latefs.py late $PWD/bad 2>/dev/null || { echo skip; exit; }
+    \\chmod +x poked; [ -n "${server-}" ] || mux=$PWD/poked; mkdir late; python3 latefs.py late $PWD/bad 2>/dev/null || { echo skip; exit; }
     \\serve() {
     \\  (XDG_RUNTIME_DIR=$PWD/$1 XDG_STATE_HOME=$PWD/$1 $mux --proxy </dev/null >/dev/null 2>&1 &)
     \\  until ls $1/sketerm/mux-daemons/*.json >/dev/null 2>&1; do sleep .01; done
     \\}
     \\serve run; serve away
-    \\cross='"delete_src":true,"resume":true'; k=0
-    \\late_cut() { many s/p; held SKETERM_FSJOB_PRE_SYNC_DELAY_MS cross_copy s/p late/$k "$cross,$how"; }
+    \\cross='"delete_src":true,"resume":true'; k=0; files=24; at=PRE_SYNC
+    \\late_cut() { many s/p; for i in $(seq $((files+1)) 24); do rm s/p/$i; done; held SKETERM_FSJOB_${at}_DELAY_MS cross_copy s/p late/$k "$cross,$how"; }
+    \\words() { sed "s,$PWD/,,;s/\(error: \)\?The disk refused a write, so the originals were kept\. Check .*/kept/"; }
+    \\whole() { [ "$(cat $(seq -f s/p/%g $files))" = "$(seq -f s/p%g $files)" ] || echo not whole; ls -A s; }
     \\# told: what the job said, and whether the source is whole and under its own name.
-    \\told() { rm hold; wait; sed "s,$PWD/,," said; [ "$(cat $(seq -f s/p/%g 24))" = "$(seq -f s/p%g 24)" ] || echo not whole; ls -A s; }
-    \\# again: Retry, and how many files the disk has then, whatever is in memory.
-    \\again() {
-    \\  job cross_copy s/p late/$k "$cross,$how"; ls -A s
+    \\told() { rm hold; wait; words < said; whole; }
+    \\# retry: go on, and how many files the disk has then, whatever is in memory.
+    \\retry() {
+    \\  job cross_copy s/p late/$k "$cross,$how" | words; whole; [ -z "${pin-}" ] || { kill $pin; wait $pin 2>/dev/null || :; }
     \\  python3 -c 'import os, sys; [os.posix_fadvise(os.open(p, os.O_RDONLY), 0, 0, os.POSIX_FADV_DONTNEED) for p in sys.argv[1:]]' late/$k/*
-    \\  cat late/$k/* | grep -ac '^s/p'; k=$((k+1))
+    \\  echo $(($(cat late/$k/* | grep -ac '^s/p') - $(stat -f -c %d late))) on the disk; rm -r late/$k; k=$((k+1))
+    \\}
+    \\# pinned FILE...: another program has them mapped, which one that memory forgot cannot be.
+    \\pinned() {
+    \\  python3 -c 'import mmap, os, sys, time; files = [os.open(p, 0) for p in sys.argv[1:]]; kept = [mmap.mmap(f, 0, 1, 1) for f in files if os.fstat(f).st_size]; print(sum(m[0] for m in kept), flush=True); time.sleep(60)' "$@" > mapped & pin=$!
+    \\  until [ -s mapped ]; do sleep .01; done
     \\}
     \\
 ;
@@ -381,18 +393,20 @@ test "a cut deletes nothing after a write that failed late, also when another pr
         \\for how in '"dst_host":"ssh:box"' '"dst_host":""'; do
         \\  : > bad; late_cut
         \\  if [ -s hold ]; then ! sync -f late 2>/dev/null || echo nobody heard; fi
-        \\  rm bad; sync -f late || echo heard twice; told; again
+        \\  rm bad; sync -f late || echo heard twice; told; retry
         \\done
         \\
     ,
         \\error: sync late on ssh:box: sync: IO
         \\p
-        \\done
-        \\24
+        \\kept
+        \\p
+        \\24 on the disk
         \\error: sync late on local: IO
         \\p
-        \\done
-        \\24
+        \\kept
+        \\p
+        \\24 on the disk
         \\
     );
 }
@@ -403,34 +417,272 @@ test "a cut deletes nothing when the daemon that had the disk open is gone, and 
         \\if [ -s hold ]; then
         \\  ! sync -f late 2>/dev/null || echo nobody heard; rm bad; killbox; serve away; told
         \\else rm bad; told | sed 's,sync late on ssh:box: sync: IO,late/0/1 got lost on ssh:box together with the connection,'; fi
-        \\again
+        \\retry
         \\
     ,
         \\error: late/0/1 got lost on ssh:box together with the connection
         \\p
+        \\kept
+        \\p
+        \\24 on the disk
+        \\
+    );
+}
+
+test "a cut that finds its copy forgotten says that the disk refused it, and keeps its source at Retry" {
+    try expect(other_box ++ late_disk ++
+        \\for how in '"dst_host":"ssh:box"' '"dst_host":""'; do
+        \\  echo forget > bad; late_cut; [ ! -s hold ] || echo not noticed; rm bad; told; retry
+        \\done
+        \\
+    ,
+        \\error: sync late on ssh:box: sync: IO
+        \\p
+        \\kept
+        \\p
+        \\24 on the disk
+        \\error: sync late on local: IO
+        \\p
+        \\kept
+        \\p
+        \\24 on the disk
+        \\
+    );
+}
+
+test "a cut whose copies the disk refused keeps its source for good, also when they look right" {
+    try expect(other_box ++ late_disk ++
+        \\for files in 24 5; do for how in '"dst_host":"ssh:box"' '"dst_host":""'; do
+        \\  echo hide > bad; late_cut; rm bad; told; retry
+        \\done; done
+        \\
+    ,
+        \\error: sync late on ssh:box: sync: IO
+        \\p
+        \\kept
+        \\p
+        \\24 on the disk
+        \\error: sync late on local: IO
+        \\p
+        \\kept
+        \\p
+        \\24 on the disk
+        \\error: fsync late/2/1.skpart on ssh:box: I/O error
+        \\p
+        \\kept
+        \\p
+        \\4 on the disk
+        \\error: fsync late/3/1.skpart on local: I/O error
+        \\p
+        \\kept
+        \\p
+        \\4 on the disk
+        \\
+    );
+}
+
+test "a cut to a server that hides what its disk refused keeps its source for good" {
+    try expect(as_server ++ other_box ++ late_disk ++
+        \\for files in 24 5; do for how in '"dst_host":"ssh:box"' '"dst_host":""'; do
+        \\  echo hide > bad; late_cut; rm bad; told; retry
+        \\done; done
+        \\
+    ,
+        \\error: fsync late/0/1.skpart on ssh:box: I/O error
+        \\p
+        \\kept
+        \\p
+        \\23 on the disk
+        \\error: fsync late/1/1.skpart on local: I/O error
+        \\p
+        \\kept
+        \\p
+        \\23 on the disk
+        \\error: fsync late/2/1.skpart on ssh:box: I/O error
+        \\p
+        \\kept
+        \\p
+        \\4 on the disk
+        \\error: fsync late/3/1.skpart on local: I/O error
+        \\p
+        \\kept
+        \\p
+        \\4 on the disk
+        \\
+    );
+}
+
+test "a cut whose copies the disk refused keeps its source, also when a program has them mapped" {
+    try expect(other_box ++ late_disk ++
+        \\for how in '"dst_host":"ssh:box"' '"dst_host":""'; do
+        \\  : > bad; late_cut; rm bad; told; sync late/$k/* 2>/dev/null || :; pinned late/$k/*; retry > said; grep -v disk said # but for one that memory forgot, none is there
+        \\done
+        \\
+    ,
+        \\error: sync late on ssh:box: sync: IO
+        \\p
+        \\kept
+        \\p
+        \\error: sync late on local: IO
+        \\p
+        \\kept
+        \\p
+        \\
+    );
+}
+
+test "a cut of a few files hears that a folder was refused, and a text that another program heard of first" {
+    try expect(other_box ++ late_disk ++
+        \\files=5; for how in '"dst_host":"ssh:box"' '"dst_host":""'; do
+        \\  echo names > bad; late_cut; rm bad; told; retry
+        \\  at=WRITTEN; : > bad; late_cut; ! sync late/$k/* 2>/dev/null || echo nobody heard; rm bad; told; retry; at=PRE_SYNC
+        \\done
+        \\
+    ,
+        \\kept
+        \\p
+        \\kept
+        \\p
+        \\5 on the disk
+        \\error: fsync late/1/1.skpart on ssh:box: I/O error
+        \\p
+        \\kept
+        \\p
+        \\5 on the disk
+        \\kept
+        \\p
+        \\kept
+        \\p
+        \\5 on the disk
+        \\error: fsync late/3/1.skpart on local: I/O error
+        \\p
+        \\kept
+        \\p
+        \\5 on the disk
+        \\
+    );
+}
+
+test "a cut whose copies the disk refused keeps its source when the daemon starts anew" {
+    try expect(other_box ++ late_disk ++
+        \\record() { python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); print(r["state"] + ":", r["message"])' run/sketerm/fsjobs/*/1.json; }
+        \\restarted() { # with the record of the job, as if a daemon had started it and was killed when it was $1
+        \\  kill -9 $(basename run/sketerm/mux-daemons/*.json .json); rm run/sketerm/mux-daemons/*; mkdir -p run/sketerm/fsjobs
+        \\  sed "s/\"state\":\"[a-z]*\"/\"state\":\"$1\"/" jobs/1.json > run/sketerm/fsjobs/1.json; serve run
+        \\  until [ ! -e run/sketerm/fsjobs/1.json ]; do sleep .01; done; n=0; while record | grep -q ^running && [ $n -lt 500 ]; do n=$((n+1)); sleep .01; done; record | sed "s,$PWD/,,"; whole
+        \\}
+        \\how='"dst_host":""'; echo hide > bad; late_cut; rm bad; told
+        \\restarted failed; job cross_copy s/p late/0 "$cross,$how" | words; whole; restarted running
+        \\
+    ,
+        \\error: sync late on local: IO
+        \\p
+        \\failed: sync late on local: IO
+        \\p
+        \\kept
+        \\p
+        \\failed: The disk refused a write, so the originals were kept. Check the disk and the copies, then delete the originals yourself.
+        \\p
+        \\
+    );
+}
+
+test "a cut that moved files by name before the disk refused one says how many" {
+    try expect(late_disk ++
+        \\mkdir -p late/a/p late/b; for i in 1 2 3 9; do echo $i > late/a/p/$i; done; cp late/a/p/9 late/b; echo sync > bad
+        \\for i in 1 2; do job cross_copy late/a/p late/b "$cross" | sed "s,$PWD/,,"; ls late/a/p; ls late/b | wc -l; rm -f bad; done
+        \\
+    ,
+        \\error: sync late/b/9 on local: IO
+        \\9
+        \\4
+        \\error: The disk refused a write, so the originals were kept. 3 files had been moved before that. Check the disk and the copies, then delete the originals yourself.
+        \\9
+        \\4
+        \\
+    );
+}
+
+test "a cut whose copies the disk refused leaves alone what came to its names before Retry" {
+    try expect(other_box ++ late_disk ++
+        \\how='"dst_host":""'; mkdir other late/his s; echo his > other/3; echo his > late/his/3
+        \\for kind in "$cross,\"no_replace\":true" "$cross"; do for what in nothing file folder edit link second mount; do
+        \\  rm -rf jobs; cross=$kind; mkdir -p s/p/sub; echo sub > s/p/sub/3; echo hide > bad; late_cut; rm bad; told > said
+        \\  to=late/$k; in=$to; [ -d $to ] || in=$(echo late/.sketerm-copy-*)
+        \\  case $what in
+        \\    file) rm -rf $to; echo his > $to ;;
+        \\    folder) rm -rf $to; mkdir $to; echo his > $to/3; echo his > $to/his ;;
+        \\    edit) echo his > $in/3; echo his > $in/his ;;
+        \\    link) rm -rf $in/sub; ln -s $PWD/late/his $in/sub ;;
+        \\    second) job cross_copy other $to '"resume":true,"no_replace":true' | words ;;
+        \\    mount) mount -t tmpfs none late; mkdir $to late/his; echo his > $to/3; echo his > $to/his ;;
+        \\  esac
+        \\  echo "$what: $(job cross_copy s/p $to "$cross,$how" | words | sed 's/-1-[0-9a-f]*/-1/g')"; whole | grep -v '^p$' || :; [ "$(cat s/p/sub/3)" = sub ] || echo not whole
+        \\  echo "  $(grep -rl '^his' late 2>/dev/null | sort | sed 's/-1-[0-9a-f]*/-1/' | tr '\n' ' ')$(cat $to/* $to/sub/3 2>/dev/null | grep -Eac '^s/p|sub')"
+        \\  [ $what != mount ] || umount late; rm -rf $to late/.sk*; k=$((k+1))
+        \\done; done
+        \\
+    ,
+        \\nothing: kept
+        \\  late/his/3 25
+        \\file: error: destination exists: late/1
+        \\  late/1 late/his/3 0
+        \\folder: error: destination exists: late/2
+        \\  late/2/3 late/2/his late/his/3 0
+        \\edit: kept
+        \\  late/.sketerm-copy-1/3 late/.sketerm-copy-1/his late/his/3 25
+        \\link: kept
+        \\  late/his/3 25
+        \\done
+        \\second: error: destination exists: late/5
+        \\  late/5/3 late/his/3 0
+        \\mount: error: destination exists: late/6
+        \\  late/6/3 late/6/his 0
+        \\nothing: kept
+        \\  late/his/3 25
+        \\file: error: nothing was moved: sub may be a part of the source itself, reached another way
+        \\  late/8 late/his/3 0
+        \\folder: kept
+        \\  late/9/his late/his/3 25
+        \\edit: kept
+        \\  late/10/his late/his/3 25
+        \\link: error: destination path is not a directory: late/11/sub
+        \\  late/his/3 24
+        \\error: destination exists: late/12
+        \\second: kept
+        \\  late/his/3 25
+        \\mount: kept
+        \\  late/13/his 25
+        \\
+    );
+}
+
+test "a cut that was killed when its copies were on the disk ends at Retry, also when they are mapped" {
+    try expect(other_box ++ broken_off ++ late_disk ++
+        \\between='pinned late/$k/*'; for how in '"dst_host":"ssh:box"' '"dst_host":""'; do
+        \\  many s/p; broken SKETERM_FSJOB_QUARANTINE_DELAY_MS cross_copy s/p late/$k "$cross,$how"; kill $pin; ls -A s; cat late/$k/* | grep -ac '^s/p'; k=$((k+1))
+        \\done
+        \\
+    ,
+        \\done
+        \\24
         \\done
         \\24
         \\
     );
 }
 
-test "a cut that finds its copy forgotten says that the disk refused it, and goes on with Retry" {
-    try expect(other_box ++ late_disk ++
-        \\for how in '"dst_host":"ssh:box"' '"dst_host":""'; do
-        \\  echo forget > bad; late_cut; [ ! -s hold ] || echo not noticed; rm bad; told; again
+test "a cut leaves the same file that was there before as it is, also when it is mapped" {
+    try expect(late_disk ++
+        \\mkdir d; mount -t tmpfs none d
+        \\for to in d late/0; do
+        \\  many s/p; mkdir -p $to
+        \\  for i in $(seq 24); do truncate -s 1M s/p/$i; cp --sparse=always s/p/$i $to/$i; chmod 604 $to/$i; touch -d 2001-02-03 $to/$i; done; sync -f $to
+        \\  facts() { stat -c '%i %a %Y %b' $to/*; sha256sum $to/*; }; facts > before; pinned $to/*
+        \\  job cross_copy s/p $to "$cross"; ls -A s; facts | cmp - before; kill $pin
         \\done
         \\
-    ,
-        \\error: sync late on ssh:box: sync: IO
-        \\p
-        \\done
-        \\24
-        \\error: sync late on local: IO
-        \\p
-        \\done
-        \\24
-        \\
-    );
+    , "done\ndone\n");
 }
 
 test "a part beside its whole file does not stop a cut for good" {

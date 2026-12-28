@@ -35,7 +35,8 @@ fn numbers(st: *const c.struct_stat) [2]u64 {
 /// Move what is in `src` into `dst`. Of two files with one name and the same content the one in the target
 /// stays; any other file, or link, is replaced by the one from the source.
 /// `own` has every folder of the source. `owner` has `canceled()`, `joinTags(src, dst) bool`,
-/// `moved(src)` for each entry that is gone from the source, and `fail(fmt, args)`.
+/// `moved(src)` for each entry that is gone from the source, `fail(fmt, args)`, and `refused(path)` for a file that the
+/// disk refused to sync: nothing more is moved then.
 pub fn into(allocator: std.mem.Allocator, owner: anytype, own: *const Folders, src: []const u8, dst: []const u8) Outcome {
     var z: [2][4096]u8 = undefined;
     const s = pathz.pathZ(&z[0], src) catch return .rest;
@@ -158,24 +159,24 @@ fn Mover(comptime Owner: type) type {
             const same = one or if (kind(here) != kind(there)) false else if (file) try self.sameContent(sp, dp, here, there) else sameTarget(sp, dp);
             if (same) {
                 if (!self.owner.joinTags(sp, dp)) return error.Failed;
-                if (file and !flush(dp)) return .left;
+                if (file and !try self.flush(dp)) return .left;
                 var now: [2]c.struct_stat = undefined;
                 if (!statOf(sp, &now[0], false) or !statOf(dp, &now[1], false)) return .left;
                 if (!sameVersion(here, &now[0]) or !sameVersion(there, &now[1])) return .left;
                 return if (c.unlink(sp) == 0) .was_there else .left;
             }
             // Else a power cut could leave neither the old text nor the new one.
-            if (file and !flush(sp)) return .left;
+            if (file and !try self.flush(sp)) return .left;
             return if (c.rename(sp, dp) == 0) .replaced else .left;
         }
 
-        fn sameContent(self: *Self, sp: [:0]const u8, dp: [:0]const u8, here: *const c.struct_stat, there: *const c.struct_stat) error{Canceled}!bool {
+        fn sameContent(self: *Self, sp: [:0]const u8, dp: [:0]const u8, here: *const c.struct_stat, there: *const c.struct_stat) error{ Canceled, Failed }!bool {
             if (here.st_size != there.st_size) return false;
             const a = openFile(sp, here) orelse return false;
             defer _ = c.close(a);
             const b = openFile(dp, there) orelse return false;
             defer _ = c.close(b);
-            if (!platform.readFromDisk(b)) return false;
+            if (!platform.readFromDisk(b)) return self.refused(dp);
             var bufs: [2][CHUNK]u8 = undefined;
             var at: u64 = 0;
             while (at < here.st_size) {
@@ -187,6 +188,18 @@ fn Mover(comptime Owner: type) type {
             }
             var end: c.struct_stat = undefined;
             return c.fstat(a, &end) == 0 and sameVersion(here, &end) and fsserve.ctimeNs(here) == fsserve.ctimeNs(&end);
+        }
+
+        fn flush(self: *Self, path: [:0]const u8) error{Failed}!bool {
+            const fd = c.open(path, c.O_RDONLY | c.O_CLOEXEC | c.O_NOFOLLOW | c.O_NONBLOCK);
+            if (fd < 0) return false;
+            defer _ = c.close(fd);
+            return if (c.fsync(fd) == 0) true else self.refused(path);
+        }
+
+        fn refused(self: *Self, path: []const u8) error{Failed} {
+            self.owner.refused(path);
+            return error.Failed;
         }
     };
 }
@@ -225,13 +238,6 @@ fn readAt(fd: c_int, buf: []u8, at: u64) bool {
     return true;
 }
 
-fn flush(path: [:0]const u8) bool {
-    const fd = c.open(path, c.O_RDONLY | c.O_CLOEXEC | c.O_NOFOLLOW | c.O_NONBLOCK);
-    if (fd < 0) return false;
-    defer _ = c.close(fd);
-    return c.fsync(fd) == 0;
-}
-
 fn sameTarget(a: [:0]const u8, b: [:0]const u8) bool {
     var bufs: [2][4096]u8 = undefined;
     const n = c.readlink(a, &bufs[0], bufs[0].len);
@@ -257,6 +263,7 @@ test "a cancel leaves every entry on one side, and a folder that may not change 
             self.gone += 1;
         }
         pub fn fail(_: *@This(), comptime _: []const u8, _: anytype) void {}
+        pub fn refused(_: *@This(), _: []const u8) void {}
     };
     var buf: [2][4096]u8 = undefined;
     const src = join(&buf[0], td.path(), "src").?;

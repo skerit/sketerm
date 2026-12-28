@@ -2972,6 +2972,8 @@ pub const FsJob = struct {
     /// Helper died after a durable cross-move boundary; reap replaces
     /// it with a recovery helper before exposing a terminal failure.
     restart_pending: bool = false,
+    /// The record has to say so (`fsjournal.Refused`), and the helper could not write it.
+    refused: bool = false,
     /// copy: a killed Replace may have left a folder (`sweepCopyTrees`).
     sweep_tree: bool = false,
     recovery_attempts: u32 = 0,

@@ -110,6 +110,9 @@ flag is one enum member; the drift test proves it is advertised, parsed and rese
 flag forever: old daemons lack the ones they predate, and a client gates each gated frame on its
 flag.
 
+A cut whose target's disk refused a write deletes no source any more, ever: `CrossCopy.refuse`, and
+`docs/internals/files.md` before you change how a cut syncs, compares or ends.
+
 ## Reference: `docs/internals/mux.md`
 
 The measured detail, wire behaviour and hard-won reasons live there, one

@@ -292,6 +292,7 @@ fn restartFsJobFromJournal(self: *Daemon, cl: *Client, existing: *FsJob, r: FsOp
     const path = std.fmt.bufPrint(&path_buf, "{s}/{d}.json", .{ self.fs_job_dir, existing.id }) catch return null;
     var arena = std.heap.ArenaAllocator.init(self.allocator);
     defer arena.deinit();
+    if (existing.refused) saveFsJob(self, existing) catch return null;
     const parsed = fsjournal.load(arena.allocator(), path) catch return null;
     defer parsed.deinit();
     const rec = parsed.value;
@@ -689,6 +690,7 @@ pub fn saveFsJob(self: *Daemon, job: *FsJob) !void {
     rec.client_token = job.client_token;
     rec.transfer_token = job.transfer_token;
     rec.acknowledged = job.acknowledged;
+    if (job.refused) rec.refused = .{};
     try fsjournal.save(self.fs_job_dir, rec);
     // The helper cannot run defers after SIGKILL. Defer the terminal
     // event until EOF and retry a busy detached helper through terminal_pending.
@@ -1825,6 +1827,13 @@ pub fn fsJobExited(self: *Daemon, job: *FsJob) void {
     job.out_fd = -1;
     job.sweep_tree = hasStages(self, job);
     var emit_terminal = job.terminal_pending;
+    if (c.WIFEXITED(st) and c.WEXITSTATUS(st) == fsjob.REFUSED_EXIT_CODE) {
+        job.refused = true;
+        job.state = .failed;
+        job.setMessage("the disk refused a write, and the record of the job could not be saved");
+        setFsJobErrorKind(job, "permanent");
+        emit_terminal = true;
+    }
     if (!job.finished()) {
         if (cancelNeedsDurableFence(job.op, job.delete_src, job.no_replace)) {
             var path_buf: [4096]u8 = undefined;

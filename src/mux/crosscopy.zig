@@ -199,9 +199,13 @@ const CrossCopy = struct {
     sure: usize = 0,
     doubt: usize = 0,
     lost: u32 = 0,
+    /// The destination does not answer any more.
+    dst_gone: bool = false,
     /// How much of the copy was on the disk at the last sync, and when that was.
     settled: u64 = 0,
     settled_ms: i64 = 0,
+    /// When the file or folder being copied was changed last, as seen before that.
+    seen_ns: i64 = 0,
     /// Whether something was renamed or removed since that a sync has to make last (`seal`).
     unsettled: bool = false,
     /// Folders at the destination that are on another disk than the rest, and which disk.
@@ -326,6 +330,7 @@ const CrossCopy = struct {
 
     fn failOp(self: *CrossCopy, side: Side, what: []const u8, path: []const u8, err: fsdrive.Error) void {
         const detail = self.fsOf(side).lastErr();
+        if (side == .dst and err == fsdrive.Error.FsOpFailed and std.mem.eql(u8, detail, "IO")) self.refuse();
         if (err == fsdrive.Error.FsOpFailed and detail.len > 0) {
             self.fail("{s} {s} on {s}: {s}", .{
                 what,
@@ -354,12 +359,18 @@ const CrossCopy = struct {
     /// End the job with the reason. A source of which nothing is deleted has its own name again then, and of another
     /// the message says which one it has: the next attempt looks for it there.
     fn emitFailure(self: *CrossCopy) u8 {
+        if (self.move and !self.dst_gone and (self.begun > self.sure + 1 or self.progress.done > self.settled)) {
+            // Whatever stopped it: what it wrote until now may have been refused too, and nobody else is told.
+            const retryable = self.retryable_transport;
+            _ = self.settle();
+            self.retryable_transport = retryable;
+        }
         const phase = fsjob.durable_state.progress.phase.slice();
         _ = durableCancelRequested(self.journal_dir, self.job_id);
         if (fsjob.durable_state.cancel_requested and fsjournal.phaseRank(phase) < fsjournal.phaseRank("deleting")) {
             return cancelCleanupRetry("cancel requested; resolving the durable source state");
         }
-        const deleting = fsjournal.phaseRank(phase) >= fsjournal.phaseRank("quarantined");
+        const deleting = !refused() and fsjournal.phaseRank(phase) >= fsjournal.phaseRank("quarantined");
         const hidden = self.hidden.len > 0 and !self.retryable_transport and
             (deleting or !self.restoreQuarantine(self.src_path, self.hidden)) and self.present(.src, self.hidden) orelse true;
         if (needsCleanupRetry(self.move, self.retryable_transport, phase)) {
@@ -374,6 +385,54 @@ const CrossCopy = struct {
         w.print("{s}{s}", .{ if (installed) "the copy is complete and installed; " else "", self.failedReason() }) catch {};
         if (hidden) w.print("; the source is called {s} until this is tried again", .{std.fs.path.basename(self.hidden)}) catch {};
         return emitErrorKind(if (self.retryable_transport) "transport" else if (installed) "permanent" else self.fail_kind, w.buffered());
+    }
+
+    /// The disk of the destination refused something that this cut wrote. The kernel says so once, and goes on showing
+    /// the text from memory: nothing proves the copy any more, so this job deletes nothing of its source, ever.
+    fn refuse(self: *CrossCopy) void {
+        if (self.move) fsjob.saveRefused(self.allocator, self.journal_dir, self.job_id);
+    }
+
+    fn refused() bool {
+        return fsjob.durable_state.refused;
+    }
+
+    /// A write of `len` bytes to the destination failed. A wrong name says nothing about what was written before, nor
+    /// does a disk that is full or read-only and says so at once, as those of a computer do.
+    fn writeRefused(self: *CrossCopy, path: []const u8, len: usize, err: fsdrive.Error) void {
+        const before = self.fail_len;
+        self.failOp(.dst, "write", path, err);
+        if (err != fsdrive.Error.FsOpFailed) return;
+        const why = std.meta.stringToEnum(std.posix.E, self.dst.lastErr()) orelse return;
+        const disk = self.diskOf(.dst, parentOf(path));
+        switch (why) {
+            .NOENT, .ACCES, .NOTDIR, .ISDIR, .EXIST, .LOOP, .NAMETOOLONG => return,
+            .NOSPC, .DQUOT, .FBIG, .ROFS => if (disk.kind != .other or disk.read_only) return,
+            .PERM => if (len == 0) return,
+            else => {},
+        }
+        self.refusedText(path, len, before);
+    }
+
+    /// `refuse` where the text of a file did not arrive. Of a server that is full a mount says anything.
+    fn refusedText(self: *CrossCopy, path: []const u8, len: u64, before: usize) void {
+        self.refuse();
+        const room = self.dst.statFs(parentOf(path)) catch return;
+        if (room.bavail *| room.frsize >= len or self.diskOf(.dst, parentOf(path)).kind != .other) return;
+        self.fail_len = before;
+        self.fail("{s}: no space left at the destination", .{tailOf(self.progress.file[0..self.progress.file_len])});
+    }
+
+    /// End a cut of which `refuse` was said, once everything is copied. `deleted` is how much of its source was, before.
+    fn endKept(self: *CrossCopy, deleted: u64) u8 {
+        const moved = if (deleted > 0) deleted else if (fsjob.durable_state.began) |*began| began.moved else 0;
+        self.unproven = true;
+        self.fail_len = 0;
+        var buf: [64]u8 = undefined;
+        self.fail("The disk refused a write, so the originals were kept.{s} Check the disk and the copies, then delete the originals yourself.", .{
+            if (moved == 0) "" else std.fmt.bufPrint(&buf, " {d} file{s} had been moved before that.", .{ moved, if (moved == 1) "" else "s" }) catch "",
+        });
+        return self.emitFailure();
     }
 
     /// Emit a progress line carrying a human note. The daemon keeps the
@@ -421,6 +480,7 @@ const CrossCopy = struct {
     }
 
     fn redial(self: *CrossCopy, side: Side) bool {
+        if (side == .dst) self.dst_gone = true;
         if (self.reconnects >= RECONNECT_BUDGET) {
             self.retryable_transport = true;
             self.fail("{s} host {s} kept dropping ({d} reconnects)", .{
@@ -459,6 +519,7 @@ const CrossCopy = struct {
                     return false;
                 };
             }
+            if (side == .dst) self.dst_gone = false;
             self.notice("reconnected to {s}; resuming at {d} MB", .{
                 self.hostLabel(side), self.progress.done >> 20,
             });
@@ -475,10 +536,15 @@ const CrossCopy = struct {
     fn writeChunk(self: *CrossCopy, path: []const u8, off: u64, data: []const u8, flags: fsdrive.WriteFlags) bool {
         while (true) {
             const written = self.dst.write(path, off, data, flags) catch |err| {
-                if (!self.recoverOrFail(.dst, "write", path, err)) return false;
-                continue;
+                if (isTransportError(err)) {
+                    if (!self.reconnect(.dst)) return false;
+                    continue;
+                }
+                self.writeRefused(path, data.len, err);
+                return false;
             };
             if (written != data.len) {
+                self.refuse();
                 self.fail("write {s} on {s}: {d} of {d} bytes accepted", .{
                     tailOf(path), self.hostLabel(.dst), written, data.len,
                 });
@@ -581,6 +647,7 @@ const CrossCopy = struct {
         if (self.disk) |*disk| {
             if (!disk.flush(self.progress.done)) {
                 self.fail("sync {s} on local: {s}", .{ tailOf(self.settle_at), fsserve.errnoName(@as(c_int, -1)) });
+                self.refuse();
                 return false;
             }
         } else while (true) {
@@ -643,7 +710,10 @@ const CrossCopy = struct {
                     continue :again;
                 };
             };
-            if (!end.ok) self.fail("sync {s} on {s}: {s}", .{ tailOf(path), self.hostLabel(side), end.messageText() });
+            if (!end.ok) {
+                if (side == .dst) self.refuse();
+                self.fail("sync {s} on {s}: {s}", .{ tailOf(path), self.hostLabel(side), end.messageText() });
+            }
             return end.ok;
         }
     }
@@ -674,6 +744,7 @@ const CrossCopy = struct {
                 continue;
             };
             if (!end.ok or !end.has_hash) {
+                if (from_disk and std.mem.startsWith(u8, end.messageText(), "sync")) self.refuse();
                 self.fail("hash {s} on {s}: {s}", .{
                     tailOf(path),                                                               self.hostLabel(side),
                     if (end.messageText().len > 0) end.messageText() else "no digest returned",
@@ -689,8 +760,9 @@ const CrossCopy = struct {
         var st: c.struct_stat = undefined;
         var z: [4096]u8 = undefined;
         const ok = if (pathz.pathZ(&z, path)) |p| c.stat(p, &st) == 0 else |_| false;
-        const digest = (if (ok) hashFile(path, @intCast(@max(st.st_size, 0)), if (from_disk) .disk else .memory, null) else null) orelse {
+        const digest = (if (ok) hashFile(path, @intCast(@max(st.st_size, 0)), if (from_disk) .disk else .memory, null) else error.Unreadable) catch |err| {
             self.fail("hash {s} on local: {s}", .{ tailOf(path), fsserve.errnoName(@as(c_int, -1)) });
+            if (err == error.NotSynced) self.refuse();
             return null;
         };
         return std.fmt.bytesToHex(digest, .lower);
@@ -735,7 +807,7 @@ const CrossCopy = struct {
             self.other_version = self.again and !self.found_file;
             if (self.found_file or self.other_version) {
                 // Read here it was synced for that already (`hashFound`). An older daemon does not do so.
-                if (self.move and self.found_file and !waiting and self.dst_host.len > 0 and !self.simpleDst("fsync", dst_path, fsdrive.Fs.fsync)) return false;
+                if (self.move and self.found_file and !waiting and self.dst_host.len > 0 and !self.syncDst("fsync", dst_path, 0)) return false;
                 self.progress.resumed = std.math.add(u64, self.progress.resumed, size) catch {
                     self.fail("progress overflow while copying {s}", .{tailOf(dst_path)});
                     return false;
@@ -790,7 +862,7 @@ const CrossCopy = struct {
         // The text of a file that is replaced must not be lost to a power cut
         // before the new one is on the disk.
         const synced = (waiting and !(replaces orelse self.present(.dst, dst_path) orelse true)) or
-            self.simpleDst("fsync", part, fsdrive.Fs.fsync);
+            self.syncDst("fsync", part, size);
         const found = if (!synced) null else if (resumed_from > 0) self.hashFound(part) else self.hashCached(.dst, part);
         // A part that its disk refused in an earlier attempt may tell of that only now.
         if (found == null and (resumed_from == 0 or self.retryable_transport)) return false;
@@ -808,6 +880,9 @@ const CrossCopy = struct {
                 self.notice("staged partial for {s} did not verify -- restarting the file", .{tailOf(dst_path)});
                 return self.copyFile(src_path, dst_path, size, false, false);
             }
+            // Else what was read was changed on the way.
+            const now = self.statProbe(.src, arena_meta.allocator(), src_path);
+            if (now != null and now.?.ctime_ns == self.seen_ns) self.refuse();
             if (full) {
                 self.fail("{s}: no space left at the destination", .{tailOf(src_path)});
             } else if (!waiting or self.settle()) {
@@ -1002,7 +1077,7 @@ const CrossCopy = struct {
                     flags.truncate = chunk.start == 0 and resume_off == 0;
                     const wreq = self.dst.writeSubmit(part, chunk.start, chunk.buf.items, flags) catch |err| {
                         if (!isTransportError(err)) {
-                            self.failOp(.dst, "write", part, err);
+                            self.writeRefused(part, chunk.len, err);
                             return false;
                         }
                         failed_side = .dst;
@@ -1021,7 +1096,7 @@ const CrossCopy = struct {
                     const idle = fsdrive.OP_TIMEOUT_MS + fsdrive.uploadBudgetMs(unacked_bytes);
                     const p = self.dst.awaitSubmitted(w.req, idle) catch |err| {
                         if (!isTransportError(err)) {
-                            self.failOp(.dst, "write", part, err);
+                            self.writeRefused(part, w.len, err);
                             return false;
                         }
                         failed_side = .dst;
@@ -1029,6 +1104,7 @@ const CrossCopy = struct {
                     };
                     unacked_bytes -= w.len;
                     if (p.written != w.len) {
+                        self.refuse();
                         self.fail("write {s} on {s}: {d} of {d} bytes accepted", .{
                             tailOf(part), self.hostLabel(.dst), p.written, w.len,
                         });
@@ -1091,18 +1167,15 @@ const CrossCopy = struct {
         return std.mem.eql(u8, &dh, expected);
     }
 
-    /// A no-argument destination verb (fsync) with the same
-    /// reconnect-and-retry treatment as the byte path.
-    fn simpleDst(
-        self: *CrossCopy,
-        what: []const u8,
-        path: []const u8,
-        comptime call: fn (*fsdrive.Fs, []const u8) fsdrive.Error!void,
-    ) bool {
+    /// Have the file on the disk, with the same reconnect-and-retry
+    /// treatment as the byte path.
+    fn syncDst(self: *CrossCopy, what: []const u8, path: []const u8, size: u64) bool {
         while (true) {
-            call(self.dst, path) catch |err| {
-                if (!self.recoverOrFail(.dst, what, path, err)) return false;
-                continue;
+            self.dst.fsync(path) catch |err| {
+                const before = self.fail_len;
+                if (self.recoverOrFail(.dst, what, path, err)) continue;
+                if (!self.retryable_transport and !isNoEnt(self.dst)) self.refusedText(path, size, before);
+                return false;
             };
             return true;
         }
@@ -1120,6 +1193,7 @@ const CrossCopy = struct {
     }
 
     fn noteRename(self: *CrossCopy, to: []const u8) void {
+        if (self.dst.unsynced) self.refuse();
         if (self.farDisk(to) != null) return;
         const folder = parentOf(to);
         @memcpy(self.last_buf[0..folder.len], folder);
@@ -1260,6 +1334,7 @@ const CrossCopy = struct {
                 continue;
             };
             self.made = true;
+            if (self.dst.unsynced) self.refuse();
             return true;
         }
     }
@@ -1301,6 +1376,11 @@ const CrossCopy = struct {
             self.cc.fail(fmt, args);
         }
 
+        pub fn refused(self: Mover, path: []const u8) void {
+            self.cc.fail("sync {s} on local: {s}", .{ tailOf(path), fsserve.errnoName(@as(c_int, -1)) });
+            self.cc.refuse();
+        }
+
         pub fn moved(self: Mover, src_path: []const u8) void {
             self.cc.moved_by_name = true;
             self.cc.progress.setFile(src_path);
@@ -1321,6 +1401,7 @@ const CrossCopy = struct {
                 if (items[i].kind != .file) continue;
                 _ = self.cc.progress.add(items[i].size);
                 _ = self.cc.progress.entryDone();
+                if (fsjob.durable_state.began) |*began| began.moved += 1;
             }
         }
     };
@@ -1644,6 +1725,7 @@ const CrossCopy = struct {
             defer stat_arena.deinit();
             const current = self.statRequired(.src, stat_arena.allocator(), sp) orelse return false;
             item.mode_alone = current.mode_alone;
+            self.seen_ns = current.ctime_ns;
             if (!item.matches(current)) {
                 self.fail("source changed while copying: {s}", .{tailOf(sp)});
                 return false;
@@ -1713,6 +1795,7 @@ const CrossCopy = struct {
         self.progress.total = self.progress.done + if (std.mem.eql(u8, root.kind, "file")) root.size else manifest.total;
         self.progress.entries_total = self.progress.entries_done + if (std.mem.eql(u8, root.kind, "dir")) manifest.files else 1;
         self.progress.emitNow();
+        self.seen_ns = root.ctime_ns;
         const copied = switch (manifestKind(root.kind)) {
             .file => self.copyFile(src_root, dst_root, root.size, allow_resume, false),
             .link => self.copyLink(root.target orelse {
@@ -2410,6 +2493,8 @@ const CrossCopy = struct {
         for (self.far.items) |far| {
             if (self.diskOf(.dst, far.path).kind == .other and !self.syncNew(far.path) and self.retryable_transport) return false;
         }
+        if (self.dst.unsynced) self.refuse();
+        if (refused()) return false;
         self.fail_len = 0; // of a folder that may not be written to
         return true;
     }
@@ -2424,7 +2509,7 @@ const CrossCopy = struct {
         defer self.dst.lazy = false;
         defer if (was) |e| self.dst.utimens(folder, e.atime_ms, e.mtime_ms) catch {};
         defer self.removeLook(path);
-        return self.writeChunk(path, 0, "", .{ .create = true }) and self.simpleDst("sync", path, fsdrive.Fs.fsync);
+        return self.writeChunk(path, 0, "", .{ .create = true }) and self.syncDst("sync", path, 0);
     }
 
     fn deleteOwnedDestinationPath(self: *CrossCopy, path: []const u8) bool {
@@ -2691,6 +2776,7 @@ const CrossCopy = struct {
     /// before its reply arrived. Retrying then returns NOENT, which is
     /// the successful idempotent outcome rather than data loss.
     fn deleteSourcePath(self: *CrossCopy, path: []const u8, kind: ManifestKind, dev: u64, ino: u64) bool {
+        if (refused()) return false;
         var again = false;
         while (true) : (again = true) {
             self.src.deletePath(path) catch |err| {
@@ -3210,7 +3296,8 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
     if (spec.delete_src and journal_phase != 0 and journal_phase <= fsjournal.phaseRank("destination_staged") and !cc.adoptSaved(spec, &move_durable))
         return emitError("move could not persist its source identity");
     if (journal_phase < fsjournal.phaseRank("copied") and !cc.stillThere(spec)) return cc.emitFailure();
-    if (spec.delete_src and std.mem.eql(u8, spec.src_host, spec.dst_host) and
+    const refused = CrossCopy.refused;
+    if (spec.delete_src and !refused() and std.mem.eql(u8, spec.src_host, spec.dst_host) and
         (journal_phase == 0 or std.mem.eql(u8, spec.phase, "rename_planned")))
     {
         var control: ?fsjournal.ControlLock = null;
@@ -3271,6 +3358,8 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
             cc.hidden = durable.quarantine;
             captured = true;
             _ = arena.reset(.retain_capacity);
+        } else if (refused()) {
+            // What was left has its own name again.
         } else if (resume_phase >= fsjournal.phaseRank("quarantined") and CrossCopy.isNoEnt(cc.src)) {
             // Cleanup completed before its final phase write. What
             // is at the original path is what was left, or something new.
@@ -3295,7 +3384,7 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
     const copied = spec.delete_src and resume_phase >= fsjournal.phaseRank("copied");
     // A single file may have its other name there (`ownEntry`).
     if (copied and !cc.tidy(&.{ .allocator = allocator }, spec.dst, false)) return cc.emitFailure();
-    if (copied and !cc.stillThere(spec)) {
+    if (copied and !refused() and !cc.stillThere(spec)) {
         if (cc.retryable_transport or !captured or resume_phase == fsjournal.phaseRank("copied")) return cc.emitFailure();
         if (!cc.restoreQuarantine(spec.src, durable.quarantine)) return cc.emitFailure();
         // A part of it may be deleted, and nobody can say of what is left whether that has a copy.
@@ -3351,13 +3440,15 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
     delayForTest("SKETERM_FSJOB_COUNTED_DELAY_MS");
     const tree = std.mem.eql(u8, root.kind, "dir");
     // A file may have been saved anew meanwhile, and is compared.
-    if (spec.delete_src and tree and !captured and resume_phase == fsjournal.phaseRank("copied") and !cc.isTheSource(durable, active_src, root)) {
+    if (spec.delete_src and tree and !captured and !refused() and resume_phase == fsjournal.phaseRank("copied") and !cc.isTheSource(durable, active_src, root)) {
         cc.unproven = true;
         _ = cc.sourceGone(active_src, false);
         return cc.emitFailure();
     }
     if (spec.delete_src and (tree or !copied) and journal_phase >= fsjournal.phaseRank(if (spec.no_replace) "destination_staged" else "rename_planned") and
         !cc.tidy(&manifest, spec.dst, tree)) return cc.emitFailure();
+    const deleted = if (resume_phase >= fsjournal.phaseRank("quarantined")) spec.files_total -| manifest.files else 0;
+    if (copied and refused()) return cc.endKept(deleted);
     // Everything had its final name: it is only looked at.
     var again = spec.delete_src and resume_phase == fsjournal.phaseRank("copied");
     if (spec.no_replace and resume_phase == fsjournal.phaseRank("destination_staged")) switch (cc.stageHolds(&manifest, active_src, spec.dst, durable, root) orelse return cc.emitFailure()) {
@@ -3380,7 +3471,7 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
         return cc.emitFailure();
     }
     if (spec.delete_src and resume_phase == 0 and !cc.mayMove(&manifest, root, active_src)) return cc.emitFailure();
-    if (spec.delete_src and resume_phase == 0 and !spec.no_replace and cc.here() and tree) {
+    if (spec.delete_src and resume_phase == 0 and !spec.no_replace and cc.here() and tree and !refused()) {
         cc.progress.total = manifest.total;
         cc.progress.entries_total = manifest.files;
         switch (cc.mergeByName(&manifest, active_src, spec.dst, root)) {
@@ -3476,6 +3567,11 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
         return 0;
     }
     if (cc.canceled()) return finishMoveCancellation(allocator, spec);
+    if (refused()) {
+        // The next attempt finds that nothing is left to do.
+        _ = persistCrossPhase(spec, "copied", &cc.progress, durable);
+        return cc.endKept(deleted);
+    }
 
     // From here on nothing is deleted but what is compared once more just before that, and the rest gets its name back.
     const late = resume_phase >= fsjournal.phaseRank("quarantined");
@@ -3530,7 +3626,7 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
         // A part of it may be deleted already. What is left gets its name back.
         for (manifest.items.items, 0..) |*item, at| if (item.kind != .dir and !cc.leave(&manifest, at, CrossCopy.SAME)) return cc.emitFailure();
     }
-    if (!cc.seal(if (tree and !spec.no_replace) spec.dst else cc.home[1])) return cc.emitFailure();
+    if (!cc.seal(if (tree and !spec.no_replace) spec.dst else cc.home[1])) return if (refused() and !cc.retryable_transport) cc.endKept(deleted) else cc.emitFailure();
     if (!late) {
         if (!persistCrossPhase(spec, "quarantined", &cc.progress, durable)) {
             cc.fail("the record of the job could not be saved", .{});

@@ -17,6 +17,18 @@ pub const Began = struct {
     mtime_ns: i64 = 0,
     /// A cut that could not be renamed: from now on nothing that is at the destination can be the source itself.
     copying: bool = false,
+    /// How many files a cut has moved by name, without a copy.
+    moved: u64 = 0,
+};
+
+/// The disk of the destination refused something that a cut wrote, and the cut deletes nothing of its source any more.
+/// The step it is at and its source are in here then, and `save` leaves them blank where they were: a version that
+/// does not know of this says that the record has no source, instead of going on to delete it.
+pub const Refused = struct {
+    step: []const u8 = "",
+    kind: []const u8 = "",
+    dev: u64 = 0,
+    ino: u64 = 0,
 };
 
 pub const Record = struct {
@@ -65,6 +77,8 @@ pub const Record = struct {
     source_ino: u64 = 0,
     /// Null in a record of a version before this one.
     began: ?Began = null,
+    /// Never taken back. Who sets it leaves it empty, `save` and `load` do the rest.
+    refused: ?Refused = null,
     /// Automatic cleanup-helper restarts are bounded; validation or a
     /// deterministic crash must eventually fail closed with quarantine.
     recovery_attempts: u32 = 0,
@@ -255,8 +269,15 @@ pub fn ensureDir(dir: []const u8) bool {
 /// unique per CALL, where the old fixed `.json.tmp-<pid>` let two saves in
 /// one process corrupt each other's, and it opens `O_EXCL|O_NOFOLLOW`
 /// where `fopen` followed a symlink into the journal directory.
-pub fn save(dir: []const u8, record: Record) !void {
+pub fn save(dir: []const u8, given: Record) !void {
     if (!ensureDir(dir)) return error.CreateFailed;
+    var record = given;
+    if (given.refused != null) {
+        record.refused = .{ .step = given.phase, .kind = given.source_kind, .dev = given.source_dev, .ino = given.source_ino };
+        record.phase = "rename_planned";
+        record.source_kind = "";
+        record.source_ino = 0;
+    }
     var final_buf: [4096:0]u8 = undefined;
     const final = try recordPath(&final_buf, dir, record.id);
     var bytes: [16 * 1024]u8 = undefined;
@@ -280,10 +301,17 @@ pub fn load(allocator: std.mem.Allocator, path: []const u8) !std.json.Parsed(Rec
     const record_version = header.value.version orelse return error.BadRecord;
     if (record_version < MIN_READ_VERSION or record_version > VERSION)
         return error.UnsupportedVersion;
-    return std.json.parseFromSlice(Record, allocator, bytes[0..n], .{
+    var parsed = try std.json.parseFromSlice(Record, allocator, bytes[0..n], .{
         .ignore_unknown_fields = true,
         .allocate = .alloc_always,
     });
+    if (parsed.value.refused) |was| {
+        parsed.value.phase = was.step;
+        parsed.value.source_kind = was.kind;
+        parsed.value.source_dev = was.dev;
+        parsed.value.source_ino = was.ino;
+    }
+    return parsed;
 }
 
 test "job journal save/load is atomic and complete" {
@@ -357,6 +385,40 @@ test "job journal save/load is atomic and complete" {
     try std.testing.expectEqual(@as(u32, 2), parsed.value.recovery_attempts);
     try std.testing.expectEqualStrings("transport", parsed.value.error_kind);
     try std.testing.expect(parsed.value.acknowledged);
+}
+
+test "the record of a cut that its disk refused has no source for a version that does not know of that" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const base = try std.fmt.allocPrint(arena.allocator(), ".zig-cache/tmp/{s}/jobs", .{&tmp.sub_path});
+    const path = try std.fmt.allocPrint(arena.allocator(), "{s}/42.json", .{base});
+    var record = Record{ .id = 42, .op = "cross_copy", .src = "/src", .dst = "/dst", .delete_src = true, .phase = "quarantined", .source_kind = "dir", .source_dev = 7, .source_ino = 9 };
+    for ([_]?Refused{ null, .{} }) |refused| {
+        record.refused = refused;
+        try save(base, record);
+        var bytes: [4096]u8 = undefined;
+        var z: [4096]u8 = undefined;
+        const file = c.fopen(try pathz.pathZ(&z, path), "rb") orelse return error.NoRecord;
+        const text = bytes[0..c.fread(&bytes, 1, bytes.len, file)];
+        _ = c.fclose(file);
+        const Old = struct { version: u32, phase: []const u8, source_kind: []const u8, source_dev: u64, source_ino: u64 };
+        const old = try std.json.parseFromSliceLeaky(Old, arena.allocator(), text, .{ .ignore_unknown_fields = true });
+        try std.testing.expectEqualDeep(if (refused == null)
+            Old{ .version = VERSION, .phase = "quarantined", .source_kind = "dir", .source_dev = 7, .source_ino = 9 }
+        else
+            Old{ .version = VERSION, .phase = "rename_planned", .source_kind = "", .source_dev = 7, .source_ino = 0 }, old);
+        // Loaded and saved again, as the daemon does with every report.
+        for (0..2) |_| {
+            const saved = try load(arena.allocator(), path);
+            try std.testing.expectEqual(refused != null, saved.value.refused != null);
+            try std.testing.expectEqualStrings("quarantined", saved.value.phase);
+            try std.testing.expectEqualStrings("dir", saved.value.source_kind);
+            try std.testing.expectEqual([2]u64{ 7, 9 }, .{ saved.value.source_dev, saved.value.source_ino });
+            try save(base, saved.value);
+        }
+    }
 }
 
 test "a symlink planted at the old fixed stage name cannot be written through" {

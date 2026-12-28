@@ -1,7 +1,11 @@
 # A disk in memory at argv[1] that takes writes from the kernel's page cache, late, as a real one does, for
-# `oddfs_test.zig`. While the file argv[2] exists it refuses them, and appends the names to argv[2].refused; when
-# something is in argv[2], the kernel also has to forget at once what was refused, as it may when memory is short
-# (only for files of one page: this waits until none of it is being written, and it is who writes).
+# `oddfs_test.zig`. While the file argv[2] exists it refuses them, and appends the names to argv[2].refused. What is
+# in argv[2] changes that:
+#   forget  the kernel also has to forget at once what was refused, as it may when memory is short (only for files of
+#           one page: this waits until none of it is being written, and it is who writes)
+#   hide    whoever reads the file sees what was refused, as with a server that has it in its own memory. `stat -f`
+#           shows as free inodes how many files the disk does not have like that.
+#   names   only the sync of a folder is refused, with `sync` only that of a file
 # With a third argument it takes them at once, and has one time for the text of a file and the last change, like FAT.
 # Speaks the protocol of <linux/fuse.h> itself, since no library for it can be counted on.
 import ctypes, errno, os, stat, struct, sys
@@ -21,12 +25,25 @@ class Node:
     def __init__(self, mode, target=b""):
         self.mode, self.data, self.below, self.links = mode, bytearray(target), {}, 1
         self.times = [0, 0, 0, 0]  # atime, its ns, mtime, its ns
+        self.lost = False
         nodes.append(self)
         self.ino = len(nodes) - 1
 
 
 nodes = [None]
 Node(stat.S_IFDIR | 0o700)
+
+
+def how():
+    try:
+        with open(bad) as f:
+            return f.read().strip() or "refuse"
+    except FileNotFoundError:
+        return ""
+
+
+def lost(n):
+    return n.lost + sum(lost(b) for b in n.below.values())
 
 
 def attr(n):
@@ -59,6 +76,8 @@ def move(source, folder, body, flags):
     if flags & 2:
         source.below[old], folder.below[new] = child(folder, new), n
         return b""
+    if new in folder.below and folder.below[new].below:
+        raise OSError(errno.ENOTEMPTY, "")
     folder.below[new] = n
     del source.below[old]
     return b""
@@ -88,14 +107,25 @@ def setattr(n, b):
 
 def write(n, b):
     _, at, size = struct.unpack_from("<QQI", b)
-    if os.path.exists(bad):
+    refused = how() not in ("", "names")
+    if refused:
         with open(bad + ".refused", "a") as f:
             f.write("%d\n" % n.ino)
-        raise OSError(errno.EIO, "")
+        if how() != "hide":
+            raise OSError(errno.EIO, "")
+    n.lost = refused
     if len(n.data) < at:
         n.data.extend(bytes(at - len(n.data)))
     n.data[at : at + size] = b[40 : 40 + size]
+    if refused:
+        raise OSError(errno.EIO, "")
     return struct.pack("<II", size, 0)
+
+
+def sync(n, b):
+    if how() == ("names" if stat.S_ISDIR(n.mode) else "sync"):
+        raise OSError(errno.EIO, "")
+    return b""
 
 
 def read(n, b):
@@ -136,15 +166,15 @@ answers = {
     14: lambda n, b: opened,
     15: read,
     16: write,
-    17: lambda n, b: struct.pack("<QQQQQIIII", 1 << 30, 1 << 30, 1 << 30, 1 << 30, 1 << 30, 4096, 255, 4096, 0) + bytes(24),
+    17: lambda n, b: struct.pack("<QQQQQIIII", 1 << 30, 1 << 30, 1 << 30, 1 << 30, lost(nodes[1]), 4096, 255, 4096, 0) + bytes(24),
     18: lambda n, b: b"",
-    20: lambda n, b: b"",
+    20: sync,
     25: lambda n, b: b"",
     26: lambda n, b: struct.pack("<IIIIHHIIHHIIHH", 7, 31, 1 << 17, late | 1 << 5 | 1, 16, 12, 1 << 17, 1, 0, 0, 0, 0, 0, 0) + bytes(20),
     27: lambda n, b: bytes(16),
     28: listing,
     29: lambda n, b: b"",
-    30: lambda n, b: b"",
+    30: sync,
     45: lambda n, b: move(n, nodes[struct.unpack_from("<QI", b)[0]], b[16:], struct.unpack_from("<QI", b)[1]),
 }
 while True:
@@ -164,5 +194,5 @@ while True:
     except OSError as e:
         body, code = b"", -e.errno
     os.write(dev, struct.pack("<IiQ", 16 + len(body), code, unique) + body)
-    if op == 16 and code != 0 and os.path.getsize(bad) > 0:  # before anybody who opens the file has an answer
+    if op == 16 and code != 0 and how() == "forget":  # before anybody who opens the file has an answer
         os.write(dev, struct.pack("<IiQQqq", 40, 2, 0, ino, 0, 4096))

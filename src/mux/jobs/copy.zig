@@ -810,7 +810,7 @@ fn copyTreeDir(allocator: std.mem.Allocator, src_dir: []const u8, dst_dir: []con
                     @as(u64, @intCast(dst_st.st_size)) == e.size)
                 {
                     const src_h = hashPrefix(spath, e.size, null);
-                    const dst_h = hashFile(dpath, e.size, .disk, null);
+                    const dst_h = hashFile(dpath, e.size, .disk, null) catch null;
                     if (src_h != null and dst_h != null and std.mem.eql(u8, &src_h.?, &dst_h.?)) {
                         progress.resumed = std.math.add(u64, progress.resumed, e.size) catch
                             return .{ .err = "copy progress overflow" };

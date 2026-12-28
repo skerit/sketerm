@@ -201,7 +201,8 @@ something, each with a test in `mux/jobs/oddfs_test.zig` or `smoke_fs`:
   since before the first write (`Settle.begin`, `hold_disk` at a daemon, which keeps it for that one
   connection): to anybody else Linux does not tell that a write failed, if another program heard of
   it first. What was written before a connection was lost is read back from the disk
-  (`CrossCopy.readBack`): the other computer may have restarted without it. A file that replaces
+  (`CrossCopy.readBack`): the other computer may have restarted without it. A cut that was told of
+  a refused write deletes nothing any more (`docs/internals/files.md`). A file that replaces
   another is synced before its rename all the same, and so is everything on another disk below the
   target. `skip` and `keep_both` sync each file: a later attempt trusts names. The other files have
   their final names before that sync, so a power cut can leave them empty; `skip` knows those by the

@@ -257,6 +257,8 @@ pub const Reply = struct {
     size: u64 = 0,
     eof: bool = false,
     written: u64 = 0,
+    /// rename, mkdir: it is done, but the disk refused the sync of the folder.
+    unsynced: bool = false,
     job: u64 = 0,
     /// A job start echoes the job's current progress (a restarted job
     /// is already under way).
@@ -554,6 +556,8 @@ pub const Fs = struct {
     /// `rename`, `mkdir` and `deletePath` do not wait for the disk. For a caller that got a `holdDisk` for
     /// everything it changes, and counts on nothing before `startSettle` ended well.
     lazy: bool = false,
+    /// Whether a `rename` or `mkdir` was `unsynced`.
+    unsynced: bool = false,
 
     /// Adopt an already hello-probed connection (ownership moves).
     pub fn initConn(allocator: std.mem.Allocator, conn: client.Conn) Fs {
@@ -1218,7 +1222,7 @@ pub const Fs = struct {
         try self.sendOp(op, req, args);
         var scratch = std.heap.ArenaAllocator.init(self.allocator);
         defer scratch.deinit();
-        _ = try self.awaitReply(scratch.allocator(), req, OP_TIMEOUT_MS);
+        if ((try self.awaitReply(scratch.allocator(), req, OP_TIMEOUT_MS)).unsynced) self.unsynced = true;
     }
 
     /// Wait on for the newest blocking op after it timed out. On a link that only fell silent this

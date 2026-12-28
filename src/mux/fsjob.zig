@@ -96,6 +96,8 @@ pub const CHUNK: usize = 256 * 1024;
 /// Distinguishes a helper's own durable-journal failure from transport
 /// interruption when no terminal event can safely be emitted.
 pub const JOURNAL_EXIT_CODE: u8 = 74;
+/// The same, of a cut whose record has to say `refused` and does not.
+pub const REFUSED_EXIT_CODE: u8 = 75;
 /// Emit a progress line at least every this many bytes.
 // 1 MiB: at typical WAN rates the panel gets a sample every second
 // or two — 4 MiB made sub-4-MB/s transfers read as stalled between
@@ -279,6 +281,8 @@ const DurableState = struct {
     message: Str(MESSAGE_MAX) = .{},
     text: Str(LOST_MAX) = .{},
     began: ?Began = null,
+    /// See `fsjournal.Refused`.
+    refused: bool = false,
     defer_terminal: bool = false,
     terminal_event: Str(32 * 1024) = .{},
 };
@@ -289,10 +293,11 @@ pub const Began = struct {
     size: u64 = 0,
     mtime_ns: i64 = 0,
     copying: bool = false,
+    moved: u64 = 0,
 
     fn of(record: ?fsjournal.Began) ?Began {
         const saved = record orelse return null;
-        var out = Began{ .size = saved.size, .mtime_ns = saved.mtime_ns, .copying = saved.copying };
+        var out = Began{ .size = saved.size, .mtime_ns = saved.mtime_ns, .copying = saved.copying, .moved = saved.moved };
         out.setDisk(saved.disk);
         return out;
     }
@@ -305,7 +310,7 @@ pub const Began = struct {
 
 fn beganRecord() ?fsjournal.Began {
     const now = if (durable_state.began) |*b| b else return null;
-    return .{ .disk = now.disk.slice(), .size = now.size, .mtime_ns = now.mtime_ns, .copying = now.copying };
+    return .{ .disk = now.disk.slice(), .size = now.size, .mtime_ns = now.mtime_ns, .copying = now.copying, .moved = now.moved };
 }
 
 pub threadlocal var durable_state: DurableState = .{};
@@ -593,7 +598,7 @@ pub fn serve(allocator: std.mem.Allocator) u8 {
         .ignore_unknown_fields = true,
     }) catch return emitError("bad job spec");
     defer parsed.deinit();
-    const spec = parsed.value;
+    var spec = parsed.value;
     // A durable job publishes its terminal event only after the same
     // outcome is in the journal. Otherwise a client can observe and
     // acknowledge "failed" immediately before cancellation recovery
@@ -604,11 +609,19 @@ pub fn serve(allocator: std.mem.Allocator) u8 {
     durable_state.progress.resumed_from = spec.resumed_from;
     durable_state.progress.files_done = spec.files_done;
     durable_state.progress.files_total = spec.files_total;
-    durable_state.progress.phase.set(spec.phase);
-    if (loadRecord(allocator, spec)) |saved| {
-        defer saved.deinit();
-        durable_state.began = Began.of(saved.value.began);
+    const record = loadRecord(allocator, spec);
+    defer if (record) |r| r.deinit();
+    if (record) |r| {
+        durable_state.began = Began.of(r.value.began);
+        durable_state.refused = r.value.refused != null and std.mem.eql(u8, r.value.src, spec.src) and std.mem.eql(u8, r.value.dst, spec.dst);
+        if (durable_state.refused) {
+            spec.phase = r.value.phase;
+            spec.source_kind = r.value.source_kind;
+            spec.source_dev = r.value.source_dev;
+            spec.source_ino = r.value.source_ino;
+        }
     }
+    durable_state.progress.phase.set(spec.phase);
 
     const job = Job{ .allocator = allocator, .spec = spec };
     @import("../util/crashlog.zig").identify("sketerm-mux file job {d} ({s})", .{ spec.job_id, spec.op });
@@ -657,7 +670,7 @@ pub fn serve(allocator: std.mem.Allocator) u8 {
     // exit, persists its own terminal reconciliation, and only then
     // emits an error; emitting here would recreate the exact
     // terminal-before-journal race this buffer prevents.
-    const saved_state = saveHelperJournal(allocator, spec, terminal_state) catch return JOURNAL_EXIT_CODE;
+    const saved_state = saveHelperJournal(allocator, spec, terminal_state) catch return if (durable_state.refused) REFUSED_EXIT_CODE else JOURNAL_EXIT_CODE;
     durable_state.defer_terminal = false;
     if (!std.mem.eql(u8, saved_state, terminal_state)) {
         if (std.mem.eql(u8, saved_state, "canceled")) {
@@ -762,6 +775,7 @@ fn saveHelperJournal(allocator: std.mem.Allocator, spec: Spec, state: []const u8
         .source_dev = old_source_dev,
         .source_ino = old_source_ino,
         .began = beganRecord(),
+        .refused = if (durable_state.refused) .{} else null,
         .recovery_attempts = spec.recovery_attempts,
         .pid = c.getpid(),
         .done = @max(old_done, durable_state.progress.done),
@@ -812,6 +826,7 @@ pub fn saveCrossPhase(spec: Spec, phase: []const u8, progress: *const Progress, 
         .source_dev = durable.source_dev,
         .source_ino = durable.source_ino,
         .began = beganRecord(),
+        .refused = if (durable_state.refused) .{} else null,
         .recovery_attempts = spec.recovery_attempts,
         .pid = c.getpid(),
         .done = progress.done,
@@ -827,6 +842,17 @@ pub fn saveCrossPhase(spec: Spec, phase: []const u8, progress: *const Progress, 
     }) catch return false;
     durable_state.progress.phase.set(phase);
     return true;
+}
+
+/// Write `fsjournal.Refused` down before anybody hears why. If that fails, the last record has it, or the exit code.
+pub fn saveRefused(allocator: std.mem.Allocator, journal_dir: []const u8, job_id: u64) void {
+    if (durable_state.refused) return;
+    durable_state.refused = true;
+    var saved = loadRecord(allocator, .{ .journal_dir = journal_dir, .job_id = job_id }) orelse return;
+    defer saved.deinit();
+    saved.value.refused = .{};
+    saved.value.began = beganRecord();
+    fsjournal.save(journal_dir, saved.value) catch {};
 }
 
 pub fn emitCrossPhase(phase: []const u8, progress: *const Progress) void {

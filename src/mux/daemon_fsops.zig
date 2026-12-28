@@ -367,18 +367,23 @@ fn twoNamesOfOneFile(from_z: [*:0]const u8, to_z: [*:0]const u8) bool {
 /// in fact succeeded — the client then discarded its undo record and
 /// showed "operation failed". `webext/install.zig`'s `syncBase` reached
 /// the same conclusion for the same reason.
-fn syncParentDir(path: []const u8, what: []const u8) void {
-    const parent = std.fs.path.dirname(path) orelse return;
+///
+/// @return false when a disk that can do it refused: the reply says `unsynced` then, for a caller that is about to
+/// delete the only other copy.
+fn syncParentDir(path: []const u8, what: []const u8) bool {
+    const parent = std.fs.path.dirname(path) orelse return true;
     var dz: [4096]u8 = undefined;
-    const dir_z = pathZ(&dz, parent) catch return;
+    const dir_z = pathZ(&dz, parent) catch return true;
     const dfd = c.open(dir_z, c.O_RDONLY | c.O_DIRECTORY);
     if (dfd < 0) {
         log.info("fs {s}: cannot open '{s}' to fsync it; the change stands but is not yet durable", .{ what, parent });
-        return;
+        return true;
     }
     defer _ = c.close(dfd);
-    if (c.fsync(dfd) != 0)
-        log.info("fs {s}: fsync of '{s}' refused ({s}); the change stands but is not yet durable", .{ what, parent, fsserve.errnoName(@as(c_int, -1)) });
+    if (c.fsync(dfd) == 0) return true;
+    const why = std.posix.errno(@as(c_int, -1));
+    log.info("fs {s}: fsync of '{s}' refused ({s}); the change stands but is not yet durable", .{ what, parent, @tagName(why) });
+    return why != .IO and !platform.onOwnDisk(dfd);
 }
 
 /// The file of `fd` through the descriptor that wrote it first, if this client had it kept, and that is closed then.
@@ -511,8 +516,8 @@ pub fn handleFsOp(self: *Daemon, cl: *Client, payload: []const u8) void {
             const set = c.chmod(p, mode & 0o1777);
             if (set != 0) return fsReplyErr(cl, r.req, fsserve.errnoName(set));
         };
-        if (!r.lazy) syncParentDir(r.path, "mkdir");
-        cl.queueJson(.fs_reply, .{ .req = r.req, .ok = true });
+        const synced = r.lazy or syncParentDir(r.path, "mkdir");
+        cl.queueJson(.fs_reply, .{ .req = r.req, .ok = true, .unsynced = !synced });
     } else if (std.mem.eql(u8, r.op, "rename")) {
         if (r.to.len == 0 or r.to[0] != '/') return fsReplyErr(cl, r.req, "to must be absolute");
         var z1: [4096]u8 = undefined;
@@ -532,13 +537,17 @@ pub fn handleFsOp(self: *Daemon, cl: *Client, payload: []const u8) void {
             const rc = c.rename(from, to);
             if (rc != 0) return fsReplyErr(cl, r.req, fsserve.errnoName(rc));
         }
+        var synced = true;
         if (!r.lazy) {
             // The new name first: until both are down a disk without a journal, like FAT, may keep only the first one.
-            syncParentDir(r.to, "rename destination");
-            if (!platform.syncRenamedOnFat(to)) log.info("fs rename: fsync of '{s}' refused; the change stands but is not yet durable", .{r.to});
-            syncParentDir(r.path, "rename source");
+            synced = syncParentDir(r.to, "rename destination");
+            if (!platform.syncRenamedOnFat(to)) {
+                synced = false;
+                log.info("fs rename: fsync of '{s}' refused; the change stands but is not yet durable", .{r.to});
+            }
+            synced = syncParentDir(r.path, "rename source") and synced;
         }
-        cl.queueJson(.fs_reply, .{ .req = r.req, .ok = true });
+        cl.queueJson(.fs_reply, .{ .req = r.req, .ok = true, .unsynced = !synced });
     } else if (std.mem.eql(u8, r.op, "delete")) {
         // Single entry only: files/links unlink, EMPTY dirs rmdir.
         // Recursive delete is a phase-2 subprocess job — the poll
@@ -549,7 +558,7 @@ pub fn handleFsOp(self: *Daemon, cl: *Client, payload: []const u8) void {
         if (c.lstat(p, &st) != 0) return fsReplyErr(cl, r.req, fsserve.errnoName(@as(c_int, -1)));
         const rc = if ((st.st_mode & c.S_IFMT) == c.S_IFDIR) c.rmdir(p) else c.unlink(p);
         if (rc != 0) return fsReplyErr(cl, r.req, fsserve.errnoName(rc));
-        if (!r.lazy) syncParentDir(r.path, "delete");
+        if (!r.lazy) _ = syncParentDir(r.path, "delete");
         cl.queueJson(.fs_reply, .{ .req = r.req, .ok = true });
     } else if (std.mem.eql(u8, r.op, "unlink") or std.mem.eql(u8, r.op, "rmdir")) {
         var z: [4096]u8 = undefined;
@@ -1502,7 +1511,7 @@ pub fn fsInstall(self: *Daemon, cl: *Client, r: FsOpReq) void {
 
     // The rename stands, so nothing past it may answer "failed": the
     // client would keep its old baseline and refuse its own save later.
-    syncParentDir(dest, "install");
+    _ = syncParentDir(dest, "install");
 
     // Without an entry the client says the save could not be confirmed.
     cl.queueJson(.fs_reply, .{ .req = r.req, .ok = true, .entry = saved });
