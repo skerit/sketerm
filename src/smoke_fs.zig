@@ -23,6 +23,7 @@ const reload = @import("editor/reload.zig");
 const thumbs_mod = @import("filebrowser/thumbs.zig");
 const OnlyIf = @import("filebrowser/transfer.zig").OnlyIf;
 const clock = @import("util/clock.zig");
+const parts = @import("smoke/parts.zig");
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
@@ -3432,7 +3433,6 @@ fn crossStage(
             if (!xkiller_ctx.killed) fail("cross: XDEV file helper was not killed after staging");
             if (!interrupted.is("error") or !std.mem.eql(u8, interrupted.kindText(), "transport"))
                 failErr("cross: killed XDEV helper was not a transport attempt failure", interrupted.messageText());
-            _ = c.usleep(5_100_000);
             const retry_job = fs.startCrossCopy("", xsrc, "", xdst, .{
                 .resumable = true,
                 .client_token = "xdev-file-attempt-2",
@@ -3479,7 +3479,6 @@ fn crossStage(
             if (!killer_ctx.killed) fail("cross: XDEV tree helper was not killed in its destination stage");
             if (!tree_interrupted.is("error") or !std.mem.eql(u8, tree_interrupted.kindText(), "transport"))
                 failErr("cross: killed XDEV tree helper was not a transport attempt failure", tree_interrupted.messageText());
-            _ = c.usleep(5_100_000);
             const tree_retry = fs.startCrossCopy("", tree_src, "", tree_dst, .{
                 .resumable = true,
                 .client_token = "xdev-tree-attempt-2",
@@ -3528,7 +3527,6 @@ fn crossStage(
             if (!stale_killer_ctx.killed) fail("cross: stale-stage helper was not killed after copying its entry");
             if (!stale_interrupted.is("error") or !std.mem.eql(u8, stale_interrupted.kindText(), "transport"))
                 failErr("cross: killed stale-stage helper was not a transport attempt failure", stale_interrupted.messageText());
-            _ = c.usleep(5_100_000);
             const stale_retry = fs.startCrossCopy("", stale_src, "", stale_dst, .{
                 .resumable = true,
                 .client_token = "xdev-stale-attempt-2",
@@ -4236,7 +4234,6 @@ fn crossStage(
         if (!first.is("error") or !std.mem.eql(u8, first.kindText(), "transport"))
             fail("cross: killed copy attempt was not a transport failure");
         // The retry: NEW client_token, SAME transfer_token.
-        _ = c.usleep(5_100_000);
         const retry_job = fs.startCrossCopy("ssh:127.0.0.1", rs_src, "", rs_dst, .{
             .resumable = true,
             .client_token = "attempt-2",
@@ -4854,7 +4851,7 @@ fn runIn(dir: []const u8, command: []const u8) void {
     var cmd: [1024:0]u8 = undefined;
     const z = std.fmt.bufPrintSentinel(&cmd, "cd '{s}' && {s} >/dev/null 2>&1", .{ dir, command }, 0) catch fail("shell cmd too long");
     const fp = c.popen(z.ptr, "r") orelse fail("popen");
-    _ = c.pclose(fp);
+    if (c.pclose(fp) != 0) failErr("a command of the rig itself failed", command);
 }
 
 fn fileSize(path: []const u8) u64 {
@@ -5335,6 +5332,9 @@ fn jobVerbStage(allocator: std.mem.Allocator, sock_path: []const u8, comptime ta
 
 fn sigNoop(_: c_int) callconv(.c) void {}
 
+const PARTS = @import("smoke/partlist.zig").Of("fs", *const fn (std.mem.Allocator) void, &.{ .{ "FILES", filesPart }, .{ "XFER", xferPart }, .{ "CROSS", crossPart } });
+pub const SUITE = PARTS.suite;
+
 pub fn main(init: std.process.Init.Minimal) u8 {
     // The daemon spawns job helpers by re-exec'ing ITSELF with --job;
     // in this smoke "itself" is the smoke binary, so serve the mode.
@@ -5353,6 +5353,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             0;
         return bridgeMain(std.mem.span(argv[2]), die_after);
     }
+    if (parts.wanted(PARTS.suite)) return parts.run(PARTS.suite, argv);
+    const part = PARTS.mine() orelse fail("no part of that name");
 
     // A daemon-thread write racing a closed client socket (the abrupt-
     // death stage does this on purpose) must surface as EPIPE, not
@@ -5377,6 +5379,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var state_buf: [128:0]u8 = undefined;
     const state_dir = std.fmt.bufPrintSentinel(&state_buf, "/tmp/sketerm-smoke-fs-state-{d}", .{c.getpid()}, 0) catch unreachable;
     _ = c.setenv("XDG_STATE_HOME", state_dir.ptr, 1);
+    // A query starts a login shell, which reads the profile it finds here.
+    _ = c.setenv("HOME", state_dir.ptr, 1);
     // A Replace puts the old folder in the trash, which is not the user's.
     // The slash at the end is one that people write.
     var data_buf: [136:0]u8 = undefined;
@@ -5388,8 +5392,15 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         std.debug.print("smoke-fs: FAIL — leaked memory (see GPA report above)\n", .{});
         std.process.exit(1);
     };
-    const allocator = gpa_state.allocator();
+    part(gpa_state.allocator());
 
+    cleanupTmpRoots(false);
+    std.debug.print("smoke-fs: OK\n", .{});
+    return 0;
+}
+
+/// Everything one daemon answers about its own files.
+fn filesPart(allocator: std.mem.Allocator) void {
     // ── fs surface pass ──────────────────────────────────────
     // One pass: every daemon is a broker now (the monolith role is
     // gone), so the separate "broker" pass this used to repeat ran the
@@ -5416,9 +5427,28 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     }
     th.join();
     d.deinit();
+}
 
-    // ── cross-daemon transfer pass (two daemons at once: A is the
-    // source host, B the destination; the client mediates) ─────
+/// Two daemons, A the source and B the destination; the client carries the bytes.
+fn xferPart(allocator: std.mem.Allocator) void {
+    twoDaemons(allocator, xferStage);
+}
+
+/// B coordinates the copy itself and is the destination ("local"), A is the
+/// source reached through a fake ssh bridge that can be made to die on the way.
+fn crossPart(allocator: std.mem.Allocator) void {
+    twoDaemons(allocator, struct {
+        fn stage(a: std.mem.Allocator, sock_a: []const u8, sock_b: []const u8) void {
+            var exe_buf: [4096]u8 = undefined;
+            const exe = @import("util/platform.zig").exePath(&exe_buf) orelse fail("own exe path");
+            const sk_dir = std.fs.path.dirname(sock_b) orelse fail("dst sketerm dir");
+            const dst_runtime = std.fs.path.dirname(sk_dir) orelse fail("dst runtime dir");
+            crossStage(a, exe, sock_a, dst_runtime, sock_b);
+        }
+    }.stage);
+}
+
+fn twoDaemons(allocator: std.mem.Allocator, stage: *const fn (std.mem.Allocator, []const u8, []const u8) void) void {
     var xa_buf: [128]u8 = undefined;
     var xb_buf: [128]u8 = undefined;
     const sock_xa = std.fmt.bufPrint(&xa_buf, "/tmp/sketerm-smoke-fs-xa{d}/mux.sock", .{c.getpid()}) catch unreachable;
@@ -5438,17 +5468,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     const tha = std.Thread.spawn(.{}, daemonMain, .{da}) catch fail("thread A spawn");
     const db = daemon_mod.Daemon.init(allocator, sock_xb) catch fail("daemon B init");
     const thb = std.Thread.spawn(.{}, daemonMain, .{db}) catch fail("thread B spawn");
-    xferStage(allocator, sock_xa, sock_xb);
-    // Daemon-coordinated cross-host copy: B coordinates and is the
-    // destination ("local"), A is the source reached through a fake
-    // ssh bridge that can be made to die mid-transfer.
-    {
-        var exe_buf: [4096]u8 = undefined;
-        const exe = @import("util/platform.zig").exePath(&exe_buf) orelse fail("own exe path");
-        const sk_dir = std.fs.path.dirname(sock_xb) orelse fail("dst sketerm dir");
-        const dst_runtime = std.fs.path.dirname(sk_dir) orelse fail("dst runtime dir");
-        crossStage(allocator, exe, sock_xa, dst_runtime, sock_xb);
-    }
+    stage(allocator, sock_xa, sock_xb);
     inline for (.{ sock_xa, sock_xb }) |sp| {
         var conn = client_mod.Conn.connect(allocator, sp) catch fail("xfer shutdown connect");
         defer conn.deinit();
@@ -5458,8 +5478,4 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     da.deinit();
     thb.join();
     db.deinit();
-
-    cleanupTmpRoots(false);
-    std.debug.print("smoke-fs: OK\n", .{});
-    return 0;
 }
