@@ -1468,7 +1468,6 @@ fn addCoverage(b: *std.Build, unit: *std.Build.Step.Compile, rig: *std.Build.Ste
     const each_test = std.mem.eql(u8, choice, "tests");
     const only_unit = each_test or std.mem.eql(u8, choice, "unit");
     if (only_unit or choice.len == 0) {
-        unitTestDaemon(run, d);
         run.addArg("--unit");
         run.addArtifactArg(unit);
     }
@@ -1476,9 +1475,9 @@ fn addCoverage(b: *std.Build, unit: *std.Build.Step.Compile, rig: *std.Build.Ste
     if (!only_unit) {
         run.addArg("--rig");
         run.addArtifactArg(rig);
-        d.drive(run, &.{ d.gui, d.mux });
         run.addArgs(&.{ "--parts", choice });
     }
+    d.drive(run, if (only_unit) &.{d.mux} else &.{ d.gui, d.mux });
     step.dependOn(&run.step);
     return lib;
 }

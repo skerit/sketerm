@@ -18,8 +18,9 @@ LEFT_OUT = """\
 How it is counted: a line exists when a measured program has machine code for it,
 and it ran when any of that code did. Test blocks and the rigs (src/smoke*) are
 not counted. Left out: code no measured program contains (sketerm-webengine,
-macOS, functions nothing uses), and what only the other rigs run (smoke-mcp,
-smoke-web, the small smoke-* ones). A line that ran is not a line that was checked."""
+macOS, functions nothing uses). A line that ran is not a line that was checked.
+"""
+ONLY_THE_WINDOW_RIG = "What only the other rigs run (smoke-mcp, smoke-web, ...) counts as not run here: see dist/round.py --map."
 
 
 class Source:
@@ -72,11 +73,11 @@ class Source:
         return keys
 
 
-def measure(out, lib, src, programs, command, **env):
+def measure(out, lib, src, programs, bins, command, **env):
     """Runs `command`; {part: lines}, the lines that exist, the output, whether it passed."""
     os.makedirs(out)
     env = {**os.environ, **env, "LD_PRELOAD": lib, "COVERAGE_OF": ":".join(programs), "COVERAGE_SRC": src.root,
-           "COVERAGE_OUT": os.path.abspath(out)}
+           "COVERAGE_BINS": ":".join(os.path.abspath(b) for b in bins), "COVERAGE_OUT": os.path.abspath(out)}
     log = out + "/output.log"  # no pipe: a daemon that outlives the tests would hold it open
     with open(log, "w") as to, open(log, errors="replace") as back:
         p = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=to, stderr=to)
@@ -166,13 +167,13 @@ def report(src, unit, rig, exist, seconds):
     with open(OUT + "/report.txt", "w") as f:
         for title, lines, _ in tables:
             f.write("\n".join([title, *lines, "", ""]))
-        f.write(LEFT_OUT + "\n")
+        f.write(f"{LEFT_OUT}{ONLY_THE_WINDOW_RIG}\n")
     with open(OUT + "/lines.txt", "w") as f:
         for line, (path, text, which) in sorted(src.by_text(exist).items()):
             f.write(f"{'+' if line in ran else '-'}\t{path}\t{which}\t{text}\n")
     for title, lines, count in tables:
         print("\n".join(["", title, *lines[:count]]))
-    print(f"\n{LEFT_OUT}\nAll of it: {OUT}/report.txt; every line, + when it ran: {OUT}/lines.txt")
+    print(f"\n{LEFT_OUT}{ONLY_THE_WINDOW_RIG}\nAll of it: {OUT}/report.txt; every line, + when it ran: {OUT}/lines.txt")
 
 
 def lost(before, *after):
@@ -202,7 +203,8 @@ def main():
     if args.unit:
         print("coverage: the unit tests", flush=True)
         program = os.path.basename(args.unit)
-        parts, exist, output, passed = measure(OUT + "/unit", lib, src, [program, "sketerm-mux"], [os.path.abspath(args.unit)],
+        parts, exist, output, passed = measure(OUT + "/unit", lib, src, [program, "sketerm-mux"],
+                                               [os.path.dirname(args.unit), args.bin_dir], [os.path.abspath(args.unit)],
                                                **({"COVERAGE_TESTS": "1"} if args.each_test else {}))
         unit = set().union(*parts.values())
         print("".join(l for l in output if re.search(r"\.\.\.FAIL|^\d+ passed|^All \d+ tests", l)), end="")
@@ -210,7 +212,7 @@ def main():
             unit |= per_test(OUT + "/unit", src, program)
     if args.rig:
         print("coverage: the window rig", flush=True)
-        rig, more, output, ok = measure(OUT + "/window", lib, src, ["sketerm", "sketerm-mux"],
+        rig, more, output, ok = measure(OUT + "/window", lib, src, ["sketerm", "sketerm-mux"], [args.bin_dir],
                                         [os.path.abspath(args.rig), "--bin-dir", args.bin_dir], SKETERM_SMOKE_E2E=args.parts)
         exist, passed = exist | more, passed and ok
         seconds = {m[2]: m[1] for l in output if (m := PART.search(l))}

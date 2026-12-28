@@ -464,6 +464,7 @@ class Round:
         env = {**self.env, **part.env, "SKETERM_ROUND_PART": f"{part.name}:{parent}"}
         if self.options.map and part is not self.build and not part.name.startswith("zig16"):
             env |= {"LD_PRELOAD": str(BIN / "libcoverage.so"), "COVERAGE_SRC": str(ROOT / "src") + "/", "COVERAGE_OUT": str(COVERAGE),
+                    "COVERAGE_BINS": str(BIN),
                     "COVERAGE_OF": ":".join(["sketerm", "sketerm-mux", "sketerm-mcp", "sketerm-lsp-stub", "unit-tests", *RIGS]),
                     "COVERAGE_PART": part.name.replace("/", "~")}
         with open(part.log, "wb") as log:
@@ -620,8 +621,12 @@ class Round:
             if hidden:
                 say(f"round: {len(hidden)} parts keep coverage from some of their programs, so --changed always runs them: {', '.join(hidden)}")
             known = [p for p in self.finished if p.name not in self.failed and not p.hidden]
-            round_map.write(str(COVERAGE), {p.name: sorted(p.programs) for p in known},
-                            {p.name: round(p.seconds) for p in self.finished}, MEMORY / "map.json")
+            try:
+                round_map.write(str(COVERAGE), {p.name: sorted(p.programs) for p in known},
+                                {p.name: round(p.seconds) for p in self.finished}, MEMORY / "map.json")
+            except ValueError as e:
+                say(f"round: NO NEW MAP: {e}")
+                return 1
         return code
 
     def report(self, late):

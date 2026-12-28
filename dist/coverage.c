@@ -8,6 +8,8 @@
 // none, and forks and later starts add to them.
 //
 //   COVERAGE_OF     programs to look at, "name:name"; every other passes
+//   COVERAGE_BINS   the folders they were built in, "dir:dir": what differs in
+//                   size from the file of its name there passes too
 //   COVERAGE_SRC    the source tree, absolute, with a / at its end
 //   COVERAGE_OUT    P.addr and P.lines (one row per address, same order) go
 //                   here, and PART/P.hits (one byte per row)
@@ -291,6 +293,19 @@ static int listed(const char *list, const char *name) {
     return 0;
 }
 
+/// Whether this process runs the file `name` of one of `dirs`, or a copy of it. An older build may run under the same
+/// name (dist/test-skew.sh), and the marks are for one file only.
+static int built(const char *dirs, const char *name) {
+    struct stat self, it;
+    char path[4400];
+    if (!dirs || stat("/proc/self/exe", &self)) return 0;
+    for (const char *p = dirs; *p; p += strcspn(p, ":"), p += *p == ':') {
+        snprintf(path, sizeof path, "%.*s/%s", (int)strcspn(p, ":"), p, name);
+        if (!stat(path, &it) && it.st_size == self.st_size) return 1;
+    }
+    return 0;
+}
+
 static void *openFile(const char *path, int flags, size_t *size, int prot, int how) {
     int f = open(path, flags | O_CLOEXEC, 0644); struct stat st; void *m = MAP_FAILED;
     if (f < 0) return 0;
@@ -311,22 +326,8 @@ __attribute__((constructor)) static void start(void) {
     exe[l] = 0;
     const char *name = strrchr(exe, '/') + 1;
     if (!listed(of, name)) return;
-    // An older build may run under the same name (dist/test-skew.sh): the marks are for one file only.
-    struct stat self;
-    if (stat("/proc/self/exe", &self)) return;
+    if (!built(getenv("COVERAGE_BINS"), name)) return;
     snprintf(stem, sizeof stem, "%s/%s", out, name);
-    snprintf(path, sizeof path, "%s.size", stem);
-    int first = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
-    if (first >= 0) { dprintf(first, "%lld\n", (long long)self.st_size); close(first); }
-    else {
-        long long of_first = 0;
-        for (int i = 0; i < 100 && !of_first; i++) { // the first one may be writing it just now
-            FILE *f = fopen(path, "re");
-            if (f) { if (fscanf(f, "%lld", &of_first) != 1) of_first = 0; fclose(f); }
-            if (!of_first) usleep(10000);
-        }
-        if (of_first != self.st_size) return;
-    }
     snprintf(path, sizeof path, "%s.addr", stem);
     size_t size = 0;
     if (access(path, F_OK)) {

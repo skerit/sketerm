@@ -112,6 +112,9 @@ def write(out, programs_of, seconds, to):
         if path not in owners:
             owners[path] = functions((ROOT / "src" / path).read_text(errors="replace"))
         return path, owners[path][number - 1] if number <= len(owners[path]) else ""
+    for program in {"sketerm", "sketerm-mux", "sketerm-mcp", "unit-tests"} & set().union(*programs_of.values(), {"unit-tests"}):
+        if not os.path.exists(f"{out}/{program}.lines") or not os.path.getsize(f"{out}/{program}.lines"):
+            raise ValueError(f"nothing was measured of {program}")
     for table in glob.glob(out + "/*.lines"):
         rows = cov.read_rows(table)
         keys = {r: key(r) for r in set(rows)}
@@ -133,7 +136,7 @@ def write(out, programs_of, seconds, to):
                 ran={f"{p}\t{f}": sorted(number[n] for n in who if n in number) for (p, f), who in ran.items()})
     to.write_text(json.dumps(data))
     unit = set().union(*(l for p, l in part_lines.items() if p.startswith("unit/")), set())
-    cov.OUT = str(ROOT / "zig-out/coverage")
+    cov.OUT, cov.ONLY_THE_WINDOW_RIG = str(ROOT / "zig-out/coverage"), ""
     os.makedirs(cov.OUT, exist_ok=True)
     cov.report(src, unit, {p: l for p, l in part_lines.items() if not p.startswith("unit/")}, exist, seconds)
 
