@@ -1475,3 +1475,24 @@ a readiness poll), then walks the tree with a pure-Zig D-Bus client (`src/mux/db
 libdbus, musl-clean — SASL EXTERNAL wants the uid as DECIMAL hex-encoded byte-by-byte). Wire:
 `app_a11y`/`app_a11y_tree` frames. `SKETERM_NO_A11Y=1` disables. Distinct from `src/a11y/` which
 is TUI-grid a11y for sketerm's own panes.
+
+## smoke-mcp: short timers, and waits that prove something
+
+612 s of parts became about 300 (December 2026) without a check less: nearly all of it had been
+settle times and pauses. What keeps it that way:
+
+- **A held page or command, never a slow one.** The rig's HTTP servers park a request until the
+  stage answers it (`Parked`), a shell command waits for a file (`Gate`), the fake Claude Code for
+  its markers (`FC_TOLD`, `FC_ENDED`). Two calls overlap when both are seen waiting, one waits
+  when nothing came while its page was held: no wall clock decides.
+- **Product timers a rig would sit out come from the environment**, through `util/env.zig`'s
+  `millis`; a unit test asserts each shipped value: `SKETERM_MCP_AGENT_CONFIRM_MS` (10 s),
+  `SKETERM_MCP_AGENT_RECONNECT_MS` (caps the backoff, 60 s), `SKETERM_MCP_HOST_STATS_TTL_MS`
+  (15 s), `SKETERM_UI_RELAY_CALL_MS` (40 s), `SKETERM_MCP_GUI_SPAWN_WAIT_MS` (15 s).
+- **An adapter's pauses are data**: `quickClaude` writes the shipped `claude.json` with shorter
+  ones into the part's config folder and fails when the shipped values change. AGENTOC runs the
+  shipped adapter as it is.
+- `SKETERM_SMOKE_CALLS=1` prints every tool call with when it began and how long it took: look
+  there first when a part gets slow.
+- WEBFPS, HANGUP, WEBPERF, WEBREFUSED and WEBSTREAM measure time or processor use: a machine that
+  is too busy can fail them.

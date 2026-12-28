@@ -111,6 +111,7 @@ put new detail there rather than here.
 - Side questions (`agent_ask`)
 - Agent brief templates
 - AT-SPI accessibility (`app_a11y_tree`)
+- smoke-mcp: short timers, and waits that prove something
 
 `zig build smoke-e2e` uses this to drive a real GUI instance end-to-end. For manual testing:
 `SKETERM_APP_ID=dev.sker.sketerm.test ./zig-out/bin/sketerm --no-save &`, then
