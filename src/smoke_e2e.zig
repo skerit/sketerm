@@ -9758,7 +9758,7 @@ fn waitOcrCountIn(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32,
     const deadline = clock.nowMs() + patience.wait(timeout_ms);
     while (true) {
         var n: [1]usize = undefined;
-        if (!ocrCountsIn(allocator, app, win_id, region, &.{needle}, 2, &n)) return false;
+        if (!ocrCountsIn(allocator, app, win_id, region, &.{needle}, 2, 0, &n)) return false;
         if (n[0] >= min and n[0] <= max) return true;
         if (clock.nowMs() >= deadline) return false;
         pumpRenameFor(app, 25);
@@ -9774,11 +9774,12 @@ fn ocrCountScaled(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32,
 /// `ocrCountScaled` for several texts in one picture, read once.
 /// @return false when there is no OCR.
 fn ocrCounts(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, needles: []const []const u8, max_scale: u32, out: []usize) bool {
-    return ocrCountsIn(allocator, app, win_id, null, needles, max_scale, out);
+    return ocrCountsIn(allocator, app, win_id, null, needles, max_scale, 0, out);
 }
 
-/// `ocrCounts` in a part of the window.
-fn ocrCountsIn(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, region: ?appdrive.App.Region, needles: []const []const u8, max_scale: u32, out: []usize) bool {
+/// `ocrCounts` in a part of the window. Up to four readings; none more once
+/// each text was seen `enough` times (0 = all of them, the best one counts).
+fn ocrCountsIn(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, region: ?appdrive.App.Region, needles: []const []const u8, max_scale: u32, enough: usize, out: []usize) bool {
     const ocr = @import("util/ocr.zig");
     if (!ocr.available()) return false;
     @memset(out, 0);
@@ -9799,6 +9800,7 @@ fn ocrCountsIn(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, re
         for ([_]i32{ 6, 11 }) |psm| {
             const res = ocr.recognize(arena.allocator(), px, shot.w * scale, shot.h * scale, .{ .psm = psm }) catch continue;
             for (needles, out) |needle, *n| n.* = @max(n.*, std.mem.count(u8, res.text, needle));
+            if (enough > 0 and std.mem.min(usize, out) >= enough) return true;
         }
     }
     return true;
@@ -10932,12 +10934,13 @@ fn filesTransfersStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []c
         // The popover grows when the two stat replies fill its detail
         // rows ("modified ..." under each side), which moves the
         // buttons: aim only once both are in and the frame is still.
-        _ = waitOcrCountIn(allocator, app, pop, null, "modified", 2, std.math.maxInt(usize), 8_000);
-        _ = app.waitVisualSettle(pop, 120, 8_000, 0.1, null);
-        var about: [2]usize = .{ 0, 0 };
-        _ = ocrCounts(allocator, app, pop, &.{ "SKIPME", "PAYLOAD" }, 2, &about);
-        const about_skip = about[0] > 0;
-        const about_pay = about[1] > 0;
+        const filled_by = clock.nowMs() + patience.wait(8_000);
+        var filled: [1]usize = undefined;
+        while (ocrCountsIn(allocator, app, pop, null, &.{"modified"}, 2, 2, &filled) and filled[0] < 2 and clock.nowMs() < filled_by) pumpRenameFor(app, 25);
+        // It names one of the two, so the first name that is read is the one.
+        var about: [1]usize = .{0};
+        const about_pay = ocrCountsIn(allocator, app, pop, null, &.{"PAYLOAD"}, 1, 1, &about) and about[0] > 0;
+        const about_skip = !about_pay and ocrCountsIn(allocator, app, pop, null, &.{"SKIPME"}, 2, 1, &about) and about[0] > 0;
         if (!about_skip and !about_pay) {
             pumpRenameFor(app, 50);
             continue;
@@ -11003,7 +11006,7 @@ fn filesTransfersStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []c
     // nothing left active or queued once the skipped member has settled.
     var center: [2]usize = .{ 0, 0 };
     const settle_deadline = clock.nowMs() + 20_000;
-    while (ocrCounts(allocator, app, child.win, &.{ "0 queued", "Copy 2" }, 2, &center)) : (pumpRenameFor(app, 50))
+    while (ocrCountsIn(allocator, app, child.win, null, &.{ "0 queued", "Copy 2" }, 2, 1, &center)) : (pumpRenameFor(app, 50))
         if (@min(center[0], center[1]) > 0 or clock.nowMs() >= settle_deadline) break;
     if (@min(center[0], center[1]) == 0) {
         // Expand the batch card so the failure shot names its members.
@@ -11028,7 +11031,7 @@ fn filesTransfersStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []c
     while (true) {
         pumpRenameFor(app, 50);
         var left: [1]usize = undefined;
-        if (!ocrCountsIn(allocator, app, child.win, heading_row, &.{"Transfers"}, 2, &left) or left[0] == 0) break;
+        if (!ocrCountsIn(allocator, app, child.win, heading_row, &.{"Transfers"}, 2, 0, &left) or left[0] == 0) break;
         if (clock.nowMs() < center_gone_by) continue;
         viewerShot(allocator, app, child.win, "files-tx-close");
         return "files transfers: the close button did not close the Transfer Center";
