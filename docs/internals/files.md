@@ -23,8 +23,10 @@ restart of the daemon. It does not go by a rename or by moving names either.
 - **Names that got lost**: exFAT tells only the first who syncs that it could not write a folder,
   and that may be another program. The names still open then, but a listing does not have them. So
   on a disk without a journal every folder of the copy is listed once after the last sync
-  (`CrossCopy.listed`), before anything is deleted. Not on a network mount: there the listing of
-  the folder that a single file goes to can take longer than the cut.
+  (`CrossCopy.listed`), before anything is deleted. A name that is missing twice counts if
+  it still opens. One that does not was renamed or deleted by somebody: its source stays, and the
+  rest moves. Not on a network mount: there the listing of the folder that a single file goes to
+  can take longer than the cut.
 - **Retry** finishes the copying by the same rules as for any other cut, also for names that are
   taken: a merge replaces files of the names it has. Then the job fails, each time it is tried,
   with words that say so, how many files had been moved before that, and that the disk has to be
@@ -47,8 +49,12 @@ Still open:
 - The daemon is killed between the refused write and its own sync: no record has it. If another
   program heard of the error in between and has the copy mapped, or it was a folder on exFAT or
   FAT, Retry takes the copy for good.
-- exFAT behind a network mount can lose names without a word, as above.
+- exFAT behind a network mount can lose names without a word, as above, and so it can on a computer
+  whose sketerm is 0.2.6 or older: that does not say what kind of disk it has.
 - The disk with sketerm's own records is full, so that the record cannot say it: the daemon knows
   it for as long as it runs. After a restart that job is an ordinary cut.
 - Of more than 1024 jobs that ended and were seen the oldest records are dropped, those with a
   refused write last. A Retry after that is a new cut.
+- More than 1024 refused cuts in one paste that merges: the first ones lose their mark like that.
+- A lost name with letters outside ASCII is missed when its folder has another such name.
+- A target that is a mount point itself is not listed.

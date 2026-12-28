@@ -2507,56 +2507,60 @@ const CrossCopy = struct {
         if (self.diskOf(.dst, parentOf(dst_root)).kind != .bare or (!tree and self.isLeft(manifest.items.items.len))) return true;
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
-        var names = Names{ .arena = arena.allocator() };
-        var buf: [4096]u8 = undefined;
-        if (!self.addNames(&names, parentOf(dst_root), "..")) return false;
-        var there = names.has("..", std.fs.path.basename(dst_root));
-        if (there and tree and !self.addNames(&names, dst_root, "")) return false;
-        // Sorted, so a folder comes before what is in it.
+        const a = arena.allocator();
+        if (!self.lists(a, parentOf(dst_root), &.{std.fs.path.basename(dst_root)})) return false;
+        if (!tree) return true;
+        var folders: std.StringArrayHashMapUnmanaged(std.ArrayList([]const u8)) = .empty;
         for (manifest.items.items, 0..) |*item, at| {
-            if (!there or !tree) break;
-            there = self.isLeft(at) or names.has(std.fs.path.dirname(item.rel) orelse "", std.fs.path.basename(item.rel));
-            if (there and item.kind == .dir and !self.addNames(&names, treePath(&buf, dst_root, item.rel) orelse return false, item.rel)) return false;
+            if (self.isLeft(at)) continue;
+            const folder = folders.getOrPutValue(a, std.fs.path.dirname(item.rel) orelse "", .empty) catch return false;
+            folder.value_ptr.append(a, std.fs.path.basename(item.rel)) catch return false;
         }
-        if (!there) self.refuse();
-        return there;
-    }
-
-    fn addNames(self: *CrossCopy, names: *Names, folder: []const u8, rel: []const u8) bool {
-        var listing = self.listSide(.dst, folder) orelse return false;
-        defer listing.deinit();
-        for (listing.entries) |e| names.add(rel, e.name) catch return false;
-        // Then nobody can tell which are missing.
-        if (listing.truncated or listing.skipped_names > 0) names.add(rel, "") catch return false;
+        var buf: [4096]u8 = undefined;
+        for (folders.keys(), folders.values()) |folder, names| {
+            if (!self.lists(a, placeOf(&buf, dst_root, folder) orelse return false, names.items)) return false;
+        }
         return true;
     }
 
-    /// The names in some folders as a disk without rights has them: with no case, and no dots at the end. What it makes
-    /// of other letters than ASCII is its own matter, so of names that have them a folder has one or none.
-    const Names = struct {
-        arena: std.mem.Allocator,
-        all: std.StringHashMapUnmanaged(void) = .empty,
-
-        fn key(buf: []u8, folder: []const u8, name: []const u8) []const u8 {
-            const plain = for (name) |byte| {
-                if (byte >= 0x80) break "?";
-            } else std.mem.trimEnd(u8, name, ". ");
-            const whole = std.fmt.bufPrint(buf, "{s}/{s}", .{ folder, plain }) catch return "";
-            _ = std.ascii.lowerString(whole[folder.len..], whole[folder.len..]);
-            return whole;
+    /// Whether `folder` lists what of `names` can be opened there. What cannot was renamed or deleted by somebody, and
+    /// its source stays when it comes to that.
+    fn lists(self: *CrossCopy, a: std.mem.Allocator, folder: []const u8, names: []const []const u8) bool {
+        var missing: fsserve.NameSet = .empty;
+        var loose: [1024]u8 = undefined;
+        for (names) |name| missing.put(a, a.dupe(u8, fsserve.looseName(&loose, name)) catch return false, {}) catch return false;
+        // Twice, as a listing may miss a name that goes to another file just then.
+        for (0..2) |_| {
+            while (true) {
+                self.strike(folder, &missing) catch |err| {
+                    // Gone like a name, or nobody may look: what is in it is asked for one by one.
+                    if (err == fsdrive.Error.FsOpFailed) switch (std.meta.stringToEnum(std.posix.E, self.dst.lastErr()) orelse .IO) {
+                        .NOENT, .NOTDIR, .ACCES => return true,
+                        else => {},
+                    };
+                    if (!self.recoverOrFail(.dst, "list", folder, err)) return false;
+                    continue;
+                };
+                break;
+            }
+            var buf: [4096]u8 = undefined;
+            for (names) |name| {
+                if (!missing.contains(fsserve.looseName(&loose, name))) continue;
+                if (self.present(.dst, treePath(&buf, folder, name) orelse return false) orelse false) break;
+            } else return !self.retryable_transport;
         }
+        self.refuse();
+        return false;
+    }
 
-        fn add(self: *Names, folder: []const u8, name: []const u8) !void {
-            var buf: [8192]u8 = undefined;
-            const found = try self.all.getOrPut(self.arena, key(&buf, folder, name));
-            if (!found.found_existing) found.key_ptr.* = try self.arena.dupe(u8, found.key_ptr.*);
-        }
-
-        fn has(self: *const Names, folder: []const u8, name: []const u8) bool {
-            var buf: [8192]u8 = undefined;
-            return self.all.contains(key(&buf, folder, name)) or self.all.contains(key(&buf, folder, ""));
-        }
-    };
+    /// Take from `missing` what `folder` lists; all, if there is more than a listing can hold.
+    fn strike(self: *CrossCopy, folder: []const u8, missing: *fsserve.NameSet) fsdrive.Error!void {
+        var loose: [1024]u8 = undefined;
+        var found = try self.dst.listRaw(folder);
+        defer found.deinit();
+        for (found.entries) |e| _ = missing.remove(fsserve.looseName(&loose, e.name));
+        if (found.truncated or found.skipped_names > 0) missing.clearRetainingCapacity();
+    }
 
     fn syncNew(self: *CrossCopy, folder: []const u8) bool {
         var buf: [4096]u8 = undefined;
@@ -3901,13 +3905,4 @@ test "digest cache survives our own rename but drops foreign changes" {
         .ctime_ns = 11,
     });
     try t.expectEqual(null, seen.get(key));
-}
-
-test "a name is looked for as a disk that has no case has it" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var names = CrossCopy.Names{ .arena = arena.allocator() };
-    for ([_][2][]const u8{ .{ "", "README" }, .{ "", "end" }, .{ "Sub", "x" }, .{ "Sub", "e\u{301}t\u{e9}" }, .{ "big", "" } }) |n| try names.add(n[0], n[1]);
-    for ([_][2][]const u8{ .{ "", "readme" }, .{ "", "End.." }, .{ "Sub", "X" }, .{ "Sub", "\u{c9}T\u{c9}" }, .{ "big", "any" } }) |n| try std.testing.expect(names.has(n[0], n[1]));
-    for ([_][2][]const u8{ .{ "", "x" }, .{ "", "\u{e9}" }, .{ "Sub", "readme" }, .{ "sub", "x" } }) |n| try std.testing.expect(!names.has(n[0], n[1]));
 }

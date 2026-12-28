@@ -28,8 +28,8 @@ const prelude =
     \\}
     \\# held VARIABLE JOB...: run a job up to where the variable holds it, or to its end; `rm hold` lets it go on.
     \\held() {
-    \\  : > hold; : > said; at=$1; shift
-    \\  (export "$at=$PWD/hold"; job "$@") > said &
+    \\  : > hold; : > said
+    \\  (export "$1=$PWD/hold"; shift; job "$@") > said &
     \\  n=0; until [ -s hold ] || [ -s said ] || [ $n = 2000 ]; do n=$((n+1)); sleep .01; done
     \\}
     \\many() { mkdir -p $1; for i in $(seq 24); do echo $1$i > $1/$i; done; }
@@ -612,7 +612,8 @@ test "a cut from which the names were lost, and nobody said so, deletes nothing"
         \\lost() { echo unlist > bad; rm hold; wait; words < said; rm bad; whole; rm -rf jobs; k=$((k+1)); }
         \\for how in '"dst_host":"ssh:box"' '"dst_host":""'; do
         \\  mkdir late/$k; echo unlist > bad; late_cut; lost
-        \\  at=PRE_INSTALL; how="$how,\"no_replace\":true"; late_cut; lost; at=PRE_SYNC
+        \\  at=PRE_INSTALL; how="$how,\"no_replace\":true"; late_cut; lost
+        \\  at=QUARANTINE; late_cut; echo unread > bad; rm hold; wait; words < said; rm bad; whole; rm -rf jobs; k=$((k+1)); at=PRE_SYNC
         \\done
         \\
     ,
@@ -624,6 +625,39 @@ test "a cut from which the names were lost, and nobody said so, deletes nothing"
         \\p
         \\kept
         \\p
+        \\kept
+        \\p
+        \\kept
+        \\p
+        \\
+    );
+}
+
+test "a cut leaves the source of a copy that somebody renamed or deleted, and moves the rest" {
+    try expect(as_exfat ++ other_box ++ late_disk ++
+        \\at=QUARANTINE; for how in '"dst_host":"ssh:box"' '"dst_host":""'; do
+        \\  for what in 'rm late/$k/3' 'mv late/$k/3 late/$k/his' 'mv late/$k/sub late/$k/his' 'echo once > bad'; do
+        \\    many s/p/sub; late_cut; eval "$what"; rm -f hold; wait; words < said; ls s s/p s/p/sub 2>/dev/null | xargs; rm -rf s bad jobs; k=$((k+1))
+        \\  done
+        \\done
+        \\
+    ,
+        \\done, but 3 was not moved: it or its copy was changed meanwhile
+        \\s: p s/p: 3
+        \\done, but 3 was not moved: it or its copy was changed meanwhile
+        \\s: p s/p: 3
+        \\done, but 9 was not moved: it or its copy was changed meanwhile, and 23 more like it
+        \\s: p s/p: sub s/p/sub: 1 10 11 12 13 14 15 16 17 18 19 2 20 21 22 23 24 3 4 5 6 7 8 9
+        \\done
+        \\s:
+        \\done, but 3 was not moved: it or its copy was changed meanwhile
+        \\s: p s/p: 3
+        \\done, but 3 was not moved: it or its copy was changed meanwhile
+        \\s: p s/p: 3
+        \\done, but 9 was not moved: it or its copy was changed meanwhile, and 23 more like it
+        \\s: p s/p: sub s/p/sub: 1 10 11 12 13 14 15 16 17 18 19 2 20 21 22 23 24 3 4 5 6 7 8 9
+        \\done
+        \\s:
         \\
     );
 }

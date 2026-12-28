@@ -566,6 +566,16 @@ pub const Names = struct {
 /// A file name may hold any byte. `utf8` leaves out the names that are no
 /// text, for a reader that shows them; `any` is for one that copies.
 pub const NameRule = enum { utf8, any };
+/// Names by their `looseName`.
+pub const NameSet = std.StringHashMapUnmanaged(void);
+
+/// `name` as a disk without rights tells it from others: with no case, and no dots at the end. What it makes of other
+/// letters than ASCII is its own matter, so all names that have them are one.
+pub fn looseName(buf: *[1024]u8, name: []const u8) []const u8 {
+    for (name) |byte| if (byte >= 0x80) return "?";
+    const plain = std.mem.trimEnd(u8, name, ". ");
+    return if (plain.len > buf.len) plain else std.ascii.lowerString(buf, plain);
+}
 
 /// Just the entry NAMES of a directory, sorted case-insensitively —
 /// the cheap first phase of an incremental listing: one readdir pass,
@@ -1520,6 +1530,14 @@ test "a name that is not UTF-8 is counted where it is left out, and there for a 
     _ = c.chmod(try pathz.pathZ(&z, dir), 0o400);
     defer _ = c.chmod(pathz.pathZ(&z, dir) catch unreachable, 0o700);
     try std.testing.expectError(error.Incomplete, listWhole(arena, dir));
+}
+
+test "a name is looked for as a disk that has no case has it" {
+    var bufs: [2][1024]u8 = undefined;
+    for ([_][2][]const u8{ .{ "readme", "README" }, .{ "End..", "end" }, .{ "\u{c9}T\u{c9}", "e\u{301}t\u{e9}" } }) |n|
+        try std.testing.expectEqualStrings(looseName(&bufs[0], n[0]), looseName(&bufs[1], n[1]));
+    for ([_][2][]const u8{ .{ "readme2", "README" }, .{ "en", "end" }, .{ "ete", "\u{e9}t\u{e9}" } }) |n|
+        try std.testing.expect(!std.mem.eql(u8, looseName(&bufs[0], n[0]), looseName(&bufs[1], n[1])));
 }
 
 test "listDir: entry cap sets truncated" {

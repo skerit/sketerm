@@ -6,6 +6,8 @@
 #   hide    whoever reads the file sees what was refused, as with a server that has it in its own memory. `stat -f`
 #           shows as free inodes how many files the disk does not have like that.
 #   unlist  whoever opens or asks for a name made since then finds it, but no listing of its folder shows it
+#   once    the next listing of each folder does not show the name 3
+#   unread  no folder in it can be opened to list it
 #   wait    whoever reads a file of more than one page waits until this is over, and argv[2].waits is there
 #   names   only the sync of a folder is refused, with `sync` only that of a file
 # It refuses some names, as FAT or a folder that may not be changed does: see `unwanted`.
@@ -28,7 +30,7 @@ class Node:
     def __init__(self, mode, target=b""):
         self.mode, self.data, self.below, self.links = mode, bytearray(target), {}, 1
         self.times = [0, 0, 0, 0]  # atime, its ns, mtime, its ns
-        self.lost, self.unlisted = False, set()
+        self.lost, self.unlisted, self.skipped = False, set(), False
         nodes.append(self)
         self.ino = len(nodes) - 1
 
@@ -151,11 +153,19 @@ def read(n, b):
     return bytes(n.data[at : at + size])
 
 
+def open_folder(n, b):
+    if how() == "unread" and n is not nodes[1]:
+        raise OSError(errno.EIO, "")
+    return bytes(16)
+
+
 def listing(n, b):
     _, at, size = struct.unpack_from("<QQI", b)
     out = b""
+    once = at == 0 and how() == "once" and not n.skipped
+    n.skipped = n.skipped or once
     for i, (name, c) in enumerate(list(n.below.items())[at:], at + 1):
-        if name in n.unlisted:
+        if name in n.unlisted or once and name == b"3":
             continue
         one = struct.pack("<QQII", c.ino, i, len(name), stat.S_IFMT(c.mode) >> 12) + name
         one = one.ljust((len(one) + 7) & ~7, b"\0")
@@ -191,7 +201,7 @@ answers = {
     20: sync,
     25: lambda n, b: b"",
     26: lambda n, b: struct.pack("<IIIIHHIIHHIIHH", 7, 31, 1 << 17, late | 1 << 5 | 1, 16, 12, 1 << 17, 1, 0, 0, 0, 0, 0, 0) + bytes(20),
-    27: lambda n, b: bytes(16),
+    27: open_folder,
     28: listing,
     29: lambda n, b: b"",
     30: sync,
