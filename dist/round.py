@@ -243,6 +243,28 @@ class Groups:
         return group
 
 
+def groups_of(part):
+    """The part's group, and those of its daemons that moved out of it: the daemon that serves a user (here a
+    pretended one) asks systemd for a unit of its own (src/mux/ownunit.zig). The marker in the environment says whose it is."""
+    if part.group:
+        yield part.group
+        yield from moved(part.group.parent, f"={part.name}:{os.getpid()}")
+
+
+def moved(top, mark):
+    for group in top.parent.glob("sketerm-mux-*.scope"):
+        with contextlib.suppress(OSError):
+            if any(carries(pid, mark) for pid in (group / "cgroup.procs").read_text().split()):
+                yield group
+
+
+def carries(pid, mark):
+    """Whether a process was started below a part; the mark `:PID` alone stands for every part of that runner."""
+    with contextlib.suppress(OSError):
+        return any(v.startswith(b"SKETERM_ROUND_PART=") and v.endswith(mark.encode()) for v in open(f"/proc/{pid}/environ", "rb").read().split(b"\0"))
+    return False
+
+
 def cpu_seconds(group):
     return int(re.search(r"usage_usec (\d+)", (group / "cpu.stat").read_text())[1]) / 1e6
 
@@ -250,6 +272,12 @@ def cpu_seconds(group):
 def megabytes(group):
     stat = (group / "memory.stat").read_text()
     return sum(int(re.search(rf"^{k} (\d+)", stat, re.M)[1]) for k in ("anon", "shmem")) >> 20
+
+
+def named_by(pid):
+    """What a process was started with: whether that measures coverage (or cannot be read), and the folders in /tmp it names."""
+    env, args = (open(f"/proc/{pid}/{of}", errors="replace").read() for of in ("environ", "cmdline"))
+    return "COVERAGE_PART=" in env or not args, set(re.findall(r"(/tmp/(?:sk|w[a-z]-)[^/\0:=]+)/", env + args))
 
 
 def look_into(part, heir):
@@ -261,26 +289,21 @@ def look_into(part, heir):
                 part.seen.add((pid, name))
                 heir.tell(f"pid {pid}")
                 part.programs.add(name)
-                env, args = (open(f"/proc/{pid}/{of}", errors="replace").read() for of in ("environ", "cmdline"))
-                for folder in set(re.findall(r"(/tmp/(?:sk|w[a-z]-)[^/\0:=]+)/", env + args)) - part.folders:
+                marked, folders = named_by(pid)
+                for folder in folders - part.folders:
                     part.folders.add(folder)
                     if os.path.basename(folder) not in part.tmp_before:
                         heir.tell(f"folder {folder}")
-                if name in ("sketerm", "sketerm-mux", "sketerm-mcp") and args and "COVERAGE_PART=" not in env:
+                if name in ("sketerm", "sketerm-mux", "sketerm-mcp") and not marked:
                     part.hidden = True
 
 
 def left_behind(part):
     """The processes a finished part left: {pid: what it is}."""
     if part.group:
-        pids = (part.group / "cgroup.procs").read_text().split()
+        pids = [pid for group in groups_of(part) for pid in (group / "cgroup.procs").read_text().split()]
     else:
-        mark = f"SKETERM_ROUND_PART={part.name}:{os.getpid()}".encode()
-        pids = []
-        for p in glob.glob("/proc/[0-9]*/environ"):
-            with contextlib.suppress(OSError):
-                if mark in open(p, "rb").read().split(b"\0"):
-                    pids.append(p.split("/")[2])
+        pids = [pid for pid in os.listdir("/proc") if pid.isdigit() and carries(pid, f"={part.name}:{os.getpid()}")]
     names = {}
     for pid in pids:
         with contextlib.suppress(OSError):
@@ -294,10 +317,10 @@ def end(part):
     if part.process.poll() is None:
         with contextlib.suppress(OSError):
             os.killpg(part.process.pid, signal.SIGKILL)
-    if part.group:
+    for group in groups_of(part):
         with contextlib.suppress(OSError):
-            (part.group / "cgroup.kill").write_text("1")
-    else:
+            (group / "cgroup.kill").write_text("1")
+    if not part.group:
         for pid in left_behind(part):
             with contextlib.suppress(OSError):
                 os.kill(pid, signal.SIGKILL)
@@ -702,6 +725,7 @@ class Heir:
 
     def __init__(self, top):
         read, self.pipe = os.pipe()
+        runner = os.getpid()
         before = set(os.listdir("/tmp"))
         if os.fork():
             os.close(read)
@@ -713,13 +737,18 @@ class Heir:
         with open(read) as lines:
             heard = lines.read().split("\n")
         if "bye" not in heard:
-            for group in top.iterdir() if top else ():
-                if group.is_dir() and group.name != "round":
-                    with contextlib.suppress(OSError):
-                        (group / "cgroup.kill").write_text("1")
-            time.sleep(0.5)
             pids = {int(l[4:]) for l in heard if l.startswith("pid ")}
-            for path in {l[7:] for l in heard if l.startswith("folder ")} | named_after(pids):
+            folders = {l[7:] for l in heard if l.startswith("folder ")}
+            for _ in range(2):  # a daemon may be moving out of its group right now
+                for group in [g for g in top.iterdir() if g.is_dir() and g.name != "round"] + list(moved(top, f":{runner}")) if top else ():
+                    with contextlib.suppress(OSError):
+                        for pid in (group / "cgroup.procs").read_text().split():
+                            pids.add(int(pid))
+                            with contextlib.suppress(OSError):
+                                folders |= named_by(pid)[1]
+                        (group / "cgroup.kill").write_text("1")
+                time.sleep(0.5)
+            for path in folders | named_after(pids):
                 if os.path.basename(path) not in before and os.path.lexists(path) and os.lstat(path).st_uid == os.getuid():
                     remove(path)
         os._exit(0)
