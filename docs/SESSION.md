@@ -25017,3 +25017,19 @@ is `zig fmt`-clean under 0.16.
 - Freed memory keeps its content, so none of that showed in a rig. `gpa.destroy` fills these structs
   with nonsense in the dev build, and `smoke-files` lets glibc and GTK do the same.
 - A tab whose folder was deleted is taken again once the folder is back.
+
+## 2026-12-28: the whole round of tests takes minutes, not an hour
+
+- The round before a landing was 38 `zig build` steps one after the other: 60 minutes at night and
+  84 by day, mostly compiling the same code into 25 rig programs and waiting for timers with one
+  or four parts at a time. `python3 dist/round.py` (`zig build round`) builds everything once, in
+  one graph, and runs some 190 parts side by side from one queue, on 12 threads behind the user's
+  programs, with limits on memory, windows and browser helpers. It fails above ten minutes.
+- The rigs are three programs in the round, told apart by the name of their link
+  (`src/smoke/many.zig`). Each part has a cgroup of its own, so what it used is known, what it
+  leaves running is ended, and `sweep` removes its folders, never through a mount.
+- `--changed` runs what a change can touch, by a map of which part runs which function that
+  `--map` makes with the coverage library in every program (`dist/round_map.py`).
+- Zig 0.16 now looks at every program and rig for compile errors and writes none of them.
+- Found on the way: the coverage library put its traps into OLD daemons of the same name (the skew
+  gate's), and smoke-fs read a git record from a loop's copy of it.
