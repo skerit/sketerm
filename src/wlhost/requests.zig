@@ -760,6 +760,7 @@ pub fn request(self: *Compositor, hdr: wire.Header, body: []const u8) Error!void
             const source = (try it.next()).?.object;
             const origin = (try it.next()).?.object;
             if (self.drag.active or !self.surfaces.contains(origin)) return;
+            if (self.lenient) self.drag_begun = true;
             // No held button = nothing to release; refuse inert.
             if (self.pressed_button == 0) {
                 if (source != 0) {

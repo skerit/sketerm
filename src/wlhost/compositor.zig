@@ -854,6 +854,9 @@ pub const Compositor = struct {
     /// it. It answers on one of those invisible objects, so `drag` never
     /// learns; null until it answers.
     drop_answer: ?bool = null,
+    /// Replica only: the client began a drag. `drag` never learns that
+    /// either, since no button is held here.
+    drag_begun: bool = false,
     /// The app's current clipboard / primary selection source (0 =
     /// none, or the host owns it). Replaced or overridden by the host
     /// (offerSelection/offerPrimary), the old source is `cancelled`.
@@ -5184,6 +5187,23 @@ test "a replica learns whether a drag is accepted from the answer on an offer it
     comp.drop_answer = null;
     try sendOp(&comp, offer, 0, .{"text/plain;charset=utf-8"});
     try t.expectEqual(@as(?bool, null), comp.drop_answer);
+}
+
+test "a replica, which holds no button, notes that the client began a drag" {
+    var tv = TestView{};
+    var comp = try Compositor.init(t.allocator, tv.view());
+    defer comp.deinit();
+    comp.lenient = true;
+    try getRegistry(&comp);
+    try bindGlobal(&comp, 3, "wl_seat", 8, 3);
+    try bindGlobal(&comp, 1, "wl_compositor", 4, 4);
+    try bindGlobal(&comp, 6, "wl_data_device_manager", 3, 5);
+    try send(&comp, 4, "create_surface", .{6});
+    try send(&comp, 5, "create_data_source", .{7});
+    try send(&comp, 5, "get_data_device", .{ 8, 3 });
+    try t.expect(!comp.drag_begun);
+    try send(&comp, 8, "start_drag", .{ 7, 6, 0, 99 });
+    try t.expect(comp.drag_begun and !comp.drag.active);
 }
 
 test "text-input v3: enable/commit gates IM, commit_string + done" {

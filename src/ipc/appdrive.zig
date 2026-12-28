@@ -2439,6 +2439,7 @@ pub const App = struct {
         wlpipe.appendSeatEnter(&units, a, hit.sid, hit.x, hit.y) catch return Error.OutOfMemory;
         wlpipe.appendSeatMotion(&units, a, hit.x, hit.y) catch return Error.OutOfMemory;
         wlpipe.appendSeatButton(&units, a, evdevButton(button), true) catch return Error.OutOfMemory;
+        if (self.chans.get(chan)) |ch| ch.comp.drag_begun = false;
         try self.sendIntents(chan, units.items);
         // Real time between the steps, not just a pump. A toolkit
         // DRAG-AND-DROP (as opposed to a pointer-grab drag like a
@@ -2488,7 +2489,7 @@ pub const App = struct {
             const drag_deadline = nowMs() + 4_000;
             while (nowMs() < drag_deadline and !self.exited) {
                 const ch = self.chans.get(chan) orelse break;
-                if (ch.comp.drag.active) break;
+                if (ch.comp.drag_begun) break;
                 _ = self.pumpOnce(20);
             }
             const dst_id = dst_win orelse {
@@ -2557,14 +2558,14 @@ pub const App = struct {
         // iteration because pumping can FREE it (a pruned resync, a
         // closed channel), not merely move the list.
         const release_deadline = nowMs() + 2_000;
-        while (nowMs() < release_deadline and !self.exited) {
+        while (!expect_dnd and nowMs() < release_deadline and !self.exited) {
             const w = self.winById(dst_win orelse win_id) orelse break;
             if (w.frames > frames_before_jiggle) break;
             _ = self.pumpOnce(20);
         }
         if (expect_dnd) {
             // The client's own answer to the offer, so this is ground
-            // truth, not a heuristic. The timeout is the fallback for a
+            // truth, not a heuristic, and says more than a frame would. The timeout is the fallback for a
             // drop point no target accepts — the release still goes
             // out, as a real hand's would.
             const dnd_deadline = nowMs() + 8_000;
