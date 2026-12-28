@@ -92,6 +92,12 @@ pub fn leaveUserHomes(comptime rig: []const u8, sock_path: []const u8) void {
         }
         _ = c.setenv(name, mine.ptr, 1);
     }
+    // Without this folder the first fish reads every manual page of the machine, for ten seconds of processor time.
+    var made: [4096]u8 = undefined;
+    const cache = std.mem.span(@as([*:0]const u8, @ptrCast(c.getenv("XDG_CACHE_HOME").?)));
+    if (std.fmt.bufPrint(&made, "{s}/fish/generated_completions", .{cache})) |at| {
+        @import("../util/pathz.zig").makeDirs(at, 0o700) catch {};
+    } else |_| {}
     @import("shadercache.zig").share();
 }
 

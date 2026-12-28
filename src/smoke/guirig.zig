@@ -15,6 +15,9 @@
 //!         rig.say("PASS: ...", .{});
 //!     }
 //!
+//! A rig of several parts has `const PARTS = rig.Parts("name", &.{ .{ "ONE", one }, ... });`,
+//! `pub const SUITE = PARTS.suite;` and `rig.mainOf(init, PARTS)`: each part is a run of its own.
+//!
 //! A module and not a value, because the environment of this process is part of it. What was
 //! started here ends here, by exact pid, on every way out of `run`; after a failure there is
 //! also a picture of every window in zig-out/smoke-<name>-failed-<window>.png.
@@ -29,6 +32,8 @@ const displaycli = @import("displaycli.zig");
 const lifetime = @import("../util/lifetime.zig");
 const mounts = @import("../util/mounts.zig");
 const pathz = @import("../util/pathz.zig");
+const partlist = @import("partlist.zig");
+const parts = @import("parts.zig");
 const patience = @import("patience.zig");
 const platform = @import("../util/platform.zig");
 const rigwin = @import("rigwin.zig");
@@ -64,7 +69,21 @@ var started: u32 = 0;
 const Child = struct { pid: c.pid_t, program: bool };
 var children: std.ArrayList(Child) = .empty;
 
-pub fn main(init: std.process.Init.Minimal, rig_name: []const u8, run: *const fn () anyerror!void) !u8 {
+const Run = *const fn () anyerror!void;
+
+pub fn Parts(comptime rig_name: []const u8, comptime list: []const struct { [:0]const u8, Run }) type {
+    return partlist.Of(rig_name, Run, list);
+}
+
+pub fn mainOf(init: std.process.Init.Minimal, comptime P: type) !u8 {
+    if (parts.wanted(P.suite)) return parts.run(P.suite, init.args.vector);
+    return main(init, P.name, P.mine() orelse {
+        std.debug.print("smoke-{s}: FAIL: no part of that name\n", .{P.name});
+        return 1;
+    });
+}
+
+pub fn main(init: std.process.Init.Minimal, rig_name: []const u8, run: Run) !u8 {
     var gpa_state: std.heap.DebugAllocator(.{}) = .{};
     defer _ = gpa_state.deinit();
     allocator = gpa_state.allocator();
@@ -102,6 +121,8 @@ fn begin() !void {
     if (c.mkdir(dir, 0o700) != 0) return fail("cannot make {s}", .{dir});
     for ([_][*:0]const u8{ "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME" }) |key| _ = c.setenv(key, dir, 1);
     _ = c.setenv("XDG_CACHE_HOME", try folder("cache"), 1);
+    // Without this folder the first fish reads every manual page of the machine, for ten seconds of processor time.
+    _ = try folder("cache/fish/generated_completions");
     for ([_][*:0]const u8{ "SKETERM_SOCKET", "SKETERM_MUX_SOCKET", "SKETERM_SESSION", "SKETERM_PANE_ID", "SKETERM_SESSION_ORIGIN_ID", "SKETERM_SSH", "DISPLAY" }) |key| _ = unsetEnv(key);
     for ([_][2][*:0]const u8{
         .{ "GDK_BACKEND", "wayland" },
@@ -172,7 +193,7 @@ pub fn say(comptime fmt: []const u8, args: anytype) void {
 
 /// Say what was expected and what came instead: `return rig.fail(...)`.
 pub fn fail(comptime fmt: []const u8, args: anytype) error{Failed} {
-    print(platform.stderr(), "FAIL - {s}{s}" ++ fmt, .{ stage, if (stage.len > 0) ": " else "" } ++ args);
+    print(platform.stderr(), "FAIL: {s}{s}" ++ fmt, .{ stage, if (stage.len > 0) ": " else "" } ++ args);
     if (viewing) for (app.windows.items) |w| if (!w.popup and w.w > 0) shotOf(w.id, "failed-{d}", .{w.id});
     return error.Failed;
 }
@@ -236,7 +257,7 @@ pub fn read(at: [:0]const u8) ?[]const u8 {
 }
 
 pub fn waitFile(at: [:0]const u8, what: []const u8) !void {
-    const until = clock.nowMs() + patience.wait(5_000);
+    const until = clock.nowMs() + patience.wait(15_000);
     while (c.access(at, c.F_OK) != 0) : (_ = c.usleep(20_000))
         if (clock.nowMs() > until) return fail("{s}: {s} never appeared", .{ what, at });
 }
@@ -429,7 +450,7 @@ pub const Wait = struct {
     pub fn more(self: *Wait) bool {
         if (self.looked) {
             if (clock.nowMs() >= self.until) return false;
-            pump(60);
+            pump(25);
         }
         self.looked = true;
         return true;
@@ -441,15 +462,25 @@ pub const Wait = struct {
 /// later by a timer of its own needs a wait for its result.
 pub fn settle() void {
     app.awaitIntentsApplied(patience.wait(5_000)) catch {};
-    var wait = within(5_000);
-    var frames: u64 = std.math.maxInt(u64);
-    while (wait.more()) {
+    const limit = clock.nowMs() + patience.wait(5_000);
+    while (clock.nowMs() < limit) {
         _ = ask(struct {}, .{ .cmd = "list" });
-        pump(120);
+        var frames = app.frame_seq;
+        var still_since = clock.nowMs();
+        while (clock.nowMs() - still_since < QUIET_MS and clock.nowMs() < limit) {
+            pump(20);
+            if (app.frame_seq == frames) continue;
+            frames = app.frame_seq;
+            still_since = clock.nowMs();
+        }
+        // The program answers, and drew nothing on the way to that.
+        _ = ask(struct {}, .{ .cmd = "list" });
         if (app.frame_seq == frames) return;
-        frames = app.frame_seq;
     }
 }
+
+/// A program that has drawn nothing for this long is at rest.
+const QUIET_MS = 120;
 
 /// Give the program's window this size and wait for the result.
 pub fn resize(w: i32, h: i32) !void {

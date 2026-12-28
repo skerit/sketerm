@@ -78,6 +78,7 @@ comptime {
     _ = @import("smoke/bindir.zig");
     _ = @import("smoke/headful_audit.zig");
     _ = @import("smoke/leftovers.zig");
+    _ = @import("smoke/partlist.zig");
     _ = @import("util/jsonnum.zig");
     _ = @import("util/numtext.zig");
     _ = @import("util/jsonstr.zig");
