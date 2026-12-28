@@ -617,7 +617,7 @@ fn buildCefArgv(argv: []const [*:0]const u8, features: [2][:0]u8, proxy: []const
         c._exit(2);
     } else .auto;
     const choice = blk: {
-        const g = gpuWanted();
+        const g = ozone.gpuWanted();
         var inputs = ozone.Inputs{
             .explicit = explicit,
             .env_override = override,
@@ -728,15 +728,6 @@ fn roomIn(dir: [*:0]const u8) ?cefargs.Room {
     var st: c.struct_statvfs = undefined;
     if (c.statvfs(dir, &st) != 0) return null;
     return .{ .total = @as(u64, st.f_blocks) *| st.f_frsize, .free = @as(u64, st.f_bavail) *| st.f_frsize };
-}
-
-/// `SKETERM_WEB_GPU=0` (or `off`/`no`) forces the software path. The
-/// escape hatch for a driver quirk no fallback caught, and what the GUI
-/// sets when the user turns GPU frames off.
-fn gpuWanted() bool {
-    const v = c.getenv("SKETERM_WEB_GPU") orelse return true;
-    const s = std.mem.span(v);
-    return !(std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "no"));
 }
 
 /// Whether a Wayland compositor is actually reachable — a connect(),

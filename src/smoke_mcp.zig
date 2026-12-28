@@ -4207,10 +4207,7 @@ fn streamWebglPixels(px: []const u8, w: u32, h: u32, scale: u32, comptime what: 
 /// host, read off the helper's own decision (`web/ozone.zig`).
 fn webglExpectation(policy: @import("web/ozone.zig").WebglPolicy) @import("web/ozone.zig").Webgl {
     const ozone = @import("web/ozone.zig");
-    const gpu_wanted = if (c.getenv("SKETERM_WEB_GPU")) |v| blk: {
-        const s = std.mem.span(v);
-        break :blk !(std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "no"));
-    } else true;
+    const gpu_wanted = ozone.gpuWanted();
     return ozone.choose(.{ .env_override = "headless", .gpu_wanted = gpu_wanted, .cpu_frames = true, .webgl_policy = policy, .render_node = gpu_wanted and ozone.renderNodePresent() }).webgl.?;
 }
 

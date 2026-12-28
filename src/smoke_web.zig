@@ -13218,7 +13218,10 @@ fn runGpuStages(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) voi
             if (run.paints == 0) fail("stage 24 gpu: no GPU here and the software fallback painted nothing");
             if (gc.fb == null) fail("stage 24 gpu: the software fallback announced no memfd buffer");
             if (gc.fb.?.w != 960 or gc.fb.?.h != 720) fail("stage 24 gpu: the fallback buffer is not physical");
-            pass("stage 24 gpu frames (no GPU available: automatic software fallback, memfd frames)");
+            if (!@import("web/ozone.zig").gpuWanted())
+                say("smoke-web: SKIP stage 24 gpu frames (SKETERM_WEB_GPU refuses the GPU; only the software fallback was looked at)")
+            else
+                pass("stage 24 gpu frames (no GPU available: automatic software fallback, memfd frames)");
         }
         gc.stop("stage 24 gpu");
     }

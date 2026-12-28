@@ -144,6 +144,14 @@ pub fn choose(in: Inputs) Choice {
     return out;
 }
 
+/// `SKETERM_WEB_GPU=0` (or `off`/`no`) forces the software path. The
+/// escape hatch for a driver quirk no fallback caught, and what the GUI
+/// sets when the user turns GPU frames off. Shared with the smoke rigs.
+pub fn gpuWanted() bool {
+    const s = std.mem.span(std.c.getenv("SKETERM_WEB_GPU") orelse return true);
+    return !(std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "no"));
+}
+
 /// Whether any DRM render node can be opened: the host has a GPU this
 /// process may use. Without one the GPU process starts and dies, which
 /// costs a second of startup and lands in software anyway. The one probe
