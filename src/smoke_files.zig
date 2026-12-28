@@ -35,8 +35,11 @@ const pathz = @import("util/pathz.zig");
 const rig = @import("smoke/guirig.zig");
 const FilesPane = @import("smoke/filespane.zig").FilesPane;
 
+const PARTS = rig.Parts("files", &.{ .{ "PANES", panes }, .{ "LOGIN", login }, .{ "TABS", folderAndWindowTabs }, .{ "PATHS", paths } });
+pub const SUITE = PARTS.suite;
+
 pub fn main(init: std.process.Init.Minimal) !u8 {
-    return rig.main(init, "files", run);
+    return rig.mainOf(init, PARTS);
 }
 
 // ── what the window says ──────────────────────────────────────────
@@ -334,6 +337,12 @@ fn call(at: [:0]const u8, args: []const [*:0]const u8) !void {
     return rig.fail("sketerm files {s} did not hand on its command", .{args[0]});
 }
 
+/// Go to the first of `of` folder tabs. What a command does next comes by another way than the keys, and may be faster.
+fn firstOf(of: usize) !void {
+    try press("alt+1");
+    try reaches(folder, "Alt+1", .{ .folders = of, .folder_row = true });
+}
+
 /// Close folder tabs until one is left.
 fn oneFolder() !void {
     while ((listing(Folders, folder) orelse return rig.fail("no folder to close", .{})).folders > 1) {
@@ -347,7 +356,6 @@ fn oneFolder() !void {
 /// A path without a slash in front is one of the folder the command was typed in, also when another program opens it.
 fn relativePaths() !void {
     const top = rig.path("given", .{});
-    for ([_][]const u8{ "one", "two", "three", "Notes:", "box:/deep" }) |name| _ = try rig.folder(try std.fmt.allocPrint(rig.arena, "given/{s}", .{name}));
     // How the program was started.
     try shows(folder, "\".\" at the start", rig.path("files", .{}), 0, 1);
 
@@ -372,6 +380,7 @@ fn relativePaths() !void {
     try lists("a folder there", 3);
     // The second key goes to a row of the tab that it closes.
     for (0..2) |_| try press("ctrl+w");
+    try reaches(folder, "two closed", .{ .folders = 5, .folder = 4, .folder_row = true });
 
     try call(top, &.{"nosuch"});
     try shows(folder, "a name that is not there", rig.path("given/nosuch", .{}), 5, 6);
@@ -400,11 +409,11 @@ fn relativePaths() !void {
     try saysInstead("a new folder", "Empty folder");
     if (c.rmdir(deleted) != 0) return rig.fail("cannot delete {s}", .{deleted});
     try saysInstead("the same once it is deleted", "This folder could not be opened");
-    try press("alt+1");
+    try firstOf(2);
     try call(top, &.{"deleted"});
     try shows(folder, "asked for while it is not there", deleted, 1, 2);
     try saysInstead("asked for while it is not there", "This folder could not be opened");
-    try press("alt+1");
+    try firstOf(2);
     _ = try rig.folder("given/deleted");
     try call(top, &.{"deleted"});
     try shows(folder, "asked for once it is there again", deleted, 1, 2);
@@ -564,14 +573,14 @@ fn rowClicked() !void {
 fn goesOn(what: []const u8, first: u32) !void {
     folder = first;
     var wait = rig.within(10_000);
-    var panes: usize = 0;
+    var left: usize = 0;
     while (wait.more()) {
         var status: c_int = 0;
         if (rig.isOver(rig.pid, &status)) return rig.fail("{s}: the program ended with it, status {x}", .{ what, @as(c_uint, @bitCast(status)) });
-        panes = 0;
-        for ((rig.ask(struct { tabs: []const rig.Tab = &.{} }, .{ .cmd = "list" }) orelse continue).tabs) |tab| panes += tab.panes.len;
-        if (panes == 1) break;
-    } else return rig.fail("{s}: {d} panes are left, not one", .{ what, panes });
+        left = 0;
+        for ((rig.ask(struct { tabs: []const rig.Tab = &.{} }, .{ .cmd = "list" }) orelse continue).tabs) |tab| left += tab.panes.len;
+        if (left == 1) break;
+    } else return rig.fail("{s}: {d} panes are left, not one", .{ what, left });
     // What went left something behind for later, which has its turn as well.
     rig.settle();
     try takesKeys("the pane beside it closed");
@@ -736,8 +745,10 @@ fn startThere() !void {
     try rig.start(.{ .args = &.{ "files", "." }, .socket = "files-" });
 }
 
-fn run() !void {
+/// The file manager in the folder `files`, with folders for the command line beside that.
+fn begin() !void {
     for ([_][]const u8{ "files/alpha.txt", "files/beta.txt", "files/gamma.txt" }) |name| _ = try rig.file(name, "");
+    for ([_][]const u8{ "one", "two", "three", "Notes:", "box:/deep" }) |name| _ = try rig.folder(try std.fmt.allocPrint(rig.arena, "given/{s}", .{name}));
     // The trash is in there, and the user's own is not this rig's.
     _ = c.setenv("XDG_DATA_HOME", try rig.folder("data"), 1);
     try refusingComputer();
@@ -746,21 +757,35 @@ fn run() !void {
     _ = c.setenv("GLIBC_TUNABLES", "glibc.malloc.perturb=165", 1);
     _ = c.setenv("G_DEBUG", "fatal-criticals", 1);
     try rig.open("1600x1000");
-    defer std.debug.print("{s}", .{complaints()});
     try startThere();
     folder = (try rig.tabsReach(1))[0].panes[0].id;
+}
 
+fn paths() !void {
+    defer std.debug.print("{s}", .{complaints()});
+    try begin();
     rig.stage = "relative paths";
     try relativePaths();
     rig.stage = "several folders";
     try severalFolders();
     rig.stage = "an empty trash";
     try emptyTrash();
+    rig.say("PASS: a path is one of the folder it was typed in, and the trash may be empty", .{});
+}
 
-    rig.stage = "folder tabs";
-    try folderTabs();
+fn login() !void {
+    defer std.debug.print("{s}", .{complaints()});
+    try begin();
     rig.stage = "a computer that refuses the login";
     try refusedLogin();
+    rig.say("PASS: a computer that refuses the login is dialled when the user asks for it", .{});
+}
+
+fn folderAndWindowTabs() !void {
+    defer std.debug.print("{s}", .{complaints()});
+    try begin();
+    rig.stage = "folder tabs";
+    try folderTabs();
     rig.stage = "a terminal beside";
     try terminalBeside();
     rig.stage = "the palette";
@@ -769,9 +794,15 @@ fn run() !void {
     try panelBehind();
     rig.stage = "a panel in front of the folder";
     try panelInFront();
-    rig.stage = "a pane that closes";
-    try panesClose();
     rig.stage = "two windows";
     try firstWindowCloses();
     rig.say("PASS: a tab is a folder, and every window closes on its own", .{});
+}
+
+fn panes() !void {
+    defer std.debug.print("{s}", .{complaints()});
+    try begin();
+    rig.stage = "a pane that closes";
+    try panesClose();
+    rig.say("PASS: a pane closes with its folder tabs, and the program goes on", .{});
 }
