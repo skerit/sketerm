@@ -29,8 +29,11 @@ const muxrig = @import("smoke/muxrig.zig");
 const platform = @import("util/platform.zig");
 const smokecli = @import("smoke/displaycli.zig");
 
+const PARTS = rig.Parts("machines", &.{ .{ "RESTART", restartAndCrash }, .{ "NEXT", nextProgram }, .{ "OPEN", openThere } });
+pub const SUITE = PARTS.suite;
+
 pub fn main(init: std.process.Init.Minimal) !u8 {
-    return rig.main(init, "machines", run);
+    return rig.mainOf(init, PARTS);
 }
 
 /// A pretend computer: a runtime directory of its own with a daemon in it.
@@ -323,6 +326,7 @@ const BUTTON = .{ .x = 77, .y = 111 };
 fn nextStart() !void {
     const window = try openWindow();
     try reaches("second computer", "attic", "notes", wants.there);
+    if (attic.daemon.len > 0) try reaches("second computer", "attic", BLOG, wants.blog);
     try rig.app.pressKey(window, "Escape");
     try closes(window, "Escape");
     try rig.action("new_tab");
@@ -440,7 +444,8 @@ const BLOG_SESSION = "s77-1";
 const BLOG = "Weekly blog";
 const ALIAS = "letters";
 
-fn run() !void {
+/// The two computers, the program on this one, and in it a session of the first.
+fn begin() !void {
     const home = @import("util/env.zig").nonEmpty("HOME") orelse "";
     const old = try std.fmt.allocPrintSentinel(rig.arena, "{s}/.cache/sketerm/skew/{s}/sketerm-mux", .{ home, OLD }, 0);
     if (c.access(old, c.X_OK) == 0) attic.daemon = old else rig.say("no daemon of 0.2.6 here (`zig build test-skew` builds one): what an older one leaves out is not tried", .{});
@@ -457,17 +462,31 @@ fn run() !void {
 
     rig.stage = "a session elsewhere";
     try opensByName();
+}
+
+fn openThere() !void {
+    try begin();
     if (attic.daemon.len > 0) {
         rig.stage = "a session elsewhere, by its subject";
         try opensBySubject();
     }
+    rig.say("PASS: the sessions of other computers open by name, and by what an assistant works on", .{});
+}
+
+fn restartAndCrash() !void {
+    try begin();
     rig.stage = "after a restart";
     try startsAgain();
     rig.stage = "after a crash";
     try crashes();
+    rig.say("PASS: a session comes back after a restart and after a crash", .{});
+}
+
+fn nextProgram() !void {
+    try begin();
     rig.stage = "the next start";
     try nextStart();
     rig.stage = "the command line";
     try listAll();
-    rig.say("PASS: every computer's sessions open, come back after a restart, and are remembered", .{});
+    rig.say("PASS: every computer's sessions are remembered", .{});
 }
