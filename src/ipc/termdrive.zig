@@ -651,6 +651,10 @@ pub const TokenResult = union(enum) {
     token: CommandToken,
 };
 
+/// How long a shell may take from the end of a term_exec's command to its
+/// next prompt before what is open counts as a command of its own.
+const EXEC_ZONE_MS: i64 = 3_000;
+
 var name_counter: u32 = 0;
 
 /// What `Term.spawnWith` sets beyond argv and size; the defaults are
@@ -734,6 +738,10 @@ pub const Term = struct {
     /// What the tracked command-mode command is (`trackCommand`).
     pending_command_busy: Busy = .{},
     pending_exec: ?ExecPending = null,
+    /// A term_exec's end marker came and nothing was typed since. The marker
+    /// is printed by the command itself, so its zone closes a moment later,
+    /// at the shell's next prompt.
+    exec_ended: bool = false,
     /// A plain `ssh -tt` session: the session's own child is ssh, so its
     /// foreground group says nothing about the remote command and no
     /// signal but the terminal's own interrupt characters reaches it.
@@ -1335,6 +1343,7 @@ pub const Term = struct {
     /// Raw bytes to the shell's PTY.
     pub fn sendText(self: *Term, text: []const u8) Error!void {
         if (self.exited) return Error.NotConnected;
+        self.exec_ended = false;
         self.conn.sendFrame(.input, text) catch return Error.NotConnected;
     }
 
@@ -1344,6 +1353,7 @@ pub const Term = struct {
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(self.allocator);
         keys.encode(&out, self.allocator, chords, self.app_cursor) catch return Error.BadKey;
+        self.exec_ended = false;
         self.conn.sendFrame(.input, out.items) catch return Error.NotConnected;
     }
 
@@ -1418,9 +1428,8 @@ pub const Term = struct {
         // or its D would complete the new command-mode wait.
         _ = self.waitIdle(100, 500);
         if (self.exited) return Error.NotConnected;
+        if (self.foregroundRunning()) return .busy;
         const screen = self.screen orelse return Error.NotConnected;
-        if (screen.pending_output_start_id != 0 or screen.pending_output_awaits_nl)
-            return .busy;
         return .{ .token = commandTokenFor(screen) };
     }
 
@@ -1465,8 +1474,19 @@ pub const Term = struct {
     /// True when the mirrored screen shows an OSC 133 command zone
     /// still open — a foreground command (or a mark-less program like
     /// a REPL) is running. Only meaningful when integration is active.
+    /// The zone of a term_exec that ended is nobody's: its shell gets
+    /// `EXEC_ZONE_MS` to close it.
     pub fn foregroundRunning(self: *Term) bool {
         self.drain();
+        if (self.exec_ended) {
+            const until = nowMs() + EXEC_ZONE_MS;
+            while (self.zoneOpen() and !self.exited and nowMs() < until) _ = self.pumpOnce(20);
+            self.exec_ended = false;
+        }
+        return self.zoneOpen();
+    }
+
+    fn zoneOpen(self: *const Term) bool {
         const screen = self.screen orelse return false;
         return screen.pending_output_start_id != 0 or screen.pending_output_awaits_nl;
     }
@@ -1652,6 +1672,7 @@ pub const Term = struct {
                     .done => |d| {
                         defer self.allocator.free(t);
                         self.pending_exec = null;
+                        self.exec_ended = true;
                         const bounded = self.boundOutput(t, d, &pend);
                         defer if (bounded.owned) |o| self.allocator.free(o);
                         const out = self.allocator.dupe(u8, bounded.text) catch &[_]u8{};
