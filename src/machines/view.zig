@@ -227,15 +227,14 @@ fn machineOf(arena: std.mem.Allocator, a: *const Asked, known: ?*const memory.Ma
     const hostname = if (facts) |f| f.hostname else if (known) |k| (if (k.hostname.len > 0) k.hostname else a.called) else a.called;
     var m: Machine = .{
         .host = a.host,
-        // Nobody knows a computer by its number.
-        .label = if (hostname.len > 0 and isAddress(hostPart(a.host)) and std.mem.indexOf(u8, a.label, hostPart(a.host)) != null) hostname else a.label,
+        .label = hosts.nameOver(a.label, a.host, hostname),
         .hostname = hostname,
         .here = a.host.len == 0,
         .link = if (answered) .answers else if (a.failed) .silent else .asking,
         .facts = if (answered) facts else null,
         .seen_ms = if (known) |k| k.seen_ms else 0,
     };
-    const names: Names = .{ .label = m.label, .host = hostPart(a.host), .hostname = hostname };
+    const names: Names = .{ .label = m.label, .host = hosts.hostPart(a.host), .hostname = hostname };
     var rows: std.ArrayList(Row) = .empty;
     var apps: std.ArrayList(App) = .empty;
     const tells = if (a.listing) |w| w.machine != null else false;
@@ -430,18 +429,6 @@ fn soundName(info: pulse.AudioInfo) ?[]const u8 {
 
 /// What a computer is called, to leave it out of names on its own list.
 const Names = struct { label: []const u8, host: []const u8, hostname: []const u8 };
-
-/// "box" of "ssh:me@box".
-fn hostPart(spec: []const u8) []const u8 {
-    const bare = if (std.mem.indexOfScalar(u8, spec, ':')) |i| spec[i + 1 ..] else spec;
-    return if (std.mem.lastIndexOfScalar(u8, bare, '@')) |i| bare[i + 1 ..] else bare;
-}
-
-/// Whether `host` is a number, not a name: "10.0.0.5", "fe80::1".
-fn isAddress(host: []const u8) bool {
-    if (std.mem.indexOfScalar(u8, host, ':') != null) return true;
-    return host.len > 0 and std.mem.indexOfNone(u8, host, "0123456789.") == null;
-}
 
 const Known = struct {
     title: []const u8,
@@ -664,7 +651,7 @@ pub fn haystack(arena: std.mem.Allocator, m: *const Machine, r: *const Row, now_
         r.program,                     r.command,
         r.folder,                      r.cwd,
         r.session,                     m.label,
-        hostPart(m.host),              m.hostname,
+        hosts.hostPart(m.host),        m.hostname,
         stateText(&buf, r, now_ms),    r.playing,
         if (r.open) |o| o.tab else "", if (r.playing.len > 0) "playing" else "",
     });

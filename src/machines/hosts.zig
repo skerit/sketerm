@@ -25,6 +25,30 @@ pub fn same(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, sshroute.RemoteSpec.parse(a).host, sshroute.RemoteSpec.parse(b).host);
 }
 
+/// Whether a session at `spec` runs on another computer; null, "" and a
+/// socket of ours are this one.
+pub fn isAway(spec: ?[]const u8) bool {
+    const s = spec orelse return false;
+    return s.len > 0 and !std.mem.startsWith(u8, s, "sock:");
+}
+
+/// Whether two specs are of one computer, whichever of its daemons they
+/// reach ("box" and "route:box#mcp-1"); null is this computer.
+pub fn sameComputer(a: ?[]const u8, b: ?[]const u8) bool {
+    if (!isAway(a) or !isAway(b)) return isAway(a) == isAway(b);
+    var a_buf: [512]u8 = undefined;
+    var b_buf: [512]u8 = undefined;
+    return std.mem.eql(u8, placeLabel(null, &a_buf, a.?), placeLabel(null, &b_buf, b.?));
+}
+
+/// The plain spec of the computer a route with one stop ends at: "me@box"
+/// of "route:me@box#mcp-1". Any other spec is its own.
+pub fn direct(spec: []const u8) []const u8 {
+    const r = sshroute.RouteSpec.parse(spec) catch return spec;
+    // It points into `spec`, not into the parsed route.
+    return if (r.hops().len == 1) r.hops()[0] else spec;
+}
+
 /// Whether `spec` reaches the daemon a computer's user works with, and not
 /// the private one of an assistant's server there ("sock:…", "route:…#key").
 pub fn isComputer(spec: []const u8) bool {
@@ -54,6 +78,26 @@ pub fn placeLabel(cfg: ?*const Config, buf: []u8, spec: []const u8) []const u8 {
 fn hostName(cfg: ?*const Config, host: []const u8) []const u8 {
     const config = cfg orelse return host;
     return if (config.domainForHost(host)) |d| d.name else host;
+}
+
+/// What to call the computer at `spec`, which lists have as `label`: nobody
+/// knows one by its number, so that one goes by its own `hostname` ("" = not
+/// known).
+pub fn nameOver(label: []const u8, spec: []const u8, hostname: []const u8) []const u8 {
+    const host = hostPart(spec);
+    return if (hostname.len > 0 and isAddress(host) and std.mem.indexOf(u8, label, host) != null) hostname else label;
+}
+
+/// "box" of "ssh:me@box".
+pub fn hostPart(spec: []const u8) []const u8 {
+    const bare = if (std.mem.indexOfScalar(u8, spec, ':')) |i| spec[i + 1 ..] else spec;
+    return if (std.mem.lastIndexOfScalar(u8, bare, '@')) |i| bare[i + 1 ..] else bare;
+}
+
+/// Whether `host` is a number, not a name: "10.0.0.5", "fe80::1".
+fn isAddress(host: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, host, ':') != null) return true;
+    return host.len > 0 and std.mem.indexOfNone(u8, host, "0123456789.") == null;
 }
 
 /// Every computer to look at, this one first, in the arena. The config's
@@ -106,4 +150,33 @@ test "place labels name the machine, through its hops" {
     try t.expectEqualStrings("b via a", placeLabel(null, &buf, "route:a/b"));
     try t.expectEqualStrings("c via a/b", placeLabel(null, &buf, "route:tor:a/b/c#hub"));
     try t.expectEqualStrings("this machine", placeLabel(null, &buf, "sock:/x/mux.sock"));
+}
+
+test "a session is on another computer unless its daemon is one of ours" {
+    try t.expect(isAway("box"));
+    try t.expect(isAway("route:box#mcp-1"));
+    try t.expect(!isAway(null));
+    try t.expect(!isAway(""));
+    try t.expect(!isAway("sock:/run/x/mux.sock"));
+
+    try t.expect(sameComputer("ssh:me@box", "me@box"));
+    try t.expect(sameComputer("route:box#mcp-1", "udp:box"));
+    try t.expect(sameComputer(null, "sock:/run/x/mux.sock"));
+    try t.expect(!sameComputer("box", null));
+    try t.expect(!sameComputer("box", "attic"));
+    // The name of a stop is looked up on the one before it.
+    try t.expect(!sameComputer("route:a/b", "b"));
+}
+
+test "a computer dialled by its number goes by its own name, when that is known" {
+    try t.expectEqualStrings("attic", nameOver("me@10.0.0.5", "udp:me@10.0.0.5", "attic"));
+    try t.expectEqualStrings("attic", nameOver("fe80::1", "fe80::1", "attic"));
+    try t.expectEqualStrings("me@10.0.0.5", nameOver("me@10.0.0.5", "me@10.0.0.5", ""));
+    // Its person named it, or dials it by a name already.
+    try t.expectEqualStrings("lab", nameOver("lab", "me@10.0.0.5", "attic"));
+    try t.expectEqualStrings("box", nameOver("box", "box", "attic"));
+
+    try t.expectEqualStrings("me@10.0.0.5", direct("route:me@10.0.0.5#mcp-1"));
+    try t.expectEqualStrings("route:a/b", direct("route:a/b"));
+    try t.expectEqualStrings("udp:box", direct("udp:box"));
 }
