@@ -1041,8 +1041,9 @@ pub const WebFace = struct {
     pane: ?*Pane = null,
     /// The helper connection this face's view lives on: the process's
     /// local client, or a per-host remote client when the face's
-    /// container names a remote host. Fixed at attach (the container is
-    /// immutable) and always valid — clients are never freed.
+    /// container names a remote host. It changes when the page moves to
+    /// another route (`setRoute`, `containers.rehomeContainerFaces`), and is
+    /// valid from before the page is in a group — clients are never freed.
     cl: *Client = undefined,
     /// Helper-side view id, allocated once and kept across helper
     /// restarts (a fresh helper knows no ids at all).
@@ -1727,6 +1728,32 @@ pub const WebFace = struct {
             c.gtk_editable_set_editable(@ptrCast(self.entry), 0);
         c.gtk_widget_set_vexpand(self.root_box, 1);
         c.gtk_widget_set_hexpand(self.root_box, 1);
+        // The tab's route: its container's default, else `web_route`,
+        // realized by one helper instance per route. A route the client
+        // registry cannot mint (out of memory, an over-long host) falls
+        // back to the direct instance and SAYS so.
+        const spec = opts.route orelse routeForContainer(opts.container);
+        _ = self.storeRoute(spec);
+        self.route_explicit = opts.route != null;
+        const cl = opts.on_client orelse (clientForRoute(allocator, spec) orelse blk: {
+            // A route the user ASKED for must not quietly become
+            // direct: the address is dropped so the direct instance
+            // never sees it, and the blank tab says why.
+            if (opts.route != null) {
+                if (self.pending_url) |u| allocator.free(u);
+                self.pending_url = null;
+                _ = self.storeRoute(.{});
+                self.setStatus("This tab's route could not be started, so its address was not loaded. Pick a route from the toolbar's route button.", false);
+                break :blk &g_client;
+            }
+            _ = self.storeRoute(.{});
+            self.setStatus("This tab's route could not be started; browsing directly instead.", false);
+            break :blk &g_client;
+        });
+        // Before the group has the page: from then on it may come to the
+        // front, and is asked where it runs (`webgroup.Group.computerCb`).
+        self.cl = cl;
+
         grp.adopt(self, opts.place) catch {
             // The box never reached a parent, so its floating reference
             // is still the only one.
@@ -1757,29 +1784,6 @@ pub const WebFace = struct {
         if (opts.existing_view == 0 or opts.popup_owned)
             self.omni = omnibox.Omnibox.create(allocator, self, self.entry) catch null;
 
-        // The tab's route: its container's default, else `web_route`,
-        // realized by one helper instance per route. A route the client
-        // registry cannot mint (out of memory, an over-long host) falls
-        // back to the direct instance and SAYS so.
-        const spec = opts.route orelse routeForContainer(opts.container);
-        _ = self.storeRoute(spec);
-        self.route_explicit = opts.route != null;
-        const cl = opts.on_client orelse (clientForRoute(allocator, spec) orelse blk: {
-            // A route the user ASKED for must not quietly become
-            // direct: the address is dropped so the direct instance
-            // never sees it, and the blank tab says why.
-            if (opts.route != null) {
-                if (self.pending_url) |u| allocator.free(u);
-                self.pending_url = null;
-                _ = self.storeRoute(.{});
-                self.setStatus("This tab's route could not be started, so its address was not loaded. Pick a route from the toolbar's route button.", false);
-                break :blk &g_client;
-            }
-            _ = self.storeRoute(.{});
-            self.setStatus("This tab's route could not be started; browsing directly instead.", false);
-            break :blk &g_client;
-        });
-        self.cl = cl;
         cl.ensure(allocator);
         if (opts.existing_view != 0) {
             // The view already exists on the CURRENT connection: adopt
@@ -2994,6 +2998,7 @@ pub const WebFace = struct {
             }
         }
         self.cl = want;
+        self.applyPaneFaceTitle();
         self.asked_at = null; // A place in the old helper's stream.
         // Button callbacks resolve by view id. Rebind surviving rows to this view.
         if (!self.widgets_dead) for (self.downloads.items) |d| {

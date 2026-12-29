@@ -36,6 +36,19 @@ The menu at the end of a row can also watch a session without typing into it,
 show its folder in the file manager, or end it. The menu of a computer opens
 all its sessions at once.
 
+## In a terminal
+
+A pane whose session runs on another computer names it at the start of its title
+bar, before the title. Panes of this computer have no such label, so a label
+always means another computer. It shows the name of the `[domain.<name>]`, else
+the address you connected with; a computer reached by its number goes by its own
+name once that is known. The tooltip has the whole name and the address.
+
+The label has the two colours of the title bar (`title_active_fg`,
+`title_active_bg` and the inactive ones) the other way round. An editor, a file
+browser or a web page in front of the terminal takes it away while it shows
+something of another computer than the pane's. A typed `ssh` is not known here.
+
 ## After a restart
 
 Sessions on another computer survive a restart of yours: open the window and

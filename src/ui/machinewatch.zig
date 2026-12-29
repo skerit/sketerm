@@ -209,6 +209,27 @@ pub fn remembered(spec: []const u8) ?*const memory.Machine {
     return (watch orelse return null).mem.machine(spec);
 }
 
+/// What to call the computer at `spec` from what is known without asking
+/// anybody; null when it is this one. In `buf`, or good until the next turn
+/// of the main loop.
+pub fn placeName(cfg: *const Config, buf: []u8, spec: ?[]const u8) ?[]const u8 {
+    if (!hosts_mod.isAway(spec)) return null;
+    const at = hosts_mod.direct(spec.?);
+    const label = hosts_mod.placeLabel(cfg, buf, at);
+    const w = watch orelse return label;
+    const told = if (w.mem.machine(at)) |m| m.hostname else "";
+    const hostname = if (told.len > 0) told else if (w.hostFor(at)) |h| h.called else "";
+    return hosts_mod.nameOver(label, at, hostname);
+}
+
+/// A computer may have told its own name: the panes on it go by that when it
+/// was dialled by its number.
+fn nameComputers(w: *Watch) void {
+    const wins = Window.liveWindows(w.gpa, w.app) catch return;
+    defer w.gpa.free(wins);
+    for (wins) |win| for (win.panes.items) |pane| win.nameComputer(pane);
+}
+
 /// Everything there is to show, all of it in the arena.
 pub fn build(arena: std.mem.Allocator) error{OutOfMemory}![]const view.Machine {
     const w = watch orelse return &.{};
@@ -521,6 +542,7 @@ fn learnPeers(w: *Watch, news: ?Peers, now: i64) void {
     };
     if (w.peers) |*old| old.deinit();
     w.peers = peers;
+    nameComputers(w);
     if (w.viewer) |v| v.changed();
 }
 
@@ -570,6 +592,7 @@ fn answered(w: *Watch, h: *Host, listing: Listing, now: i64) void {
     h.called = if (w.peers) |*p| peers_mod.fill(&h.listing.?.value, p.value.peers) else "";
     const news = w.mem.learn(h.spec, &listing.value, clock.wallMs()) catch memory.News{};
     if (news.lost > 0 and news.restart == .computer) announce(w, h, news.lost);
+    nameComputers(w);
     if (w.viewer) |v| v.changed();
 }
 

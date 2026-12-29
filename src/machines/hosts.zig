@@ -88,6 +88,23 @@ pub fn nameOver(label: []const u8, spec: []const u8, hostname: []const u8) []con
     return if (hostname.len > 0 and isAddress(host) and std.mem.indexOf(u8, label, host) != null) hostname else label;
 }
 
+/// `name` without its middle when it is longer than `max` characters: what
+/// tells two long names apart is often the end. In `buf` then.
+pub fn shortName(buf: []u8, name: []const u8, max: usize) []const u8 {
+    const all = std.unicode.utf8CountCodepoints(name) catch return name;
+    if (all <= max) return name;
+    const start = afterChars(name, max / 2);
+    const end = afterChars(name, all - (max - max / 2 - 1));
+    return std.fmt.bufPrint(buf, "{s}\u{2026}{s}", .{ name[0..start], name[end..] }) catch name;
+}
+
+/// Where in valid UTF-8 its first `n` characters end.
+fn afterChars(text: []const u8, n: usize) usize {
+    var at: usize = 0;
+    for (0..n) |_| at += std.unicode.utf8ByteSequenceLength(text[at]) catch 1;
+    return at;
+}
+
 /// "box" of "ssh:me@box".
 pub fn hostPart(spec: []const u8) []const u8 {
     const bare = if (std.mem.indexOfScalar(u8, spec, ':')) |i| spec[i + 1 ..] else spec;
@@ -179,4 +196,12 @@ test "a computer dialled by its number goes by its own name, when that is known"
     try t.expectEqualStrings("me@10.0.0.5", direct("route:me@10.0.0.5#mcp-1"));
     try t.expectEqualStrings("route:a/b", direct("route:a/b"));
     try t.expectEqualStrings("udp:box", direct("udp:box"));
+}
+
+test "a long name loses its middle, and never half a character" {
+    var buf: [128]u8 = undefined;
+    try t.expectEqualStrings("buildserve\u{2026}nkfurt-01", shortName(&buf, "buildserver-frankfurt-01", 20));
+    try t.expectEqualStrings("exactly-twenty-chars", shortName(&buf, "exactly-twenty-chars", 20));
+    try t.expectEqualStrings("\u{e9}\u{e9}\u{2026}\u{e9}", shortName(&buf, "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}", 4));
+    try t.expectEqualStrings("\xff\xff\xff", shortName(&buf, "\xff\xff\xff", 2));
 }

@@ -163,6 +163,8 @@ pub const PaneInfo = struct {
     focused: bool,
     /// Pane is zoomed (fills its tab, siblings hidden).
     zoomed: bool = false,
+    /// The other computer the pane's title bar names; "" when it names none.
+    computer: []const u8 = "",
 };
 
 pub const TabInfo = struct {

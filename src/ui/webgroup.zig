@@ -181,6 +181,7 @@ pub const Group = struct {
         }
         pane.faces.web.zoom = zoomCb;
         pane.faces.web.search = searchCb;
+        pane.setFaceComputer(.web, computerCb);
         return self;
     }
 
@@ -543,6 +544,14 @@ pub const Group = struct {
         const self: *Group = @ptrCast(@alignCast(ctx));
         const face = self.active() orelse return;
         face.openFind();
+    }
+
+    /// `paneface.Slot.computer`: where the page runs, not where its traffic
+    /// leaves.
+    fn computerCb(ctx: *anyopaque) ?[]const u8 {
+        const self: *Group = @ptrCast(@alignCast(ctx));
+        const face = self.active() orelse return null;
+        return face.cl.hostSlice();
     }
 
     // ---- TabHost callbacks -------------------------------------------

@@ -50,6 +50,10 @@ pub const Slot = struct {
     zoom: ?*const fn (*anyopaque, delta: i32, reset: bool) void = null,
     /// Open the face's own search. Null when nothing in it searches.
     search: ?*const fn (*anyopaque) void = null,
+    /// The computer the shown content comes from, as it is dialled; null =
+    /// this one. Null when all a face ever shows is from this computer. Set
+    /// with `Pane.setFaceComputer`.
+    computer: ?*const fn (*anyopaque) ?[]const u8 = null,
 
     pub fn present(self: *const Slot) bool {
         return self.widget != null;
@@ -68,6 +72,12 @@ pub const Slot = struct {
         if (self.focus) |f| {
             if (self.ctx) |ctx| f(ctx);
         }
+    }
+
+    /// See `computer`.
+    pub fn shownComputer(self: *const Slot) ?[]const u8 {
+        const f = self.computer orelse return null;
+        return f(self.ctx orelse return null);
     }
 
     /// Whether the keyboard is somewhere in the face.

@@ -2858,7 +2858,7 @@ fn showDocumentOrigin(
             entry.pane = pane;
             register(allocator, entry) catch
                 return abortNew(entry, diag, ShowError.OutOfMemory, "panel: out of memory");
-            if (!pane.attachPanel(view.root_box, @ptrCast(entry), paneFacePrepare, paneFaceDestroy, paneFaceFocus)) {
+            if (!putOnPane(entry, pane)) {
                 unregister(entry);
                 return abortNew(entry, diag, ShowError.NoHost, "panel: pane host is no longer available");
             }
@@ -2881,7 +2881,7 @@ fn showDocumentOrigin(
             entry.pane = pane;
             register(allocator, entry) catch
                 return abortNew(entry, diag, ShowError.OutOfMemory, "panel: out of memory");
-            if (!pane.attachPanel(view.root_box, @ptrCast(entry), paneFacePrepare, paneFaceDestroy, paneFaceFocus)) {
+            if (!putOnPane(entry, pane)) {
                 unregister(entry);
                 return abortNew(entry, diag, ShowError.NoHost, "panel: tab pane host is no longer available");
             }
@@ -3474,6 +3474,21 @@ fn ownsPane(self: *Window, pane: *Pane) bool {
 // pane path (severFaces, close, tab sweep) drops the panel from the
 // registry before the view is freed.
 
+fn putOnPane(entry: *Entry, pane: *Pane) bool {
+    if (!pane.attachPanel(entry.view.root_box, @ptrCast(entry), paneFacePrepare, paneFaceDestroy, paneFaceFocus)) return false;
+    pane.setFaceComputer(.panel, paneFaceComputer);
+    return true;
+}
+
+/// `paneface.Slot.computer`: a relayed panel is the work of its pane's own
+/// session, any other came in over a socket of this computer.
+fn paneFaceComputer(ctx: *anyopaque) ?[]const u8 {
+    const entry = canary.live(Entry, ctx) orelse return null;
+    if (relayScope(entry.scope) == null) return null;
+    const pane = entry.pane orelse return null;
+    return if (pane.terminal.remote) |remote| remote.host else null;
+}
+
 fn paneFacePrepare(ctx: *anyopaque, widgets_dead: bool) void {
     const entry = canary.live(Entry, ctx) orelse return;
     entry.rehost_pane = null;
@@ -3491,13 +3506,7 @@ fn paneFaceDestroy(ctx: *anyopaque) void {
     if (entry.rehost_pane) |pane| {
         entry.rehost_pane = null;
         entry.pane = pane;
-        if (pane.attachPanel(
-            entry.view.root_box,
-            @ptrCast(entry),
-            paneFacePrepare,
-            paneFaceDestroy,
-            paneFaceFocus,
-        )) return;
+        if (putOnPane(entry, pane)) return;
         entry.pane = null;
         entry.view.prepareDestroy(false);
     }

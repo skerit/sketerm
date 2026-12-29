@@ -1001,6 +1001,7 @@ pub const EditorView = struct {
         pane.attachEditor(self.root_box, @ptrCast(self), prepareDestroyCb, destroyCb, focusCb);
         pane.faces.editor.zoom = zoomCb;
         pane.faces.editor.search = searchCb;
+        pane.setFaceComputer(.editor, computerCb);
         // The face is in the widget tree now, so ownerWindow() (and
         // therefore the config) resolves.
         self.syncConfig();
@@ -1831,6 +1832,13 @@ pub const EditorView = struct {
     /// `paneface.Slot.search`.
     fn searchCb(ctx: *anyopaque) void {
         editorfind.open(@ptrCast(@alignCast(ctx)), false);
+    }
+
+    /// `paneface.Slot.computer`: that of the document in front.
+    fn computerCb(ctx: *anyopaque) ?[]const u8 {
+        const self: *EditorView = @ptrCast(@alignCast(ctx));
+        const tab = self.active orelse return null;
+        return paths.parseSpec(tab.file.spec orelse return null).host;
     }
 
     /// `paneface.Slot.zoom`, in points.

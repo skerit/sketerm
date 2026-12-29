@@ -6,12 +6,12 @@ const windowOf = @import("facehost.zig").windowOf;
 const remote = @import("remotectl.zig");
 const classicmenu = @import("browser/classicmenu.zig");
 
-pub fn installDrag(label: *c.GtkWidget) void {
-    c.gtk_widget_set_cursor_from_name(label, "grab");
-    c.gtk_widget_set_tooltip_text(label, "Drag onto another pane to swap positions");
+/// Dragging `part` of a pane's title bar onto another pane swaps the two.
+pub fn installDrag(part: *c.GtkWidget) void {
+    c.gtk_widget_set_cursor_from_name(part, "grab");
     const gesture = c.gtk_gesture_drag_new();
     _ = c.g_signal_connect_data(gesture, "drag-end", @ptrCast(&onDragEnd), null, null, c.G_CONNECT_DEFAULT);
-    c.gtk_widget_add_controller(label, @ptrCast(gesture));
+    c.gtk_widget_add_controller(part, @ptrCast(gesture));
 }
 
 const Slot = struct {

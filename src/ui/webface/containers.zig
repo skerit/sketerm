@@ -811,6 +811,7 @@ pub fn rehomeContainerFaces(gpa: std.mem.Allocator) void {
         if (want == f.cl) continue;
         f.cl.unregister(f);
         f.cl = want;
+        f.applyPaneFaceTitle();
         want.ensure(gpa);
         want.register(f);
     }

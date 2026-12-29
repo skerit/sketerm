@@ -20,6 +20,7 @@ const DrainHandle = @import("../terminal.zig").DrainHandle;
 const mux_client = @import("../mux/client.zig");
 const logins = @import("../mux/logins.zig");
 const pathz = @import("../util/pathz.zig");
+const hosts = @import("../machines/hosts.zig");
 const input = @import("input.zig");
 const a11y = @import("../a11y/atspi.zig");
 const platform = @import("../util/platform.zig");
@@ -364,6 +365,9 @@ pub const Pane = struct {
         c.gtk_widget_set_tooltip_text(tb_menu, "Pane menu");
         _ = c.g_signal_connect_data(tb_menu, "clicked", @ptrCast(&onTitlebarMenuClicked), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
         c.gtk_box_append(@ptrCast(tb_box), tb_menu);
+        // Before the title, which can then never push it away.
+        const tb_host = panetitlebar.HostBadge.build();
+        c.gtk_box_append(@ptrCast(tb_box), tb_host.root);
         const tb_label_w = c.gtk_label_new("Terminal");
         c.gtk_widget_add_css_class(tb_label_w, "sketerm-titlebar-label");
         c.gtk_label_set_xalign(@ptrCast(@alignCast(tb_label_w)), 0.0);
@@ -482,7 +486,10 @@ pub const Pane = struct {
         // layout restore reparent the whole stack rather than just
         // the area.
         const wrap = c.gtk_box_new(c.GTK_ORIENTATION_VERTICAL, 0);
-        @import("panechrome.zig").installDrag(tb_label_w);
+        const installDrag = @import("panechrome.zig").installDrag;
+        installDrag(tb_label_w);
+        c.gtk_widget_set_tooltip_text(tb_label_w, "Drag onto another pane to swap positions");
+        installDrag(tb_host.root);
         c.gtk_widget_set_hexpand(wrap, 1);
         c.gtk_widget_set_vexpand(wrap, 1);
         c.gtk_box_append(@ptrCast(wrap), tb_box);
@@ -491,6 +498,7 @@ pub const Pane = struct {
         self.wrapper_box = wrap;
         self.offload_widget = offload;
         self.titlebar.box = tb_box;
+        self.titlebar.host = tb_host;
         self.titlebar.label = @ptrCast(@alignCast(tb_label_w));
         self.titlebar.apps_box = tb_apps;
         self.titlebar.chip = tb_chip;
@@ -982,6 +990,7 @@ pub const Pane = struct {
         } else {
             _ = c.gtk_widget_grab_focus(@ptrCast(self.surface.area));
         }
+        self.refreshComputer();
     }
 
     /// True when this pane has a browser face at all (visible or not).
@@ -1022,6 +1031,7 @@ pub const Pane = struct {
         self.clearFaceTitle();
         old.teardown(self.widgets_dead, self.wrapper_box, self.offload_widget);
         if (had_keyboard) self.focusFace();
+        self.refreshComputer();
     }
 
     /// Whether the pane's shell is one the user knows of. A file browser,
@@ -1111,6 +1121,7 @@ pub const Pane = struct {
             if (self.offload_widget) |ow| c.gtk_widget_set_visible(ow, 1);
             _ = c.gtk_widget_grab_focus(@ptrCast(self.surface.area));
         }
+        self.refreshComputer();
     }
 
     pub fn hasEditorFace(self: *Pane) bool {
@@ -1198,6 +1209,7 @@ pub const Pane = struct {
             if (self.offload_widget) |ow| c.gtk_widget_set_visible(ow, 1);
             _ = c.gtk_widget_grab_focus(@ptrCast(self.surface.area));
         }
+        self.refreshComputer();
     }
 
     /// Raise `kind`, the face something above it covered. `keyboard` gives
@@ -1288,6 +1300,7 @@ pub const Pane = struct {
             if (self.offload_widget) |ow| c.gtk_widget_set_visible(ow, 1);
             _ = c.gtk_widget_grab_focus(@ptrCast(self.surface.area));
         }
+        self.refreshComputer();
     }
 
     pub fn hasWebFace(self: *Pane) bool {
@@ -1516,6 +1529,8 @@ pub const Pane = struct {
     /// directory, editor document). Displayed only while such a face
     /// covers the terminal, and never over a user-locked title.
     pub fn setFaceTitle(self: *Pane, text: []const u8) void {
+        // Two computers can have a file of the same name.
+        self.refreshComputer();
         if (self.face_title) |old| {
             if (std.mem.eql(u8, old, text)) return;
             self.allocator.free(old);
@@ -1645,6 +1660,43 @@ pub const Pane = struct {
     /// a hidden baseline — the bar doubles as the activity strip.
     pub fn setTitlebarVisible(self: *Pane, visible: bool) void {
         self.titlebar.setConfigVisible(visible);
+    }
+
+    /// Name the computer the session runs on in the title bar, which then
+    /// always shows; null when it is this one.
+    pub fn setComputer(self: *Pane, name: ?[]const u8) void {
+        if (self.widgets_dead) return;
+        const badge = if (self.titlebar.host) |*b| b else return;
+        const spec = self.sessionHost();
+        self.titlebar.away = name != null and spec != null;
+        if (self.titlebar.away) {
+            var buf: [512]u8 = undefined;
+            badge.set(name.?, hosts.placeLabel(null, &buf, spec.?));
+        }
+        self.refreshComputer();
+        self.applyTitlebarVisibility();
+    }
+
+    /// Say how to learn which computer the content of the face `kind`
+    /// comes from (`paneface.Slot.computer`).
+    pub fn setFaceComputer(self: *Pane, kind: paneface.Kind, computer: *const fn (*anyopaque) ?[]const u8) void {
+        self.faces.slot(kind).computer = computer;
+        self.refreshComputer();
+    }
+
+    /// Take the computer's name off the bar while a face in front of the
+    /// terminal shows something of another one: a file or a page from here.
+    /// Runs at every switch of a face and whenever one has a new title.
+    fn refreshComputer(self: *Pane) void {
+        if (self.widgets_dead) return;
+        const badge = self.titlebar.host orelse return;
+        const covered = if (self.faces.raised()) |face| !hosts.sameComputer(face.shownComputer(), self.sessionHost()) else false;
+        c.gtk_widget_set_visible(badge.root, @intFromBool(self.titlebar.away and !covered));
+    }
+
+    /// The computer of the session, as it is dialled; null = this one.
+    fn sessionHost(self: *const Pane) ?[]const u8 {
+        return if (self.terminal.remote) |remote| remote.host else null;
     }
 
     fn applyTitlebarVisibility(self: *Pane) void {

@@ -943,6 +943,7 @@ pub const BrowserView = struct {
         pane.attachBrowser(self.root_box, @ptrCast(self), prepareDestroyCb, destroyCb, focusCb);
         pane.faces.browser.zoom = @import("views.zig").zoomCb;
         pane.faces.browser.search = @import("commands.zig").searchCb;
+        pane.setFaceComputer(.browser, computerCb);
         return self;
     }
 
@@ -1179,6 +1180,13 @@ pub const BrowserView = struct {
         // (the flip cleared whatever the previous face had put there).
         self.applyPaneFaceTitle();
         self.focusListing();
+    }
+
+    /// `paneface.Slot.computer`: that of the folder in front.
+    fn computerCb(ctx: *anyopaque) ?[]const u8 {
+        const self: *BrowserView = @ptrCast(@alignCast(ctx));
+        const tab = self.currentTab() orelse return null;
+        return tab.hc.host;
     }
 
     /// Re-focus the listing when a rebuild DESTROYED the focused widget

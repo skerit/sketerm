@@ -14952,6 +14952,59 @@ fn mcpPanelStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path: [:
     return null;
 }
 
+/// Wait until the title bar of `pane` names the computer `computer`
+/// ("" = none) and, with `title`, its program has set that.
+/// @return what is wrong, null when nothing is.
+fn expectComputer(allocator: std.mem.Allocator, gui_sock: [:0]const u8, pane: u32, computer: []const u8, title: ?[]const u8, when: []const u8) ?[]const u8 {
+    const PaneInfo = struct { id: u32 = 0, title: []const u8 = "", computer: []const u8 = "(not told)" };
+    const Listing = struct { tabs: []const struct { panes: []const PaneInfo = &.{} } = &.{} };
+    var seen_buf: [256]u8 = undefined;
+    var seen: []const u8 = "no such pane";
+    var waited: u32 = 0;
+    while (waited < patience.wait(10_000)) : (waited += 25) {
+        if (roundtrip(allocator, gui_sock, "{\"cmd\":\"list\"}\n")) |response| {
+            defer allocator.free(response);
+            if (std.json.parseFromSlice(Listing, allocator, response, .{ .ignore_unknown_fields = true })) |parsed| {
+                defer parsed.deinit();
+                for (parsed.value.tabs) |tab| for (tab.panes) |p| if (p.id == pane) {
+                    if (std.mem.eql(u8, p.computer, computer) and (title == null or std.mem.eql(u8, p.title, title.?))) return null;
+                    seen = std.fmt.bufPrint(&seen_buf, "\"{s}\" beside the title \"{s}\"", .{ p.computer, p.title }) catch "a long name";
+                };
+            } else |_| {}
+        }
+        _ = c.usleep(25_000);
+    }
+    return whyf("the title bar of a pane {s} names the computer {s}, not \"{s}\"", .{ when, seen, computer });
+}
+
+/// The bar of a pane on another computer names it, whatever title its program
+/// sets and beside a pane of this one, but not over a file of this computer.
+fn computerNameStage(allocator: std.mem.Allocator, gui_sock: [:0]const u8, remote: u32, rt: []const u8) ?[]const u8 {
+    if (expectComputer(allocator, gui_sock, remote, "localhost", "remote-own-title", "on another computer")) |why| return why;
+    const beside = wsSplit(allocator, gui_sock, remote) orelse return "splitting the remote pane added no pane";
+    if (expectComputer(allocator, gui_sock, beside, "", null, "on this computer")) |why| return why;
+    if (expectComputer(allocator, gui_sock, remote, "localhost", null, "beside a local one")) |why| return why;
+    if (!wsClosePane(allocator, gui_sock, beside)) return "the local pane beside the remote one did not close";
+
+    var file_buf: [512:0]u8 = undefined;
+    const file = std.fmt.bufPrintSentinel(&file_buf, "{s}/computer-name.txt", .{rt}, 0) catch return "computer name: file path";
+    if (!writeFile(file, "of this computer\n")) return "computer name: writing the local file failed";
+    defer _ = c.unlink(file.ptr);
+    var spec_buf: [540]u8 = undefined;
+    const there = std.fmt.bufPrint(&spec_buf, "localhost:{s}", .{file}) catch return "computer name: remote spec";
+    // Both documents have one name, so their title alone tells nothing.
+    if (!told(allocator, gui_sock, .{ .cmd = "editor-here", .pane = remote, .data = file })) return "opening a local file on the remote pane failed";
+    if (expectComputer(allocator, gui_sock, remote, "", null, "behind a file of this computer")) |why| return why;
+    if (!told(allocator, gui_sock, .{ .cmd = "editor-here", .pane = remote, .data = there })) return "opening a remote file on the remote pane failed";
+    if (expectComputer(allocator, gui_sock, remote, "localhost", null, "behind a file of its own computer")) |why| return why;
+    if (!wsAction(allocator, gui_sock, "toggle_editor_face", remote)) return "hiding the editor failed";
+    if (expectComputer(allocator, gui_sock, remote, "localhost", null, "whose editor was hidden")) |why| return why;
+    if (!told(allocator, gui_sock, .{ .cmd = "browser-here", .pane = remote, .data = rt })) return "opening a local folder on the remote pane failed";
+    if (expectComputer(allocator, gui_sock, remote, "", null, "behind a folder of this computer")) |why| return why;
+    if (!wsAction(allocator, gui_sock, "toggle_browser_face", remote)) return "hiding the file browser failed";
+    return expectComputer(allocator, gui_sock, remote, "localhost", null, "whose file browser was hidden");
+}
+
 /// Remote MCP origin -> remote daemon -> fake SSH GUI attachment -> native
 /// panel cache. The logical source resolves only under the remote daemon's
 /// cwd (REMOTE_PANEL_ASSET_DIR), so GTK cannot accidentally pass by opening it.
@@ -14969,7 +15022,7 @@ fn remotePanelAssetStage(allocator: std.mem.Allocator, app: *appdrive.App, gui_s
     defer owner.deinit();
     owner.sendJson(.spawn, .{
         .name = session,
-        .argv = [_][]const u8{ "sh", "-c", "printf 'REMOTE_ATTACH_READY\\n'; while :; do sleep 30; done" },
+        .argv = [_][]const u8{ "sh", "-c", "printf '\\033]2;remote-own-title\\007REMOTE_ATTACH_READY\\n'; while :; do sleep 30; done" },
         .rows = @as(u16, 24),
         .cols = @as(u16, 80),
     }) catch return "could not send the remote panel session spawn";
@@ -15020,6 +15073,7 @@ fn remotePanelAssetStage(allocator: std.mem.Allocator, app: *appdrive.App, gui_s
         return "the delayed remote attach opened elsewhere instead of replacing its addressed pane";
     if (!waitPaneText(allocator, gui_sock, origin_pane, "REMOTE_ATTACH_READY", 10_000))
         return "the replacement pane did not render the delayed remote session";
+    if (computerNameStage(allocator, gui_sock, origin_pane, rt)) |why| return why;
 
     _ = app.drainLive(2_000);
     var known: [24]u32 = undefined;

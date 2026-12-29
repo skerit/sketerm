@@ -1758,11 +1758,22 @@ pub const Window = struct {
         // location/URL bar already names the pane, so the strip under
         // the tab bar is pure redundancy there.
         pane.setTitlebarVisible(self.config.show_titlebar and !files_identity and !web_identity);
+        self.nameComputer(pane);
         // Inactive-pane dimming factors.
         pane.surface.inactive_darken = self.config.inactive_darken;
         pane.surface.inactive_desaturate = self.config.inactive_desaturate;
         pane.applyDim();
         return pane;
+    }
+
+    /// Have `pane` say which computer it is on, when that is another one.
+    /// Not in the file manager and the browser, whose panes show no title
+    /// bar (see `makePane`).
+    pub fn nameComputer(self: *Window, pane: *Pane) void {
+        const spec = if (pane.terminal.remote) |remote| remote.host else null;
+        var buf: [512]u8 = undefined;
+        const name = if (files_identity or web_identity) null else @import("machinewatch.zig").placeName(&self.config, &buf, spec);
+        pane.setComputer(name);
     }
 
     /// Spawn a shell with an optional starting cwd and named profile.

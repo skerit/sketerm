@@ -1948,6 +1948,7 @@ pub fn appendTabInfos(
                 .cols = scr.cols,
                 .focused = (p == focused),
                 .zoomed = (p == self.zoom.pane),
+                .computer = try arena.dupe(u8, p.titlebar.shownHost()),
             });
         }
         const title_c = c.adw_tab_page_get_title(page);

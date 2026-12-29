@@ -994,6 +994,8 @@ pub fn applyConfigChangeOpts(self: *Window, new_cfg: *const Config, opts: ApplyO
         // Per-pane titlebar visibility (never in the files or web
         // identities -- their faces' own bars already name the pane).
         p.setTitlebarVisible(self.config.show_titlebar and !Window.filesIdentity() and !Window.webIdentity());
+        // It may have been given another name, or none.
+        self.nameComputer(p);
         // Inactive-pane dimming.
         p.surface.inactive_darken = self.config.inactive_darken;
         p.surface.inactive_desaturate = self.config.inactive_desaturate;
@@ -1284,12 +1286,16 @@ pub fn refreshTitlebarCss(self: *Window) void {
         );
         self.titlebar_css = provider;
     }
-    const af = self.config.title_active_fg;
-    const ab = self.config.title_active_bg;
-    const inf = self.config.title_inactive_fg;
-    const ib = self.config.title_inactive_bg;
-    const gap = self.config.pane_gap_color;
-    // Format rgba(r, g, b, a) with values 0..255 + 0..1 alpha.
+    var colors: [7][64]u8 = undefined;
+    const af = cssColor(&colors[0], self.config.title_active_fg);
+    const ab = cssColor(&colors[1], self.config.title_active_bg);
+    const inf = cssColor(&colors[2], self.config.title_inactive_fg);
+    const ib = cssColor(&colors[3], self.config.title_inactive_bg);
+    const gap = cssColor(&colors[4], self.config.pane_gap_color);
+    // The computer's name is written in the bar's background colour, which
+    // may be see-through.
+    const ab_ink = cssColor(&colors[5], solid(self.config.title_active_bg));
+    const ib_ink = cssColor(&colors[6], solid(self.config.title_inactive_bg));
     // Generous buffer: a bufPrintZ overflow here would silently drop
     // EVERY rule in this provider, not just the one that grew it.
     var buf: [8192]u8 = undefined;
@@ -1300,8 +1306,22 @@ pub fn refreshTitlebarCss(self: *Window) void {
         \\   at all, so on layouts that put it at the far edge it sits
         \\   glued to the window border. */
         \\windowcontrols > image {{ margin-left: 6px; margin-right: 6px; }}
-        \\.sketerm-titlebar-active {{ background-color: rgba({d}, {d}, {d}, {d:.3}); color: rgba({d}, {d}, {d}, {d:.3}); }}
-        \\.sketerm-titlebar-inactive {{ background-color: rgba({d}, {d}, {d}, {d:.3}); color: rgba({d}, {d}, {d}, {d:.3}); }}
+        \\.sketerm-titlebar-active {{ background-color: {s}; color: {s}; }}
+        \\.sketerm-titlebar-inactive {{ background-color: {s}; color: {s}; }}
+        \\/* The other computer a pane is on: the bar's two colours swapped,
+        \\   which read as well as the title whatever they are set to. */
+        \\.sketerm-titlebar-host {{
+        \\    min-height: 18px;
+        \\    padding: 0px 8px 0px 6px;
+        \\    margin: 1px 2px 1px 4px;
+        \\    border-radius: 9999px;
+        \\    border-spacing: 4px;
+        \\    font-size: 82%;
+        \\    font-weight: bold;
+        \\}}
+        \\.sketerm-titlebar-host image {{ -gtk-icon-size: 14px; }}
+        \\.sketerm-titlebar-active .sketerm-titlebar-host {{ background-color: {s}; color: {s}; }}
+        \\.sketerm-titlebar-inactive .sketerm-titlebar-host {{ background-color: {s}; color: {s}; }}
         \\.sketerm-titlebar-label {{ font-weight: bold; }}
         \\.sketerm-titlebar.sketerm-broadcast {{ box-shadow: inset 0 0 0 2px rgba(255, 200, 60, 0.95); }}
         \\/* Titlebar strip controls: pane menu button, per-app-window
@@ -1383,7 +1403,7 @@ pub fn refreshTitlebarCss(self: *Window) void {
         \\paned.vertical > separator,
         \\paned.horizontal > separator.wide,
         \\paned.vertical > separator.wide {{
-        \\    background-color: rgba({d}, {d}, {d}, {d:.3});
+        \\    background-color: {s};
         \\    background-image: none;
         \\    box-shadow: none;
         \\    border: none;
@@ -1404,30 +1424,29 @@ pub fn refreshTitlebarCss(self: *Window) void {
         \\    box-shadow: none;
         \\}}
     , .{
-        @as(u8, @intFromFloat(@round(ab[0] * 255))),
-        @as(u8, @intFromFloat(@round(ab[1] * 255))),
-        @as(u8, @intFromFloat(@round(ab[2] * 255))),
-        ab[3],
-        @as(u8, @intFromFloat(@round(af[0] * 255))),
-        @as(u8, @intFromFloat(@round(af[1] * 255))),
-        @as(u8, @intFromFloat(@round(af[2] * 255))),
-        af[3],
-        @as(u8, @intFromFloat(@round(ib[0] * 255))),
-        @as(u8, @intFromFloat(@round(ib[1] * 255))),
-        @as(u8, @intFromFloat(@round(ib[2] * 255))),
-        ib[3],
-        @as(u8, @intFromFloat(@round(inf[0] * 255))),
-        @as(u8, @intFromFloat(@round(inf[1] * 255))),
-        @as(u8, @intFromFloat(@round(inf[2] * 255))),
-        inf[3],
-        @as(u8, @intFromFloat(@round(gap[0] * 255))),
-        @as(u8, @intFromFloat(@round(gap[1] * 255))),
-        @as(u8, @intFromFloat(@round(gap[2] * 255))),
-        gap[3],
+        ab,
+        af,
+        ib,
+        inf,
+        af,
+        ab_ink,
+        inf,
+        ib_ink,
+        gap,
         self.config.pane_gap,
         self.config.pane_gap,
     }, 0) catch return;
     c.gtk_css_provider_load_from_string(self.titlebar_css.?, css.ptr);
+}
+
+fn cssColor(buf: *[64]u8, color: [4]f32) []const u8 {
+    var rgb: [3]u8 = undefined;
+    for (&rgb, color[0..3]) |*out, part| out.* = @intFromFloat(@round(part * 255));
+    return std.fmt.bufPrint(buf, "rgba({d}, {d}, {d}, {d:.3})", .{ rgb[0], rgb[1], rgb[2], color[3] }) catch "transparent";
+}
+
+fn solid(color: [4]f32) [4]f32 {
+    return .{ color[0], color[1], color[2], 1 };
 }
 
 /// Reload the active config file from disk and live-apply. Honours a
