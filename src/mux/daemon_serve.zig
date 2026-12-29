@@ -801,6 +801,103 @@ test "a resize drag queues no more than a backlog and ends on the final size" {
     }
 }
 
+/// The far end of a viewer's socket on a slow link: it takes a little at a
+/// time, and an event that does not follow what it has is an error.
+const SlowViewer = struct {
+    fd: c_int,
+    bytes: std.ArrayList(u8) = .empty,
+    at: usize = 0,
+    snapshots: usize = 0,
+    seq: u64 = 0,
+
+    fn deinit(self: *SlowViewer) void {
+        _ = c.close(self.fd);
+        self.bytes.deinit(std.testing.allocator);
+    }
+
+    /// Whether there was anything to read.
+    fn read(self: *SlowViewer) !bool {
+        var buf: [32 << 10]u8 = undefined;
+        const n = c.recv(self.fd, &buf, buf.len, c.MSG_DONTWAIT);
+        if (n <= 0) return false;
+        try self.bytes.appendSlice(std.testing.allocator, buf[0..@intCast(n)]);
+        while (try wire.peelFrame(self.bytes.items[self.at..])) |p| {
+            self.at += p.consumed;
+            switch (p.frame.ftype) {
+                .snapshot => {
+                    self.snapshots += 1;
+                    self.seq = std.mem.readInt(u64, p.frame.payload[0..8], .little);
+                },
+                .events => {
+                    try std.testing.expectEqual(self.seq, std.mem.readInt(u64, p.frame.payload[0..8], .little));
+                    self.seq += std.mem.readInt(u32, p.frame.payload[8..12], .little);
+                },
+                else => {},
+            }
+        }
+        return true;
+    }
+
+    /// Reads all that the daemon still has for `cl`.
+    fn catchUp(self: *SlowViewer, d: *Daemon, cl: *Client) !void {
+        for (0..50_000) |_| {
+            try d.tick(0);
+            if (!try self.read() and cl.queuedBytes() == 0) return;
+        }
+        return error.NeverCaughtUp;
+    }
+};
+
+fn printTo(d: *Daemon, s: *Session, text: []const u8, times: usize) void {
+    var batch = d.ingestBegin(s);
+    for (0..times) |_| dmod.ingestBytes(s, &batch, text);
+    d.ingestFinish(s, &batch, true);
+}
+
+test "a snapshot larger than the backlog is sent once while its session keeps printing" {
+    const t = std.testing;
+    const d = try testdaemon.bare(.worker);
+    defer d.deinit();
+    const s = try testdaemon.spawn(d, .{ .name = "big", .argv = &.{"/bin/cat"}, .local = true, .rows = 50, .cols = 300 });
+    printTo(d, s, "line\r\n", 5000);
+
+    var ends: [2]c_int = undefined;
+    try t.expectEqual(@as(c_int, 0), platform.socketpairCloexec(&ends));
+    var viewer = SlowViewer{ .fd = ends[1] };
+    defer viewer.deinit();
+    const cl = try testdaemon.client(d, 1);
+    cl.fd = ends[0];
+    try t.expect(c.fcntl(cl.fd, c.F_SETFL, c.O_NONBLOCK) == 0);
+    d.attachClientToSession(cl, s, WINDOW, "test");
+    try t.expect(cl.queuedBytes() > 10 << 20);
+
+    // Every look of the viewer finds the session at work, as a program with
+    // a spinner is. What it prints follows the snapshot, none of it lost.
+    for (0..50_000) |_| {
+        if (viewer.snapshots > 0) break;
+        printTo(d, s, ".", 1);
+        try d.tick(0);
+        _ = try viewer.read();
+    }
+    try viewer.catchUp(d, cl);
+    try t.expectEqual(@as(usize, 1), viewer.snapshots);
+    try t.expectEqual(s.seq, viewer.seq);
+
+    // What waits BEHIND a snapshot is a backlog as ever: the session's
+    // output is held back, and one more snapshot makes up for it.
+    d.queueSnapshot(cl, s);
+    const other = try t.allocator.alloc(u8, (8 << 20) + 1);
+    defer t.allocator.free(other);
+    @memset(other, 'x');
+    cl.queueFrame(.log_data, other);
+    printTo(d, s, "missed", 1);
+    try t.expect(cl.needs_resync);
+    try viewer.catchUp(d, cl);
+    try t.expectEqual(@as(usize, 3), viewer.snapshots);
+    try t.expectEqual(s.seq, viewer.seq);
+    try t.expect(!cl.needs_resync);
+}
+
 test "a resize to the current size answers only the client that sent it" {
     const t = std.testing;
     const d = try testdaemon.bare(.worker);

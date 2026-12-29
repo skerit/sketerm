@@ -63,6 +63,9 @@ redial from inside a server loop is bounded by `REDIAL_MS` (1 s). An EVENTS batc
 once it drained, and a resize to the size a session already has answers only its sender. A
 `Client`'s queue is consumed by moving `wbuf_head`; sliding `wbuf` on every write made a large
 snapshot quadratic.
+**A snapshot is no backlog.** What decides that a viewer fell behind counts only what waits after
+its newest snapshot (`Client.queuedSinceSnapshot`): a snapshot may be larger than `EVENTS_BACKLOG`,
+and counted as one it called for the next, without end on a slow link while the session printed.
 **A worker with nothing timed to do sleeps 5 s, everything else ticks at 500 ms** (`Daemon.restMs`,
 `quietWorker`). Whatever `tick` or `reap` does by the CLOCK, rather than because a descriptor is
 ready, must be in `quietWorker`'s list or clamp the poll timeout itself as `castTick` and

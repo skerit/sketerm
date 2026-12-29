@@ -253,7 +253,11 @@ test "panel relay cancellation removes exact queued frames and rebases later rou
     for (&requesters, 0..) |*requester, i| requester.* = try r.attach(@intCast(10 + i), .mcp, RPC);
 
     presenter.queueFrame(.peer_info, "before");
-    for (requesters, 0..) |requester, i| try r.ask(requester, 100 + i, CLOSE);
+    for (requesters, 0..) |requester, i| {
+        try r.ask(requester, 100 + i, CLOSE);
+        // As if a snapshot was queued between the second and the third.
+        if (i == 1) presenter.snapshot_unsent = presenter.normalQueued();
+    }
     presenter.queueFrame(.peer_info, "after");
     try t.expectEqual(@as(usize, 3), r.routes().len);
     const first_route = r.routes()[0].route_id;
@@ -279,6 +283,8 @@ test "panel relay cancellation removes exact queued frames and rebases later rou
     d.panelClientDetached(requesters[2], "requester detached", false);
     try t.expectEqual(@as(usize, 0), r.routes().len);
     try t.expectEqual(@as(usize, 0), (try panelRequestIds(presenter, &ids_buf)).len);
+    // Only the two that waited before the snapshot moved its end.
+    try t.expectEqual((try wire.peelFrame(presenter.wbuf.items)).?.consumed, presenter.snapshot_unsent);
     var rest = presenter.wbuf.items;
     for ([_][]const u8{ "before", "after" }) |payload| {
         const peeled = (try wire.peelFrame(rest)).?;

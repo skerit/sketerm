@@ -965,6 +965,10 @@ pub const Client = struct {
     /// Sent prefix of `wbuf`, see `compactQueue`. Code that indexes the
     /// queue calls `settleQueue` first; its length is `normalQueued`.
     wbuf_head: usize = 0,
+    /// Unsent bytes up to the end of the newest snapshot in `wbuf`. They
+    /// bring the viewer up to date, so they are no backlog, see
+    /// `queuedSinceSnapshot`.
+    snapshot_unsent: usize = 0,
     audio_wbuf: std.ArrayList(u8) = .empty,
     /// Once a frame has been partially written its bytes cannot be
     /// interleaved with another lane. At the next frame boundary audio wins.
@@ -1036,12 +1040,12 @@ pub const Client = struct {
     /// A watcher (`AttachReq.view_only`): its input and resize are
     /// dropped until it acquires control. See `drivesTerminal`.
     view_only: bool = false,
-    /// Terminal `.events` were withheld because this client's wbuf
-    /// exceeded EVENTS_BACKLOG (a flooding session vs a slow/idle
-    /// consumer — e.g. an MCP client between tool calls). Once the
-    /// wbuf fully drains, a fresh snapshot resyncs the client and
-    /// event streaming resumes. Keeps a flooded client's backlog
-    /// bounded instead of racing toward the MAX_WBUF reap.
+    /// Terminal `.events` were withheld because what this client had
+    /// queued behind its newest snapshot exceeded EVENTS_BACKLOG (a
+    /// flooding session vs a slow/idle consumer — e.g. an MCP client
+    /// between tool calls). Once the wbuf fully drains, a fresh snapshot
+    /// resyncs the client and event streaming resumes. Keeps a flooded
+    /// client's backlog bounded instead of racing toward the MAX_WBUF reap.
     needs_resync: bool = false,
     /// Consecutive failed attempts to satisfy `needs_resync`. Events are
     /// withheld while a resync is pending, so a snapshot that never
@@ -1079,6 +1083,7 @@ pub const Client = struct {
     /// old audio is discarded and audioViewer gates panel-only roles.
     pub fn resetAttachmentStreamState(self: *Client) void {
         self.needs_resync = false;
+        self.snapshot_unsent = 0;
         self.needs_native_resync = false;
         self.resync_attempts = 0;
         self.resync_retry_at_ms = 0;
@@ -1162,6 +1167,14 @@ pub const Client = struct {
 
     pub fn queuedBytes(self: *const Client) usize {
         return self.normalQueued() +| self.audio_wbuf.items.len;
+    }
+
+    /// How far this client is behind: what waits after its newest snapshot.
+    /// Counting the snapshot too made one over EVENTS_BACKLOG call for the
+    /// next: on a slow link the whole scrollback went out again and again
+    /// for as long as the session printed.
+    fn queuedSinceSnapshot(self: *const Client) usize {
+        return self.queuedBytes() -| self.snapshot_unsent;
     }
 
     /// Bytes of ordinary frames still to be written.
@@ -1259,6 +1272,7 @@ pub const Client = struct {
             } else {
                 normal_sent += n;
                 self.normal_bytes_written +|= n;
+                self.snapshot_unsent -|= n;
             }
             self.write_frame_left -= n;
             if (self.write_frame_left == 0) {
@@ -1276,6 +1290,7 @@ pub const Client = struct {
         self.write_frame_started = false;
         self.wbuf.clearRetainingCapacity();
         self.wbuf_head = 0;
+        self.snapshot_unsent = 0;
         self.audio_wbuf.clearRetainingCapacity();
     }
 
@@ -5549,6 +5564,7 @@ pub const Daemon = struct {
         const tail = presenter.wbuf.items[end..];
         @memmove(presenter.wbuf.items[relative..][0..tail.len], tail);
         presenter.wbuf.shrinkRetainingCapacity(presenter.wbuf.items.len - route.presenter_stream_len);
+        if (relative < presenter.snapshot_unsent) presenter.snapshot_unsent -= route.presenter_stream_len;
 
         // Absolute starts are coordinates in the shrinking normal stream.
         for (self.panel_routes.items) |*other| {
@@ -6231,6 +6247,7 @@ pub const Daemon = struct {
             self.noteResyncFailure(cl, s, "snapshot frame allocation failed");
             return;
         }
+        cl.snapshot_unsent = cl.normalQueued();
         // A full snapshot supersedes any withheld events once the complete
         // frame is in FIFO order ahead of every event accepted from now on.
         cl.needs_resync = false;
@@ -7315,9 +7332,9 @@ pub const Daemon = struct {
                 // fresh snapshot once its wbuf drains. Without this a
                 // sustained flood grows wbuf to the MAX_WBUF reap.
                 if (cl.needs_resync) continue;
-                if (cl.queuedBytes() > Client.EVENTS_BACKLOG) {
+                if (cl.queuedSinceSnapshot() > Client.EVENTS_BACKLOG) {
                     cl.needs_resync = true;
-                    log.debug("client queues {d}B over events backlog; snapshot resync scheduled (session '{s}')", .{ cl.queuedBytes(), s.name });
+                    log.debug("client queues {d}B over events backlog; snapshot resync scheduled (session '{s}')", .{ cl.queuedSinceSnapshot(), s.name });
                     continue;
                 }
                 if (!cl.tryQueuePartsIn(&cl.wbuf, .events, &.{ &hdr, total_events.writer.buf.items })) {
