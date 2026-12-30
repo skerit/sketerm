@@ -26,6 +26,7 @@ const cssutil = @import("cssutil.zig");
 const files_entry = @import("../filebrowser/entry.zig");
 const hosts = @import("../machines/hosts.zig");
 const iconload = @import("iconload.zig");
+const machineparts = @import("machineparts.zig");
 const machinewatch = @import("machinewatch.zig");
 const muxtabs = @import("muxtabs.zig");
 const paths = @import("../filebrowser/paths.zig");
@@ -36,6 +37,10 @@ const view = @import("../machines/view.zig");
 const vocab = @import("../agent/vocab.zig");
 const winmod = @import("window.zig");
 const Window = winmod.Window;
+const Gauge = machineparts.Gauge;
+const newLabel = machineparts.newLabel;
+const setText = machineparts.setText;
+const setTextOrHide = machineparts.setTextOrHide;
 const AppHost = @import("../wlapp.zig").AppHost;
 const WsHost = @import("../winapp.zig").WsHost;
 
@@ -43,11 +48,9 @@ pub const TITLE = "Computers and Sessions";
 
 const CSS: [:0]const u8 =
     \\.sketerm-machines row > box { min-height: 44px; }
-    \\.sketerm-machines .sketerm-machine-name { font-weight: 800; font-size: 118%; }
     \\.sketerm-machines .sketerm-chip { border-radius: 99px; padding: 2px 12px; min-height: 22px; }
     \\.sketerm-machines .sketerm-state-waiting { font-weight: bold; }
     \\.sketerm-machines .sketerm-row-detail { font-size: 92%; }
-    \\.sketerm-machines .sketerm-gauge { font-size: 92%; }
     \\.sketerm-machines .sketerm-assistants row { padding: 2px 12px; }
 ;
 
@@ -144,6 +147,7 @@ fn target(self: *Overview) ?*Window {
 fn build(self: *Overview, win: *Window, app: *c.GtkApplication) void {
     const window = c.adw_window_new().?;
     cssutil.install("machines", window, CSS);
+    machineparts.installCss(window);
     c.gtk_widget_add_css_class(window, "sketerm-machines");
     c.gtk_window_set_title(@ptrCast(window), TITLE);
     c.gtk_window_set_default_size(@ptrCast(window), 940, 780);
@@ -324,100 +328,13 @@ fn part(body: *c.GtkWidget, title: [*:0]const u8, content: *c.GtkWidget) *c.GtkW
     return box;
 }
 
-fn newLabel(class: ?[*:0]const u8) *c.GtkWidget {
-    const label = c.gtk_label_new("").?;
-    c.gtk_label_set_xalign(@ptrCast(label), 0);
-    c.gtk_label_set_ellipsize(@ptrCast(label), c.PANGO_ELLIPSIZE_END);
-    if (class) |name| c.gtk_widget_add_css_class(label, name);
-    return label;
-}
-
-fn setText(label: *c.GtkWidget, text: []const u8) void {
-    var buf: [600:0]u8 = undefined;
-    const z = strz.copyZ(&buf, strz.clipUtf8(text, buf.len - 1));
-    // A label that is set is measured again, whatever it said before.
-    if (std.mem.orderZ(u8, c.gtk_label_get_text(@ptrCast(label)), z) != .eq) c.gtk_label_set_text(@ptrCast(label), z);
-}
-
 /// A formatted text for GTK, or `fallback` when it does not fit.
 fn textZ(buf: []u8, comptime fmt: []const u8, args: anytype, fallback: [:0]const u8) [*:0]const u8 {
     const z: [:0]const u8 = std.fmt.bufPrintSentinel(buf, fmt, args, 0) catch fallback;
     return z.ptr;
 }
 
-/// Text that comes and goes with its widget.
-fn setTextOrHide(label: *c.GtkWidget, text: []const u8) void {
-    setText(label, text);
-    c.gtk_widget_set_visible(label, @intFromBool(text.len > 0));
-}
-
 // ── a computer ───────────────────────────────────────────────────
-
-const Gauge = struct {
-    box: *c.GtkWidget,
-    name: *c.GtkWidget,
-    text: *c.GtkWidget,
-    bar: *c.GtkWidget,
-    used: f64 = 0,
-    class: ?[*:0]const u8 = null,
-
-    fn create(parent: *c.GtkWidget) Gauge {
-        const box = c.gtk_box_new(c.GTK_ORIENTATION_VERTICAL, 3).?;
-        c.gtk_widget_set_hexpand(box, 1);
-        const line = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 8).?;
-        const name = newLabel("dim-label");
-        c.gtk_widget_add_css_class(name, "sketerm-gauge");
-        c.gtk_widget_set_hexpand(name, 1);
-        const text = newLabel("sketerm-gauge");
-        c.gtk_box_append(@ptrCast(line), name);
-        c.gtk_box_append(@ptrCast(line), text);
-        c.gtk_box_append(@ptrCast(box), line);
-        const bar = c.gtk_drawing_area_new().?;
-        c.gtk_drawing_area_set_content_height(@ptrCast(bar), 6);
-        c.gtk_box_append(@ptrCast(box), bar);
-        c.gtk_box_append(@ptrCast(parent), box);
-        return .{ .box = box, .name = name, .text = text, .bar = bar };
-    }
-
-    fn update(self: *Gauge, meter: ?*const view.Meter) void {
-        c.gtk_widget_set_visible(self.box, @intFromBool(meter != null));
-        const m = meter orelse return;
-        setText(self.name, m.label);
-        setText(self.text, m.text);
-        const class: [*:0]const u8 = switch (m.level) {
-            .fine => "accent",
-            .high => "warning",
-            .full => "error",
-        };
-        if (self.class != class) {
-            if (self.class) |old| c.gtk_widget_remove_css_class(self.bar, old);
-            c.gtk_widget_add_css_class(self.bar, class);
-            self.class = class;
-        } else if (self.used == m.used) return;
-        self.used = m.used;
-        c.gtk_widget_queue_draw(self.bar);
-    }
-
-    fn draw(area: [*c]c.GtkDrawingArea, cr: ?*c.cairo_t, w: c_int, h: c_int, user: ?*anyopaque) callconv(.c) void {
-        const self = cast.userData(Gauge, user);
-        var color: c.GdkRGBA = undefined;
-        c.gtk_widget_get_color(@ptrCast(area), &color);
-        const height: f64 = @floatFromInt(h);
-        const width: f64 = @floatFromInt(w);
-        c.cairo_set_line_cap(cr, c.CAIRO_LINE_CAP_ROUND);
-        c.cairo_set_line_width(cr, height);
-        const r = height / 2;
-        for ([_]struct { to: f64, alpha: f64 }{ .{ .to = 1, .alpha = 0.18 }, .{ .to = self.used, .alpha = 1 } }) |line| {
-            if (line.to <= 0) continue;
-            c.cairo_set_source_rgba(cr, color.red, color.green, color.blue, color.alpha * line.alpha);
-            c.cairo_move_to(cr, r, r);
-            c.cairo_line_to(cr, @max(r, r + (width - 2 * r) * line.to), r);
-            c.cairo_stroke(cr);
-        }
-    }
-};
-
-const GAUGES = 3;
 
 const Card = struct {
     gpa: std.mem.Allocator,
@@ -428,7 +345,7 @@ const Card = struct {
     text: *c.GtkWidget,
     again: *c.GtkWidget,
     gauges_box: *c.GtkWidget,
-    gauges: [GAUGES]Gauge,
+    gauges: [machineparts.GAUGES]Gauge,
     list: *c.GtkWidget,
     none: *c.GtkWidget,
     /// "3 more idle shells", at the end of the list.
@@ -502,10 +419,7 @@ fn newCard(self: *Overview, m: *const view.Machine) ?*Card {
         .fold_label = fold_label,
         .machine = m,
     };
-    for (&card.gauges) |*g| {
-        g.* = .create(gauges_box);
-        c.gtk_drawing_area_set_draw_func(@ptrCast(g.bar), &Gauge.draw, @ptrCast(g), null);
-    }
+    for (&card.gauges) |*g| g.build(gauges_box);
     c.g_object_set_data_full(@ptrCast(box), "sketerm-machine-card", @ptrCast(card), &Card.free);
     c.gtk_list_box_set_sort_func(@ptrCast(list), &byOrder, null, null);
     connect(list, "row-activated", &onRowActivated, card);
@@ -527,7 +441,7 @@ fn updateCard(self: *Overview, card: *Card, m: *const view.Machine, now: i64, ca
 
     const meters: []const view.Meter = if (m.facts) |*f| view.meters(self.model.allocator(), f) catch &.{} else &.{};
     c.gtk_widget_set_visible(card.gauges_box, @intFromBool(meters.len > 0));
-    for (&card.gauges, 0..) |*g, i| g.update(if (i < meters.len) &meters[i] else null);
+    for (&card.gauges, 0..) |*g, i| g.update(if (i < meters.len) &meters[i] else null, false);
 
     setText(card.none, switch (m.link) {
         .answers => "Nothing is running here.",
