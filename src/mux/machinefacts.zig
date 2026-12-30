@@ -489,8 +489,9 @@ fn ipv6On(text: []const u8, on: []const u8) ?[16]u8 {
     while (lines.next()) |line| {
         var row: [6][]const u8 = undefined;
         var words = std.mem.tokenizeScalar(u8, line, ' ');
-        for (&row) |*w| w.* = words.next() orelse break;
-        if (row[5].len == 0 or !std.mem.eql(u8, row[5], on)) continue;
+        var n: usize = 0;
+        while (n < row.len) : (n += 1) row[n] = words.next() orelse break;
+        if (n < row.len or !std.mem.eql(u8, row[5], on)) continue;
         var found: Found = .{ .rank = 0, .ip = undefined };
         if (row[0].len != 32) continue;
         _ = std.fmt.hexToBytes(&found.ip, row[0]) catch continue;
@@ -720,6 +721,11 @@ test "of an interface's IPv6 addresses the one that stays, and never one of the 
     try t.expectEqual(@as(?[16]u8, null), ipv6On(LINK ++ TAKEN ++ OTHER, "eth0"));
     try t.expectEqual(@as(?[16]u8, null), ipv6On(all, "lo"));
     try t.expectEqual(@as(?[16]u8, null), ipv6On("junk\n\n1 2 3 4 5 eth0\n", "eth0"));
+    // A last line that is cut says nothing, whatever the one before it was.
+    for ([_][]const u8{ "20010db8000400070000000000000015", "20010db8000400070000000000000015 02 40 00 80" }) |cut| {
+        const text = try std.mem.concat(arena, u8, &.{ OLD, cut });
+        try t.expectEqualStrings("2001:db8:4:7::1", ipText(arena, .{ .v6 = ipv6On(text, "eth0").? }));
+    }
 
     try t.expect(reachable(.{ .v4 = .{ 192, 0, 2, 14 } }));
     for ([_][4]u8{ .{ 127, 0, 0, 1 }, .{ 169, 254, 7, 7 }, .{ 0, 0, 0, 0 } }) |ip| try t.expect(!reachable(.{ .v4 = ip }));
