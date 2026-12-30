@@ -208,19 +208,24 @@ fn listed(pi: peermail.PeerInfo) bool {
     return pi.state != .gone or pi.no_mcp or pi.pending > 0 or pi.subject.len > 0;
 }
 
-/// Whether `field` of the rows' peers differs between them (a model or an
-/// app every row shares says nothing per row).
-fn varies(peers: []const peermail.PeerInfo, self: ?SelfLine, comptime field: []const u8) bool {
-    var first: ?[]const u8 = null;
+/// The value of `field` most rows share, for the line that says it once;
+/// "" when no two do.
+fn common(peers: []const peermail.PeerInfo, self: ?SelfLine, detail: bool, comptime field: []const u8) []const u8 {
+    var best: []const u8 = "";
+    var most: usize = 1;
     for (peers) |pi| {
-        if (!listed(pi) or isSelf(pi, self)) continue;
         const v = @field(pi, field);
-        if (v.len == 0) continue;
-        if (first) |f| {
-            if (!std.mem.eql(u8, f, v)) return true;
-        } else first = v;
+        if (v.len == 0 or std.mem.eql(u8, v, best) or !hasRow(pi, self, detail)) continue;
+        var n: usize = 0;
+        for (peers) |o| {
+            if (hasRow(o, self, detail) and std.mem.eql(u8, @field(o, field), v)) n += 1;
+        }
+        if (n > most) {
+            most = n;
+            best = v;
+        }
     }
-    return false;
+    return best;
 }
 
 fn isSelf(pi: peermail.PeerInfo, self: ?SelfLine) bool {
@@ -232,124 +237,222 @@ fn label(pi: peermail.PeerInfo) []const u8 {
     return if (pi.alias.len > 0) pi.alias else pi.address;
 }
 
+/// Whether `pi` runs, as far as its host knows.
+fn runs(pi: peermail.PeerInfo) bool {
+    return pi.state != .gone or pi.no_mcp;
+}
+
+/// Whether `pi` has a row of its own; the gone share a line without `detail`.
+fn hasRow(pi: peermail.PeerInfo, self: ?SelfLine, detail: bool) bool {
+    return !isSelf(pi, self) and listed(pi) and (detail or runs(pi));
+}
+
+/// The host part of `pi`'s address, "" for a peer of the reader's host.
+fn hostOf(pi: peermail.PeerInfo) []const u8 {
+    return if (std.mem.indexOfScalar(u8, pi.address, '/')) |i| pi.address[0..i] else "";
+}
+
+/// Whether the subject tells more than the alias, which is mostly made of
+/// it: `kozze` or `kozze-1` for "Kozze".
+fn subjectTells(pi: peermail.PeerInfo) bool {
+    if (pi.subject.len == 0) return false;
+    var sb: [peeraddr.SLUG_MAX]u8 = undefined;
+    const slug = peeraddr.slugify(&sb, pi.subject) orelse return true;
+    const rest = std.mem.cutPrefix(u8, pi.alias, slug) orelse return true;
+    if (rest.len == 0) return false;
+    _ = std.fmt.parseInt(u32, std.mem.cutPrefix(u8, rest, "-") orelse return true, 10) catch return true;
+    return false;
+}
+
 /// The whole list as compact text, for the `peer_list` tool and `sketerm peer
-/// list` alike: the reader once (`self`, with the state the others see it
-/// in), then one row per peer (its alias,
-/// else its address; one state word, `ctx`, its working directory with
-/// `~` for home, subject, pending, how long ago it was seen; the address
-/// last when an alias led), the federation links, and a count of the gone
-/// peers left out. `ctx` is the context the wake rule judges
-/// (`peerwake.contextOf`); the account-wide rate limits and the cost stay
-/// in the JSON. Model and app show only where they differ between peers;
-/// `detail` adds the pid.
-pub fn writeList(w: *std.Io.Writer, peers: []const peermail.PeerInfo, hosts: []const peermail.HostInfo, self: ?SelfLine, now_ms: i64, detail: bool) !void {
+/// list` alike. It is read by assistants, who pay for every word: what most
+/// rows share is said once, and a row holds what differs. First the reader
+/// (`self`, with the state the others see it in), then the peers that run,
+/// by host, each with its alias (unique, so no address; the address where it
+/// has none), one state word, `ctx` (the context the wake rule judges,
+/// `peerwake.contextOf`), what is unlike the others, and its note. The gone
+/// ones share a line, the latest first, and the links are named only while
+/// one is not up. Rate limits and cost stay in the JSON. `detail` gives every
+/// peer a row, with its address, subject and pid.
+pub fn writeList(arena: std.mem.Allocator, w: *std.Io.Writer, peers: []const peermail.PeerInfo, hosts: []const peermail.HostInfo, self: ?SelfLine, now_ms: i64, detail: bool) !void {
     if (self) |s| {
-        const addr = if (s.address.len > 0) s.address else "(not registered yet)";
-        var notes: [3][]const u8 = undefined;
-        var n: usize = 0;
-        if (s.alias.len > 0) {
-            notes[n] = addr;
-            n += 1;
-        }
-        if (s.durable) {
-            notes[n] = "durable";
-            n += 1;
-        }
-        if (s.name_taken) {
-            notes[n] = "the name it asked for is taken";
-            n += 1;
-        }
-        try w.print("you: {s}", .{if (s.alias.len > 0) s.alias else addr});
-        for (notes[0..n], 0..) |note, i| try w.print("{s}{s}", .{ if (i == 0) " (" else ", ", note });
-        if (n > 0) try w.writeAll(")");
+        try w.print("you: {s}", .{if (s.alias.len > 0) s.alias else if (s.address.len > 0) s.address else "(not registered yet)"});
+        if (detail and s.alias.len > 0) try w.print(" ({s})", .{s.address});
+        if (s.name_taken) try w.writeAll(" (the name it asked for is taken)");
         try writeSeenAs(w, peers, s);
         for (peers) |pi| if (isSelf(pi, self)) try writeNote(w, pi, now_ms);
         try w.writeAll("\n");
     }
-    const show_model = varies(peers, self, "model");
-    const show_app = varies(peers, self, "app");
-    var width: usize = 0;
-    var rows: usize = 0;
-    var omitted: usize = 0;
+    const usual: Usual = .{
+        .app = common(peers, self, detail, "app"),
+        .model = common(peers, self, detail, "model"),
+        .cwd = common(peers, self, detail, "cwd"),
+    };
+    try usual.write(w);
+
+    // The hosts in the order their first peer has, the reader's own first.
+    var groups: std.ArrayList([]const u8) = .empty;
+    try groups.append(arena, "");
+    var others = false;
+    for (peers) |pi| {
+        if (isSelf(pi, self)) continue;
+        others = true;
+        const h = hostOf(pi);
+        for (groups.items) |g| {
+            if (std.mem.eql(u8, g, h)) break;
+        } else try groups.append(arena, h);
+    }
+    if (!others) try w.writeAll("no other peers\n");
+    for (groups.items) |g| {
+        var head = false;
+        for (peers) |pi| {
+            if (!hasRow(pi, self, detail) or !std.mem.eql(u8, hostOf(pi), g)) continue;
+            if (!head and groups.items.len > 1) {
+                try w.writeAll(if (g.len > 0) g else "here");
+                if (pi.link) |k| if (k != .up) {
+                    try w.print(" (link {s}", .{@tagName(k)});
+                    if (pi.link_why) |why| try w.print(": {s}", .{why.label()});
+                    try w.writeAll(")");
+                };
+                try w.writeAll(":\n");
+            }
+            head = true;
+            if (groups.items.len > 1) try w.writeAll("  ");
+            try writeRow(w, pi, usual, now_ms, detail or sharesLabel(peers, pi));
+        }
+    }
+    try writeGone(arena, w, peers, self, now_ms, detail);
+    try writeLinks(w, hosts, now_ms);
+    // The state comes only from a peer's own hooks; on a host whose client
+    // config never got them, every peer there reads unknown.
     var unknown = false;
     var polling = false;
     var running_no_mcp = false;
     for (peers) |pi| {
         if (isSelf(pi, self)) continue;
-        if (!listed(pi)) {
-            omitted += 1;
-            continue;
-        }
-        rows += 1;
-        width = @max(width, label(pi).len);
+        if (pi.live and pi.state == .unknown) unknown = true;
+        if (pi.live and pi.polls) polling = true;
+        if (!pi.live and pi.no_mcp) running_no_mcp = true;
     }
-    if (rows == 0 and omitted == 0) try w.writeAll("no other peers\n");
-    for (peers) |pi| {
-        if (isSelf(pi, self) or !listed(pi)) continue;
-        try w.writeAll(label(pi));
-        try w.splatByteAll(' ', width - label(pi).len);
-        var buf: [48]u8 = undefined;
-        if (!pi.live and pi.no_mcp) {
-            running_no_mcp = true;
-            try w.writeAll("  no_mcp");
-        } else if (pi.state == .gone) {
-            try w.writeAll("  gone");
-            if (pi.last_seen_ms > 0) try w.print(" {s}", .{clock.span(&buf, now_ms - pi.last_seen_ms, .short)});
-        } else try w.print("  {s}", .{if (pi.live) @tagName(pi.state) else "offline"});
+    if (unknown) try w.writeAll("unknown = its client sends no presence: run `sketerm mcp setup` on its host, for the config dir it runs with\n");
+    if (polling) try w.writeAll(POLLS_LINE ++ "\n");
+    if (running_no_mcp) try w.writeAll(NO_MCP_LINE ++ "\n");
+}
+
+/// What most rows share; "" = nothing.
+const Usual = struct {
+    app: []const u8,
+    model: []const u8,
+    cwd: []const u8,
+
+    fn write(self: Usual, w: *std.Io.Writer) !void {
+        var cb: [512]u8 = undefined;
+        var n: usize = 0;
+        for ([_][]const u8{ self.app, self.model, if (self.cwd.len > 0) agentpush.shownCwd(&cb, self.cwd) else "" }) |v| {
+            if (v.len == 0) continue;
+            try w.print("{s}{s}", .{ if (n == 0) "unless noted: " else ", ", v });
+            n += 1;
+        }
+        if (n > 0) try w.writeAll("\n");
+    }
+};
+
+/// `value` where it is not what most rows have (`usual`), and `what ?`
+/// where it is not known although a row without it would read as the usual.
+fn writeUnusual(w: *std.Io.Writer, value: []const u8, usual: []const u8, comptime what: []const u8) !void {
+    if (value.len == 0) {
+        if (usual.len > 0) try w.writeAll("  " ++ what ++ " ?");
+    } else if (!std.mem.eql(u8, value, usual)) try w.print("  {s}", .{value});
+}
+
+/// Whether another peer goes by `pi`'s name: a hub that predates aliases
+/// keeps them unique on each host only.
+fn sharesLabel(peers: []const peermail.PeerInfo, pi: peermail.PeerInfo) bool {
+    var n: usize = 0;
+    for (peers) |o| {
+        if (listed(o) and std.mem.eql(u8, label(o), label(pi))) n += 1;
+    }
+    return n > 1;
+}
+
+fn writeRow(w: *std.Io.Writer, pi: peermail.PeerInfo, usual: Usual, now_ms: i64, full: bool) !void {
+    var buf: [48]u8 = undefined;
+    try w.writeAll(label(pi));
+    if (!runs(pi)) {
+        try w.writeAll("  gone");
+        if (pi.last_seen_ms > 0) try w.print(" {s}", .{clock.span(&buf, now_ms - pi.last_seen_ms, .short)});
+    } else {
+        try w.print("  {s}", .{if (!pi.live and pi.no_mcp) "no_mcp" else if (pi.live) @tagName(pi.state) else "offline"});
+        if (peerwake.contextOf(pi.facts)) |ctx| try w.print("  ctx {s}", .{numtext.count(&buf, ctx)});
+        try writeUnusual(w, pi.app, usual.app, "app");
+        try writeUnusual(w, pi.model, usual.model, "model");
+        var cb: [512]u8 = undefined;
+        if (pi.cwd.len == 0 or !std.mem.eql(u8, pi.cwd, usual.cwd))
+            try writeUnusual(w, if (pi.cwd.len > 0) agentpush.shownCwd(&cb, pi.cwd) else "", usual.cwd, "folder");
         if (pi.work) |wk| if (pi.live and !wk.isEmpty()) {
             try w.writeAll("  ");
             try wk.write(w);
         };
-        if (pi.live and pi.state == .unknown) unknown = true;
-        if (pi.live and pi.polls) {
-            polling = true;
-            try w.writeAll("  polls");
-        }
-        if (show_app and pi.app.len > 0) try w.print("  {s}", .{pi.app});
-        if (peerwake.contextOf(pi.facts)) |ctx| try w.print("  ctx {s}", .{numtext.count(&buf, ctx)});
-        if (show_model and pi.model.len > 0) try w.print("  {s}", .{pi.model});
-        if (pi.cwd.len > 0) {
-            var cb: [512]u8 = undefined;
-            try w.print("  {s}", .{agentpush.shownCwd(&cb, pi.cwd)});
-        }
-        if (pi.subject.len > 0) try w.print("  subject {s}", .{pi.subject});
-        if (pi.pending > 0) try w.print("  {d} pending", .{pi.pending});
-        if (pi.state != .gone or pi.no_mcp) {
-            const seen = clock.ago(&buf, now_ms, pi.last_seen_ms, .short);
-            if (seen.len > 0 and !std.mem.eql(u8, seen, "just now")) try w.print("  seen {s}", .{seen});
-        }
-        if (pi.link) |k| if (k != .up) {
-            try w.print("  link {s}", .{@tagName(k)});
-            if (pi.link_why) |why| try w.print(" ({s})", .{why.label()});
-        };
-        if (detail) {
-            if (pi.pid > 0) try w.print("  pid {d}", .{pi.pid});
-        }
-        if (pi.alias.len > 0) try w.print("  {s}", .{pi.address});
-        // Free text last, so every other column keeps its place.
-        try writeNote(w, pi, now_ms);
-        try w.writeAll("\n");
+        if (pi.live and pi.polls) try w.writeAll("  polls");
     }
-    if (hosts.len > 0) {
-        try w.writeAll("links:");
-        for (hosts, 0..) |h, i| {
-            try w.print("{s} {s} {s}", .{ if (i > 0) "," else "", if (h.host.len > 0) h.host else "the hub (not heard from yet)", @tagName(h.link) });
-            if (h.link != .up and (h.why != null or h.last_seen_ms > 0)) {
-                try w.writeAll(" (");
-                try writeWhy(w, h);
-                var buf: [48]u8 = undefined;
-                if (h.last_seen_ms > 0) try w.print("{s}seen {s}", .{ if (h.why != null) "; " else "", clock.ago(&buf, now_ms, h.last_seen_ms, .short) });
-                try w.writeAll(")");
-            }
-        }
-        try w.writeAll("\n");
+    if (pi.pending > 0) try w.print("  {d} pending", .{pi.pending});
+    if (if (full) pi.subject.len > 0 else subjectTells(pi)) try w.print("  subject {s}", .{pi.subject});
+    if (runs(pi)) {
+        const ago = clock.ago(&buf, now_ms, pi.last_seen_ms, .short);
+        if (ago.len > 0 and !std.mem.eql(u8, ago, "just now")) try w.print("  seen {s}", .{ago});
     }
-    if (omitted > 0) try w.print("+{d} gone with nothing pending and no subject\n", .{omitted});
-    // The state comes only from a peer's own hooks; on a host whose client
-    // config never got them, every peer there reads unknown.
-    if (unknown) try w.writeAll("unknown = its client sends no presence: run `sketerm mcp setup` on its host, for the config dir it runs with\n");
-    if (polling) try w.writeAll(POLLS_LINE ++ "\n");
-    if (running_no_mcp) try w.writeAll(NO_MCP_LINE ++ "\n");
+    if (full and pi.pid > 0) try w.print("  pid {d}", .{pi.pid});
+    if (full and pi.alias.len > 0) try w.print("  {s}", .{pi.address});
+    // Free text last, so every other column keeps its place.
+    try writeNote(w, pi, now_ms);
+    try w.writeAll("\n");
+}
+
+/// The gone peers on one line, the latest first: what each is called, for
+/// how long, and the mail that waits. One with neither mail nor subject is
+/// only counted.
+fn writeGone(arena: std.mem.Allocator, w: *std.Io.Writer, peers: []const peermail.PeerInfo, self: ?SelfLine, now_ms: i64, detail: bool) !void {
+    var gone: std.ArrayList(peermail.PeerInfo) = .empty;
+    var counted: usize = 0;
+    for (peers) |pi| {
+        if (isSelf(pi, self) or runs(pi)) continue;
+        if (!listed(pi)) counted += 1 else if (!detail) try gone.append(arena, pi);
+    }
+    if (gone.items.len == 0 and counted == 0) return;
+    std.mem.sort(peermail.PeerInfo, gone.items, {}, struct {
+        fn later(_: void, x: peermail.PeerInfo, y: peermail.PeerInfo) bool {
+            return x.last_seen_ms > y.last_seen_ms;
+        }
+    }.later);
+    try w.writeAll("gone: ");
+    for (gone.items, 0..) |pi, i| {
+        var buf: [48]u8 = undefined;
+        try w.print("{s}{s}", .{ if (i > 0) ", " else "", label(pi) });
+        if (pi.last_seen_ms > 0) try w.print(" {s}", .{clock.span(&buf, now_ms - pi.last_seen_ms, .short)});
+        if (pi.pending > 0) try w.print(" ({d} pending)", .{pi.pending});
+    }
+    if (counted > 0) try w.print("{s}{d}{s} with nothing pending and no subject", .{ if (gone.items.len > 0) ", " else "", counted, if (gone.items.len > 0) " more" else "" });
+    try w.writeAll("\n");
+}
+
+/// The federation links: every one that is not up or is suspect, and why.
+fn writeLinks(w: *std.Io.Writer, hosts: []const peermail.HostInfo, now_ms: i64) !void {
+    if (hosts.len == 0) return;
+    try w.writeAll("links:");
+    var told: usize = 0;
+    for (hosts) |h| {
+        if (h.link == .up and h.why == null) continue;
+        try w.print("{s} {s} {s}", .{ if (told > 0) "," else "", if (h.host.len > 0) h.host else "the hub (not heard from yet)", @tagName(h.link) });
+        told += 1;
+        if (h.why == null and h.last_seen_ms == 0) continue;
+        try w.writeAll(" (");
+        try writeWhy(w, h);
+        var buf: [48]u8 = undefined;
+        if (h.last_seen_ms > 0) try w.print("{s}seen {s}", .{ if (h.why != null) "; " else "", clock.ago(&buf, now_ms, h.last_seen_ms, .short) });
+        try w.writeAll(")");
+    }
+    if (told == 0) try w.writeAll(" all up") else if (told < hosts.len) try w.writeAll(", the others up");
+    try w.writeAll("\n");
 }
 
 /// What the reader's `you:` line says of the reader as the daemon lists
@@ -937,7 +1040,7 @@ pub fn cli(allocator: std.mem.Allocator, args: []const []const u8) u8 {
                 for (reply.value.hosts, hosts) |h, *l| l.* = hostLine(h);
                 aw.writer.print("{f}\n", .{std.json.fmt(.{ .peers = lines, .hosts = hosts, .federation = @tagName(reply.value.federation) }, .{ .emit_null_optional_fields = false })}) catch return 1;
             } else {
-                writeList(&aw.writer, reply.value.peers, reply.value.hosts, null, clock.wallMs(), o.detail) catch return 1;
+                writeList(arena, &aw.writer, reply.value.peers, reply.value.hosts, null, clock.wallMs(), o.detail) catch return 1;
             }
             say(1, aw.written());
             return 0;
@@ -1446,11 +1549,11 @@ test "the list: a peer's own note ends its row, with its age from an hour on; th
         .{ .address = "p-00000009", .alias = "me", .state = .idle, .live = true, .last_seen_ms = now, .note = "reviewing qq", .note_ms = now },
     };
     var aw: std.Io.Writer.Allocating = .init(a);
-    try writeList(&aw.writer, &peers, &.{}, .{ .address = "p-00000009", .alias = "me", .durable = true, .name_taken = false }, now, false);
+    try writeList(a, &aw.writer, &peers, &.{}, .{ .address = "p-00000009", .alias = "me", .durable = true, .name_taken = false }, now, false);
     try t.expectEqualStrings(
-        \\you: me (p-00000009, durable)  seen as idle  note: reviewing qq
-        \\zenit  working  subject Folio  p-3fa9c2e1  note: landing M015; holding the zenit-cms push
-        \\qq     idle  p-9c04e2d7  note 2h ago: waiting on zenit's review
+        \\you: me  seen as idle  note: reviewing qq
+        \\zenit  working  subject Folio  note: landing M015; holding the zenit-cms push
+        \\qq  idle  note 2h ago: waiting on zenit's review
         \\
     , aw.written());
     const l = listLine(peers[0], false, false);
@@ -1489,13 +1592,13 @@ test "the list: a live peer's subagents and background work follow its state; a 
         .{ .address = "p-9c04e2d7", .alias = "qq", .state = .gone, .pending = 1, .last_seen_ms = now, .work = .{ .subagents = 1 } },
     };
     var aw: std.Io.Writer.Allocating = .init(a);
-    try writeList(&aw.writer, &peers, &.{}, null, now, false);
-    try t.expectEqualStrings("zenit  idle  2 subagents, 1 shell  p-3fa9c2e1\nqq     gone 0s  1 pending  p-9c04e2d7\n", aw.written());
+    try writeList(a, &aw.writer, &peers, &.{}, null, now, false);
+    try t.expectEqualStrings("zenit  idle  2 subagents, 1 shell\ngone: qq 0s (1 pending)\n", aw.written());
     try t.expectEqual(@as(u32, 2), listLine(peers[0], false, false).work.?.subagents);
     try t.expect(listLine(peers[1], false, false).work == null);
 }
 
-test "the list: you once, one state word, rounded facts, gone peers counted, links last" {
+test "the list: you once, what most share once, one state word, by host, the gone on one line, links last" {
     var arena_state = std.heap.ArenaAllocator.init(t.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -1511,29 +1614,31 @@ test "the list: you once, one state word, rounded facts, gone peers counted, lin
     };
     const hosts = [_]peermail.HostInfo{ .{ .host = "dalaran", .link = .down, .last_seen_ms = now - 15 * min, .why = .@"unreachable", .detail = "ssh: connect to host dalaran port 22: Connection refused", .retry_in_ms = 40_000 }, .{ .host = "aeor", .link = .up, .last_seen_ms = now } };
     var aw: std.Io.Writer.Allocating = .init(a);
-    try writeList(&aw.writer, &peers, &hosts, .{ .address = "p-da26a6b5", .durable = true, .name_taken = false }, now, false);
+    try writeList(a, &aw.writer, &peers, &hosts, .{ .address = "p-da26a6b5", .durable = true, .name_taken = false }, now, false);
     try t.expectEqualStrings(
-        \\you: p-da26a6b5 (durable)  seen as idle
-        \\Zenit1              waiting_user  ctx 194k  1 pending
-        \\Artefacts           gone 18m  subject Folio  1 pending
-        \\dalaran/p-b1e7d4aa  working  seen 16m ago  link down (unreachable)
-        \\links: dalaran down (unreachable: ssh: connect to host dalaran port 22: Connection refused; retry in 40s; seen 15m ago), aeor up
-        \\+1 gone with nothing pending and no subject
+        \\you: p-da26a6b5  seen as idle
+        \\unless noted: claude-code, Opus 5.5
+        \\here:
+        \\  Zenit1  waiting_user  ctx 194k  1 pending
+        \\dalaran (link down: unreachable):
+        \\  dalaran/p-b1e7d4aa  working  seen 16m ago
+        \\gone: Artefacts 18m (1 pending), 1 more with nothing pending and no subject
+        \\links: dalaran down (unreachable: ssh: connect to host dalaran port 22: Connection refused; retry in 40s; seen 15m ago), the others up
         \\
     , aw.written());
-    // A model or an app shows only where the peers differ; the working
-    // directory always shows, after the facts; detail adds the pid.
+    // What no two share is in the rows. `detail` gives the gone a row too,
+    // and every row its subject, pid and, where an alias leads, address.
     var other = peers;
     other[4].model = "Haiku 4.5";
     other[4].cwd = "/w/zenit-workspace";
     other[4].pid = 42;
     aw.clearRetainingCapacity();
-    try writeList(&aw.writer, other[1..], &.{}, null, now, false);
-    try t.expectEqualStrings("p-da26a6b5          idle  ctx 194k  Opus 5.5\nArtefacts           gone 18m  subject Folio  1 pending\ndalaran/p-b1e7d4aa  working  Haiku 4.5  /w/zenit-workspace  seen 16m ago  link down (unreachable)\n+1 gone with nothing pending and no subject\n", aw.written());
+    try writeList(a, &aw.writer, other[1..], &.{}, null, now, false);
+    try t.expectEqualStrings("unless noted: claude-code\nhere:\n  p-da26a6b5  idle  ctx 194k  Opus 5.5\ndalaran (link down: unreachable):\n  dalaran/p-b1e7d4aa  working  Haiku 4.5  /w/zenit-workspace  seen 16m ago\ngone: Artefacts 18m (1 pending), 1 more with nothing pending and no subject\n", aw.written());
     try t.expectEqualStrings("/w/zenit-workspace", listLine(other[4], false, false).cwd.?);
     aw.clearRetainingCapacity();
-    try writeList(&aw.writer, other[4..], &.{}, null, now, true);
-    try t.expectEqualStrings("dalaran/p-b1e7d4aa  working  /w/zenit-workspace  seen 16m ago  link down (unreachable)  pid 42\n", aw.written());
+    try writeList(a, &aw.writer, other[2..], &.{}, null, now, true);
+    try t.expectEqualStrings("here:\n  Artefacts  gone 18m  1 pending  subject Folio\ndalaran (link down: unreachable):\n  dalaran/p-b1e7d4aa  working  claude-code  Haiku 4.5  /w/zenit-workspace  seen 16m ago  pid 42\ngone: 1 with nothing pending and no subject\n", aw.written());
     // Every reason reads the same on a host line (`sketerm peer status`):
     // an old daemon names its version; a redial keeps the last failure.
     aw.clearRetainingCapacity();
@@ -1544,9 +1649,9 @@ test "the list: you once, one state word, rounded facts, gone peers counted, lin
     try t.expectEqualStrings("auth failed: me@aeor: Permission denied (publickey).; redialing now", aw.written());
     try t.expectEqualStrings("unreachable", listLine(peers[4], false, false).link_why.?);
     aw.clearRetainingCapacity();
-    try writeList(&aw.writer, &.{}, &.{}, null, now, false);
+    try writeList(a, &aw.writer, &.{}, &.{}, null, now, false);
     try t.expectEqualStrings("no other peers\n", aw.written());
-    // Aliases lead, the address follows last; the reader's own too.
+    // An alias is unique, so it needs no address beside it.
     aw.clearRetainingCapacity();
     const aliased = [_]peermail.PeerInfo{
         .{ .address = "p-3fa9c2e1", .alias = "zenit", .state = .idle, .live = true, .last_seen_ms = now },
@@ -1554,19 +1659,21 @@ test "the list: you once, one state word, rounded facts, gone peers counted, lin
         .{ .address = "dalaran/p-b1e7d4aa", .alias = "zenit-1", .state = .working, .live = true, .last_seen_ms = now, .via_host = "dalaran", .link = .up },
         .{ .address = "p-00000009", .alias = "me", .state = .idle, .live = true, .last_seen_ms = now },
     };
-    try writeList(&aw.writer, &aliased, &.{}, .{ .address = "p-00000009", .alias = "me", .durable = true, .name_taken = false }, now, false);
+    try writeList(a, &aw.writer, &aliased, &.{}, .{ .address = "p-00000009", .alias = "me", .durable = true, .name_taken = false }, now, false);
     try t.expectEqualStrings(
-        \\you: me (p-00000009, durable)  seen as idle
-        \\zenit    idle  p-3fa9c2e1
-        \\qq       gone 18m  subject Folio  12 pending  p-da26a6b5
-        \\zenit-1  working  dalaran/p-b1e7d4aa
+        \\you: me  seen as idle
+        \\here:
+        \\  zenit  idle
+        \\dalaran:
+        \\  zenit-1  working
+        \\gone: qq 18m (12 pending)
         \\
     , aw.written());
     try t.expectEqualStrings("zenit", listLine(aliased[0], false, false).alias.?);
     // A live peer with no presence says why once.
     aw.clearRetainingCapacity();
-    try writeList(&aw.writer, &.{.{ .address = "aeor/s85382-4", .state = .unknown, .live = true, .last_seen_ms = now }}, &.{}, null, now, false);
-    try t.expect(std.mem.startsWith(u8, aw.written(), "aeor/s85382-4  unknown\nunknown = its client sends no presence"));
+    try writeList(a, &aw.writer, &.{.{ .address = "aeor/s85382-4", .state = .unknown, .live = true, .last_seen_ms = now }}, &.{}, null, now, false);
+    try t.expect(std.mem.startsWith(u8, aw.written(), "aeor:\n  aeor/s85382-4  unknown\nunknown = its client sends no presence"));
     // The JSON lines keep every fact.
     const l = listLine(.{ .address = "bob", .state = .unknown, .live = false, .last_notification = "idle_prompt" }, false, true);
     try t.expect(l.attention == null);
@@ -1576,21 +1683,71 @@ test "the list: you once, one state word, rounded facts, gone peers counted, lin
     try t.expect(listLine(.{ .address = "carol" }, false, false).subject == null);
     // A peer that polls is marked, and the mark explained once.
     aw.clearRetainingCapacity();
-    try writeList(&aw.writer, &.{ .{ .address = "zenit", .state = .idle, .live = true, .polls = true, .last_seen_ms = now }, .{ .address = "qq", .state = .idle, .live = true, .polls = true, .last_seen_ms = now } }, &.{}, null, now, false);
-    try t.expectEqualStrings("zenit  idle  polls\nqq     idle  polls\n" ++ POLLS_LINE ++ "\n", aw.written());
+    try writeList(a, &aw.writer, &.{ .{ .address = "zenit", .state = .idle, .live = true, .polls = true, .last_seen_ms = now }, .{ .address = "qq", .state = .idle, .live = true, .polls = true, .last_seen_ms = now } }, &.{}, null, now, false);
+    try t.expectEqualStrings("zenit  idle  polls\nqq  idle  polls\n" ++ POLLS_LINE ++ "\n", aw.written());
     try t.expect(listLine(.{ .address = "zenit", .live = true, .polls = true }, false, false).polls.?);
     try t.expect(listLine(.{ .address = "zenit", .live = false, .polls = true }, false, false).polls == null);
     // The reader's own line says how the daemon lists it: polling, with
     // mail waiting, or without a live server at all.
     aw.clearRetainingCapacity();
-    try writeList(&aw.writer, &.{.{ .address = "p-00000009", .state = .idle, .live = true, .polls = true, .pending = 2, .last_seen_ms = now }}, &.{}, .{ .address = "p-00000009", .durable = true, .name_taken = false }, now, false);
-    try t.expectEqualStrings("you: p-00000009 (durable)  seen as idle, polls, 2 pending\nno other peers\n", aw.written());
+    try writeList(a, &aw.writer, &.{.{ .address = "p-00000009", .state = .idle, .live = true, .polls = true, .pending = 2, .last_seen_ms = now }}, &.{}, .{ .address = "p-00000009", .durable = true, .name_taken = false }, now, false);
+    try t.expectEqualStrings("you: p-00000009  seen as idle, polls, 2 pending\nno other peers\n", aw.written());
     aw.clearRetainingCapacity();
-    try writeList(&aw.writer, &.{.{ .address = "p-00000009", .state = .gone, .last_seen_ms = now }}, &.{}, .{ .address = "p-00000009", .durable = true, .name_taken = false }, now, false);
-    try t.expectEqualStrings("you: p-00000009 (durable)  seen as gone: no live server holds this address, so mail to you is queued\nno other peers\n", aw.written());
+    try writeList(a, &aw.writer, &.{.{ .address = "p-00000009", .state = .gone, .last_seen_ms = now }}, &.{}, .{ .address = "p-00000009", .durable = true, .name_taken = false }, now, false);
+    try t.expectEqualStrings("you: p-00000009  seen as gone: no live server holds this address, so mail to you is queued\nno other peers\n", aw.written());
     aw.clearRetainingCapacity();
-    try writeList(&aw.writer, &.{}, &.{}, .{ .address = "", .durable = false, .name_taken = false }, now, false);
+    try writeList(a, &aw.writer, &.{}, &.{}, .{ .address = "", .durable = false, .name_taken = false }, now, false);
     try t.expectEqualStrings("you: (not registered yet)\nno other peers\n", aw.written());
+}
+
+test "the list: a row says only what is its own" {
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const now: i64 = 10_000_000_000;
+    const hour: i64 = 3_600_000;
+    const peers = [_]peermail.PeerInfo{
+        .{ .address = "p-1", .alias = "kozze", .subject = "Kozze", .app = "claude-code", .model = "Opus 5.6", .cwd = "/w/zenit", .state = .idle, .live = true, .last_seen_ms = now },
+        .{ .address = "archdev/p-2", .alias = "hohenheim-1", .subject = "Hohenheim", .app = "claude-code", .model = "Opus 5.6", .cwd = "/w/zenit", .state = .working, .live = true, .last_seen_ms = now, .via_host = "archdev", .link = .up },
+        .{ .address = "archdev/p-3", .alias = "ampcove-1", .subject = "Proteus", .app = "claude-code", .model = "Fable 5.2", .cwd = "/w/zenit", .state = .working, .live = true, .last_seen_ms = now, .via_host = "archdev", .link = .up },
+        // Nothing is known of its model: the usual one must not be read into it.
+        .{ .address = "archdev/p-4", .alias = "basalt", .app = "claude-code", .cwd = "/w/minecraft", .state = .idle, .live = true, .last_seen_ms = now, .via_host = "archdev", .link = .up },
+        .{ .address = "p-5", .alias = "alice", .subject = "Alice", .state = .gone, .last_seen_ms = now - 96 * hour },
+        .{ .address = "archdev/p-6", .alias = "relief", .subject = "Relief", .state = .gone, .pending = 1, .last_seen_ms = now - 26 * hour, .via_host = "archdev", .link = .up },
+    };
+    const hosts = [_]peermail.HostInfo{ .{ .host = "archdev", .link = .up, .last_seen_ms = now }, .{ .host = "dalaran", .link = .up, .last_seen_ms = now } };
+    var aw: std.Io.Writer.Allocating = .init(a);
+    try writeList(a, &aw.writer, &peers, &hosts, null, now, false);
+    try t.expectEqualStrings(
+        \\unless noted: claude-code, Opus 5.6, /w/zenit
+        \\here:
+        \\  kozze  idle
+        \\archdev:
+        \\  hohenheim-1  working
+        \\  ampcove-1  working  Fable 5.2  subject Proteus
+        \\  basalt  idle  model ?  /w/minecraft
+        \\gone: relief 26h (1 pending), alice 4d
+        \\links: all up
+        \\
+    , aw.written());
+    aw.clearRetainingCapacity();
+    try writeList(a, &aw.writer, peers[4..], &hosts, null, now, true);
+    try t.expectEqualStrings("here:\n  alice  gone 4d  subject Alice  p-5\narchdev:\n  relief  gone 26h  1 pending  subject Relief  archdev/p-6\nlinks: all up\n", aw.written());
+    // Two that go by one name, which only a hub from before aliases allows.
+    aw.clearRetainingCapacity();
+    try writeList(a, &aw.writer, &.{ .{ .address = "p-1", .alias = "qq", .state = .idle, .live = true, .last_seen_ms = now }, .{ .address = "p-2", .alias = "qq", .state = .idle, .live = true, .last_seen_ms = now } }, &.{}, null, now, false);
+    try t.expectEqualStrings("qq  idle  p-1\nqq  idle  p-2\n", aw.written());
+    // A subject repeats the alias, or it does not.
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "zenit", "Zenit", false },
+        .{ "qq-archdev", "\u{2301} Qq @ archdev", false },
+        .{ "zenit-12", "Zenit", false },
+        .{ "zenit-workspace", "Zenit", true },
+        .{ "zenit", "Proteus", true },
+        .{ "", "Zenit", true },
+        .{ "zenit", "", false },
+        .{ "zenit", "\u{e9}", true },
+    }) |case| try t.expectEqual(case[2], subjectTells(.{ .address = "p-1", .alias = case[0], .subject = case[1] }));
 }
 
 test "retract: the id or nothing, whoever it runs as; the list and each outcome in plain words" {

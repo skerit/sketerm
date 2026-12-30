@@ -1129,7 +1129,7 @@ fn peerList(arena: std.mem.Allocator, args: std.json.Value) ![]const u8 {
         try res.raw("hosts", try jsonOf(arena, hosts));
     }
     var aw: std.Io.Writer.Allocating = .init(arena);
-    try peer_cli.writeList(&aw.writer, reply.value.peers, reply.value.hosts, .{ .address = link.address, .alias = link.alias, .durable = link.durable, .name_taken = link.name_taken }, clock.wallMs(), detail);
+    try peer_cli.writeList(arena, &aw.writer, reply.value.peers, reply.value.hosts, .{ .address = link.address, .alias = link.alias, .durable = link.durable, .name_taken = link.name_taken }, clock.wallMs(), detail);
     try res.text(std.mem.trimEnd(u8, aw.written(), "\n"));
     return res.finish();
 }

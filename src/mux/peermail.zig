@@ -95,6 +95,12 @@ pub const GONE_KEEP_MS: i64 = 6 * 3_600_000;
 /// How long a gone durable mailbox holding nothing but a subject is kept,
 /// so a session returning within it still finds what its user set.
 pub const GONE_SUBJECT_KEEP_MS: i64 = 7 * 24 * 3_600_000;
+/// How long after a start nothing is forgotten (wall ms): the sessions that
+/// run register again within seconds, those of a computer that was off
+/// when their user starts them.
+pub const LOAD_GRACE_MS: i64 = 3_600_000;
+/// How old the time a server was last here may get on disk while it is.
+const SEEN_KEEP_MS: i64 = 24 * 3_600_000;
 /// Gone non-durable addresses remembered (`not_durable_gone`).
 pub const GONE_RING: usize = 256;
 /// Message ids are this prefix plus `ID_CHARS` alphabet characters.
@@ -892,7 +898,8 @@ const Box = struct {
 
     /// Wall ms of its last sign of life, never before `floor`.
     fn lastActive(self: *const Box, floor: i64) i64 {
-        var at = @max(floor, @max(self.last_seen_ms, self.hook_ms));
+        var at = @max(self.last_seen_ms, self.hook_ms);
+        if (at == 0) at = floor;
         for (self.expired[0..self.expired_len]) |e| at = @max(at, e.expired_ms);
         return at;
     }
@@ -1472,7 +1479,7 @@ pub const Store = struct {
             eff_durable = true;
             self.touchFile(box);
         }
-        box.last_seen_ms = now;
+        self.isHere(box, now);
         box.hook_ms = 0;
         self.goneRemove(effective);
 
@@ -1598,7 +1605,7 @@ pub const Store = struct {
         errdefer self.allocator.free(owned);
         const box = try self.ensureBox(owned, durable);
         if (box.durable) self.touchFile(box);
-        box.last_seen_ms = now;
+        self.isHere(box, now);
         box.hook_ms = 0;
         self.goneRemove(owned);
         const anon = p.address;
@@ -2012,11 +2019,15 @@ pub const Store = struct {
     /// `GONE_SUBJECT_KEEP_MS`); its session registers the address afresh.
     fn pruneGone(self: *Store, now: i64) void {
         const keep = if (self.ttl_ms > 0) self.ttl_ms else GONE_KEEP_MS;
+        const settled = now - self.loaded_ms >= @min(keep, LOAD_GRACE_MS);
         var i: usize = 0;
         while (i < self.boxes.items.len) {
             const b = self.boxes.items[i];
             const limit = if (b.subject.len > 0) @max(keep, GONE_SUBJECT_KEEP_MS) else keep;
-            if (!b.durable or b.isRoute() or b.items.items.len > 0 or self.livePeer(b.address) != null or
+            const live = b.durable and self.livePeer(b.address) != null;
+            // After a crash this is all that tells how long it is gone.
+            if (live and now - b.last_seen_ms >= SEEN_KEEP_MS) self.isHere(b, now);
+            if (!b.durable or b.isRoute() or b.items.items.len > 0 or live or !settled or
                 now - b.lastActive(self.loaded_ms) < limit)
             {
                 i += 1;
@@ -2024,6 +2035,13 @@ pub const Store = struct {
             }
             self.dropBox(b);
         }
+    }
+
+    /// `b`'s server is here at `now`; noted on disk once a day.
+    fn isHere(self: *Store, b: *Box, now: i64) void {
+        const stale = now - b.last_seen_ms >= SEEN_KEEP_MS;
+        b.last_seen_ms = now;
+        if (stale) self.writeMeta(b);
     }
 
     // ----------------------------------------------------------- views
@@ -3942,6 +3960,11 @@ pub const Store = struct {
             self.loadFile(address);
         }
         self.migrateLegacy();
+        // One from before the time was kept: its week starts now, once.
+        for (self.boxes.items) |b| if (b.durable and !b.isRoute() and b.last_seen_ms == 0) {
+            b.last_seen_ms = now;
+            self.writeMeta(b);
+        };
         const lost = self.ledger.load();
         if (lost > 0) self.warnf("peermail: {s}: {d} unreadable line(s) skipped", .{ self.ledger.path, lost });
         self.matchLedger();
@@ -5417,8 +5440,8 @@ test "gone mailboxes holding nothing are forgotten: after the TTL, a week with a
         try t.expect(try listsAddress(&s, "Empty", 3000));
         s.deregister(5, 3000);
     }
-    // 6. A restart keeps when each server left, and gives every loaded
-    // mailbox a full keep from the load before it can be forgotten.
+    // 6. A restart keeps when each server left. It starts no new time, but
+    // forgets nothing for a moment either: every session looks gone then.
     var s = try Store.init(t.allocator, .{ .dir = td.path(), .host = "h", .ttl_ms = 1000, .emit = rec.emit() });
     defer s.deinit();
     s.load(10_000);
@@ -5433,13 +5456,54 @@ test "gone mailboxes holding nothing are forgotten: after the TTL, a week with a
     try t.expect(!try listsAddress(&s, "Empty", 11_000));
     try t.expect(try listsAddress(&s, "Titled", 11_000));
     try t.expect(try listsAddress(&s, "Mail", 11_000));
+    const titled = 100 + GONE_SUBJECT_KEEP_MS;
+    s.sweep(titled - 1);
+    try t.expect(try listsAddress(&s, "Titled", titled - 1));
+    s.sweep(titled);
+    try t.expect(!try listsAddress(&s, "Titled", titled));
     const week = 10_000 + GONE_SUBJECT_KEEP_MS;
     s.sweep(week);
-    try t.expect(!try listsAddress(&s, "Titled", week));
     // 7. After its week the message goes; its tombstone holds Mail one TTL more.
     try t.expect(try listsAddress(&s, "Mail", week));
     s.sweep(week + 1000);
     try t.expect(!try listsAddress(&s, "Mail", week + 1000));
+}
+
+test "a daemon that starts every day forgets what is gone for a week all the same" {
+    var td = pathz.TempDir.make("peermail-restarts") orelse return error.SkipZigTest;
+    defer td.remove();
+    var rec = Rec.init();
+    defer rec.deinit();
+    const day: i64 = 24 * 3_600_000;
+    const opts: Options = .{ .dir = td.path(), .host = "h", .ttl_ms = 6 * 3_600_000, .emit = rec.emit() };
+    {
+        var s = try Store.init(t.allocator, opts);
+        defer s.deinit();
+        s.load(0);
+        for ([_][]const u8{ "Gone", "Stays" }, 1..) |name, conn| {
+            try s.register(@intCast(conn), reg(name, true), 100);
+            try s.setSubject(name, name);
+        }
+        s.deregister(1, 200);
+        // Stays runs on for days; then the computer loses power.
+        s.sweep(4 * day);
+    }
+    var n: i64 = 5;
+    while (n <= 6) : (n += 1) {
+        var s = try Store.init(t.allocator, opts);
+        defer s.deinit();
+        s.load(n * day);
+        s.sweep(n * day + LOAD_GRACE_MS);
+        try t.expect(try listsAddress(&s, "Gone", n * day));
+    }
+    var s = try Store.init(t.allocator, opts);
+    defer s.deinit();
+    s.load(8 * day);
+    s.sweep(8 * day + LOAD_GRACE_MS - 1);
+    try t.expect(try listsAddress(&s, "Gone", 8 * day));
+    s.sweep(8 * day + LOAD_GRACE_MS);
+    try t.expect(!try listsAddress(&s, "Gone", 8 * day + LOAD_GRACE_MS));
+    try t.expect(try listsAddress(&s, "Stays", 8 * day + LOAD_GRACE_MS));
 }
 
 test "durable mailboxes survive a restart: append, compaction on ack, unreadable lines skipped" {

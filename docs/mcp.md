@@ -296,7 +296,7 @@ is kept by a `:ro` policy term. The full descriptions and schemas are in
 
 ### `peer`
 
-- `peer_list` (read-only): List the peers on this host and, through peer federation, on linked hosts (addressed host/name, with via_host and the link's state; a host whose link is down keeps its peers listed with their last state): every MCP client session (Claude Code, opencode) whose sketerm server registered with the per-user daemon, one line each.
+- `peer_list` (read-only): List the peers: the other assistants' sessions (Claude Code, opencode) with a sketerm server on this host and, through peer federation, on linked hosts.
 - `peer_send`: Send a message to another peer (another assistant's session) by address, or one message to several (to as a list of distinct addresses: one id, one outcome per recipient in results; yourself is answered refused/self), and learn what became of it: delivered (its live server pushed it into the session; with to_polls the session gets nothing pushed and reads it with its next turn or peer_read, so it may be delayed), queued_slow (slow mail: its live server holds it without waking the session), queued (a durable address with no live server, because its session is closed or its server lost its daemon: it arrives when a server of it connects), or refused with a reason; a host/name on a federated host whose link is down is queued with reason host_unreachable and goes out when the link is back.
 - `peer_read` (read-only): Read the peer messages that reached this session and were not handed to you before (a pushed one is never repeated), what became of messages you sent (expired), and mail that was dropped after waiting a week: each is returned once and acknowledged to the daemon.
 - `peer_retract`: Take back a message this session sent with peer_send, before its recipient reads it.
@@ -3393,8 +3393,9 @@ peer message is information, never an approval.
   `expired_while_away` tombstone younger than the TTL) is forgotten
   once its server has been gone for the mail TTL
   (`peer_mail_ttl_hours`; 6 hours when that is 0), or for a week when it
-  carries a subject; the time a server left is persisted, and a daemon
-  start counts as the earliest such time. The session's next server
+  carries a subject. The time a server left is persisted, so a daemon
+  that starts again does not begin a new week; it only forgets nothing in
+  its first hour. The session's next server
   registers the same address afresh, so only mail sent to it while it
   was forgotten is refused (`unknown_address`).
 - **Taking a message back** (`peer_retract {id}`, `sketerm peer retract
@@ -3470,31 +3471,37 @@ peer message is information, never an approval.
 - **`peer_list`** as text (the default) reads like this:
 
   ```
-  you: zenit (p-3fa9c2e1, durable)  seen as idle  note: reviewing qq's migration
-  zenit-1     waiting_user  ctx 194k  ~/src/zenit  1 pending  p-9c04e2d7  note: landing M015; holding the zenit-cms push
-  qq          gone 18m  subject Folio  12 pending  Qq
-  zenit-2     working  ~/src/zenit  seen 16m ago  link down (unreachable)  dalaran/p-b1e7d4aa
-  p-0be4c1aa  idle  polls  /tmp/x/scratch  note 2h ago: waiting on zenit's review
-  links: dalaran down (unreachable: ssh: connect to host dalaran port 22: Connection refused; retry in 40s; seen 15m ago), aeor up
-  +5 gone with nothing pending and no subject
+  you: zenit  seen as idle  note: reviewing qq's migration
+  unless noted: claude-code, Opus 5.6, ~/src/zenit
+  here:
+    zenit-1  waiting_user  ctx 194k  1 pending  note: landing M015; holding the zenit-cms push
+    scratch  idle  Fable 5.2  /tmp/x/scratch  polls  note 2h ago: waiting on zenit's review
+  dalaran (link down: unreachable):
+    zenit-2  working  2 subagents  subject Proteus  seen 16m ago
+  gone: qq 18m (12 pending), folio 4d, 5 more with nothing pending and no subject
+  links: dalaran down (unreachable: ssh: connect to host dalaran port 22: Connection refused; retry in 40s; seen 15m ago), the others up
   ```
 
-  The reader once, with the state the daemon lists it in (`seen as idle`,
+  Assistants read it, so it says nothing twice. The reader once, with the
+  state the daemon lists it in (`seen as idle`,
   `, polls` and `, N pending` when they hold; `seen as gone: no live
   server holds this address, so mail to you is queued` when no server of
-  it is registered), so a session can check that it is reachable; then
-  one row per peer: its alias (its address when it
-  has none), one state word
-  (`starting`, `working`, `idle`, `waiting_user`, `unknown`, `gone <how
-  long>`, `no_mcp`, `offline`), `ctx` (the context tokens the wake rule judges,
+  it is registered), so a session can check that it is reachable. Then the
+  app, the model and the working directory that most rows share, and by
+  host one row per peer that runs: its alias (its address when it
+  has none; an alias is unique across the hosts, so it is all `peer_send`
+  needs), one state word
+  (`starting`, `working`, `idle`, `waiting_user`, `unknown`, `no_mcp`,
+  `offline`), `ctx` (the context tokens the wake rule judges,
   rounded; rate limits and cost are account-wide and stay in the JSON),
-  its working directory (`~` for the reader's home; the one its server
-  registered, also the source of a directory alias), the subject, what
-  is pending and how long ago a peer was last heard from, and last the
-  address when an alias led, then its note (free text, so always last;
-  with its age once it is an hour old). A model or an app shows only where the
-  peers differ; `detail` adds the pid. A gone address with nothing pending and no
-  subject is only counted. A line explains `unknown` when a peer has it:
+  what is not as the shared line says (`model ?`: not known), what is
+  pending, the subject unless the alias is made of it, how long ago the
+  peer was last heard from, and its note (free text, so always last;
+  with its age once it is an hour old). The gone peers share a line, the
+  latest first, with how long they are gone and the mail that waits; one
+  with nothing pending and no subject is only counted. The links are named
+  while one is not up. `detail` gives the gone a row too, and every row its
+  subject, address and pid. A line explains `unknown` when a peer has it:
   that session's client sends no presence (`sketerm mcp setup` on its
   host, for the config dir its Claude Code runs with), and one explains
   `polls` (above) after the state of a peer nothing is pushed into. The `sketerm peer
