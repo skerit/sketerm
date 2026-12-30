@@ -16,11 +16,11 @@
 //! pushes it to its viewers as `session_meta` `peer`. A viewer's
 //! `peer_subject` comes back the other way as control `'P'`.
 //!
-//! Aliases: a live peer is offered its session's user title
-//! (`sessionTitle`; only a pane address `p-` has a session here) when it
+//! Aliases: a live peer is offered what its session is called
+//! (`sessionNames`; only a pane address `p-` has a session here) when it
 //! registers and whenever a worker's name or title changes; the store
-//! decides what the title or, without one, the peer's working directory
-//! gives (`peermail.Store.offerTitle`). A viewer's title of the session
+//! decides what the name, the title or, without either, the peer's working
+//! directory gives (`peermail.Store.offerNames`). A viewer's title of the session
 //! arrives on the worker as `peer_subject` `title` and reaches the broker
 //! with the worker's metadata push.
 
@@ -135,7 +135,7 @@ pub fn sweep(d: *Daemon) void {
     s.beat(wall, now);
     const sig = workersSignature(d);
     if (s.roster_gen != d.peers.mapped_gen or sig != d.peers.mapped_sig) {
-        offerTitles(d, s, wall);
+        offerAllNames(d, s, wall);
         d.peers.mapped_gen = s.roster_gen;
         d.peers.mapped_sig = sig;
         remap(d, s);
@@ -232,7 +232,7 @@ pub fn handleRegister(d: *Daemon, cl: *Client, payload: []const u8) void {
         error.BadAddress => "peer_register: the address is not a peer name (1-64 of A-Za-z0-9._-, no host)",
         error.NotRegistered, error.OutOfMemory, error.NoEntropy, error.TooManyRecipients => "peer_register failed on the broker",
     }, "peer_register");
-    if (s.addressOf(cl.id)) |addr| offerTitle(d, s, addr, now);
+    if (s.addressOf(cl.id)) |addr| offerNames(d, s, addr, now);
     queueList(d, s, cl, 0);
     s.flush(cl.id, now);
 }
@@ -493,41 +493,42 @@ fn setUserTitle(d: *Daemon, title: []const u8) void {
     session.user_title = owned;
 }
 
-/// The title a session's peer takes its alias and default subject from:
-/// the one a person gave it (`user_title`: a viewer's pane or tab title,
-/// or a spawner's fixed title), else its name unless sketerm minted that
-/// (`sessname.isMinted`); never the title its program sets. Null = none.
-pub fn sessionTitle(name: []const u8, user_title: []const u8) ?[]const u8 {
-    if (user_title.len > 0) return user_title;
-    if (name.len == 0 or sessname.isMinted(name)) return null;
-    return name;
+/// What a person or a spawner calls a session, for its peer's alias: its
+/// name unless sketerm made that up, and `user_title` (a viewer's pane or
+/// tab title, or a spawner's fixed title); never the title its program
+/// sets. A sub-agent's session is named by its id, which stands back for
+/// the name the agent was given, its title.
+pub fn sessionNames(name: []const u8, user_title: []const u8) peermail.Names {
+    const made_up = sessname.isMinted(name) or (user_title.len > 0 and sessname.isAgentId(name));
+    return .{ .name = if (made_up) "" else name, .title = user_title };
 }
 
-/// The user title of the session whose pane address `address` is (`p-`
-/// and the first hex of its origin id), null for any other address.
-fn sessionTitleOf(d: *Daemon, address: []const u8) ?[]const u8 {
+/// The names of the session whose pane address `address` is (`p-` and the
+/// first hex of its origin id); null for any other address, and while no
+/// worker of that session is known.
+fn sessionNamesOf(d: *Daemon, address: []const u8) ?peermail.Names {
     if (!peeraddr.isPaneName(address) or address.len != peeraddr.PANE_NAME_LEN) return null;
     const prefix = address[peeraddr.PANE_PREFIX.len..];
     for (d.workers.items) |w| {
         if (w.dead or !std.mem.startsWith(u8, &w.origin_id, prefix)) continue;
-        return sessionTitle(w.name, w.user_title orelse "");
+        return sessionNames(w.name, w.user_title orelse "");
     }
     return null;
 }
 
-fn offerTitle(d: *Daemon, s: *peermail.Store, address: []const u8, now: i64) void {
-    s.offerTitle(address, sessionTitleOf(d, address) orelse "", now) catch log.warn("peermail: out of memory offering {s} its default alias", .{address});
+fn offerNames(d: *Daemon, s: *peermail.Store, address: []const u8, now: i64) void {
+    s.offerNames(address, sessionNamesOf(d, address), now) catch log.warn("peermail: out of memory offering {s} its default alias", .{address});
 }
 
-/// Every live peer of this host is offered its session's title (only a
-/// first alias or title changes anything, `peermail.Store.offerTitle`).
-fn offerTitles(d: *Daemon, s: *peermail.Store, now: i64) void {
+/// Every live peer of this host is offered what its session is called now
+/// (`peermail.Store.offerNames` decides whether that changes anything).
+fn offerAllNames(d: *Daemon, s: *peermail.Store, now: i64) void {
     var arena: std.heap.ArenaAllocator = .init(d.allocator);
     defer arena.deinit();
     const live = livePeers(arena.allocator(), s) catch return;
     for (live) |p| {
         const addr = arena.allocator().dupe(u8, p.address) catch return;
-        offerTitle(d, s, addr, now);
+        offerNames(d, s, addr, now);
     }
 }
 
@@ -638,7 +639,7 @@ fn livePeers(arena: std.mem.Allocator, s: *peermail.Store) error{OutOfMemory}![]
     return out.items;
 }
 
-/// What `remap` and `offerTitles` depend on besides the store: which
+/// What `remap` and `offerAllNames` depend on besides the store: which
 /// workers run which child, under which name and title.
 fn workersSignature(d: *Daemon) u64 {
     var h = std.hash.Wyhash.init(0);
@@ -988,19 +989,25 @@ test "only the per-user daemon federates: a private broker with the same config 
     try t.expect(federationRole(&both, "box", true).off == .hub_and_callin);
 }
 
-test "a session's peer title: a viewer's or spawner's title, else its name unless sketerm minted it" {
+test "a session's names for its peer: its own unless sketerm made it up, then its title, then its folder" {
     const t = std.testing;
-    // Headless or GUI alike: a session someone named gives its name.
-    try t.expectEqualStrings("zenit", sessionTitle("zenit", "").?);
-    try t.expectEqualStrings("agent-claude-k3f9", sessionTitle("agent-claude-k3f9", "").?);
-    // A title a person gave wins over any name.
-    try t.expectEqualStrings("Zenit", sessionTitle("s85382-27", "Zenit").?);
-    try t.expectEqualStrings("Qq", sessionTitle("work", "Qq").?);
-    // Minted names give nothing.
-    try t.expect(sessionTitle("s85382-27", "") == null);
-    try t.expect(sessionTitle("mcpterm-4242-1", "") == null);
-    try t.expect(sessionTitle("mcpapp-4242-3", "") == null);
-    try t.expect(sessionTitle("", "") == null);
+    var buf: [peeraddr.SLUG_MAX]u8 = undefined;
+    for ([_]struct { []const u8, []const u8, []const u8 }{
+        // Headless or GUI alike: the name somebody gave comes first.
+        .{ "zenit", "", "zenit" },
+        .{ "Work", "Qq", "work" },
+        .{ "s85382-27", "Zenit", "zenit" },
+        // A sub-agent goes by the name it was given, else by its id.
+        .{ "agent-claude-k3f9", "Look up kozze", "look-up-kozze" },
+        .{ "agent-claude-k3f9", "", "agent-claude-k3f9" },
+        // Minted names give nothing.
+        .{ "s85382-27", "", "shop" },
+        .{ "mcpterm-4242-1", "", "shop" },
+        .{ "mcpapp-4242-3", "", "shop" },
+        .{ "", "", "shop" },
+        // A name without a slug of its own leaves it to the title.
+        .{ "p-dead", "Zenit", "zenit" },
+    }) |case| try t.expectEqualStrings(case[2], peermail.defaultAlias(&buf, sessionNames(case[0], case[1]), "/home/me/shop/").?.slug);
 }
 
 test "the TTL override accepts only non-negative integers" {

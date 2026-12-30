@@ -14,9 +14,9 @@
 //!   5. (light theme only: it is not about colours) the user titles the
 //!      pane through Set Pane Title…, a real `sketerm mcp` starts in the
 //!      pane's shell, and `sketerm peer list` shows it at the address
-//!      `p-<the session's origin id>` with the pane title as its subject;
-//!      re-titling the pane leaves that subject alone, and once the user
-//!      clears it the pane does not apply its title again.
+//!      `p-<the session's origin id>` with an alias made of the pane's
+//!      title and no subject; the subject the user sets is left alone when
+//!      the pane is titled anew, and so is the alias.
 //!
 //! The chip's and the popover's text must also READ: each word's glyphs
 //! against the background behind them, at WCAG AA. There is one part
@@ -330,12 +330,13 @@ fn run() !void {
     _ = try looks("4-gone", "titlebar or badge still shown after the record left", .{ .bar = false });
     rig.say("PASS 4: record removed, chip + badge + titlebar hidden -> zig-out/smoke-agents-gui-<theme>-4-gone.png", .{});
 
-    // ── 5. the peer in the pane: its address and default subject ──
+    // ── 5. the peer in the pane: its address, alias and subject ──
     if (theme == .light) try peerInPane(session);
     rig.say("all stages passed", .{});
 }
 
 const PEER_TITLE = "Zenit work";
+const PEER_ALIAS = "zenit-work";
 const PEER_RETITLE = "Renamed pane";
 
 /// The user's path: the pane menu's "Set Pane Title…" (dispatched by its
@@ -372,31 +373,37 @@ fn sketerm(comptime fmt: []const u8, args: anytype) ![]const u8 {
     return buf[0..c.fread(buf.ptr, 1, buf.len, f)];
 }
 
-/// The subject `sketerm peer list --json` shows for the live peer
-/// `address`: null while no such live peer is listed, "" when it has none.
-fn listedSubject(address: []const u8) !?[]const u8 {
-    const Listed = struct { peers: []const struct { address: []const u8, live: bool = false, subject: ?[]const u8 = null } = &.{} };
-    const listed = std.json.parseFromSliceLeaky(Listed, rig.arena, try sketerm("peer list --json", .{}), .{ .ignore_unknown_fields = true }) catch return null;
-    for (listed.peers) |peer| if (peer.live and std.mem.eql(u8, peer.address, address)) return peer.subject orelse "";
+/// What `sketerm peer list --json` shows of a live peer; "" = none.
+const Shown = struct { address: []const u8, live: bool = false, alias: []const u8 = "", subject: []const u8 = "" };
+
+/// The live peer `address`; null while no such one is listed.
+fn listed(address: []const u8) !?Shown {
+    const List = struct { peers: []const Shown = &.{} };
+    const list = std.json.parseFromSliceLeaky(List, rig.arena, try sketerm("peer list --json", .{}), .{ .ignore_unknown_fields = true }) catch return null;
+    for (list.peers) |peer| if (peer.live and std.mem.eql(u8, peer.address, address)) return peer;
     return null;
 }
 
-/// Wait until the peer at `address` has `want` as its subject.
-fn subjectBecomes(address: []const u8, want: []const u8) !void {
-    var wait = rig.within(10_000);
-    var last: ?[]const u8 = null;
-    while (wait.more()) {
-        last = try listedSubject(address);
-        if (last) |s| if (std.mem.eql(u8, s, want)) return;
-    }
-    return rig.fail("the peer at the pane's address {s} has subject '{s}', not '{s}'", .{ address, last orelse "(no such peer)", want });
+fn isShown(s: Shown, alias: []const u8, subject: []const u8) bool {
+    return std.mem.eql(u8, s.alias, alias) and std.mem.eql(u8, s.subject, subject);
 }
 
-/// After time enough to change it, the subject is still `want`.
-fn subjectStays(address: []const u8, want: []const u8, after: []const u8) !void {
+/// Wait until the peer at `address` has `alias` and `subject`.
+fn becomes(address: []const u8, alias: []const u8, subject: []const u8) !void {
+    var wait = rig.within(10_000);
+    var last: Shown = .{ .address = "", .alias = "(no such peer)" };
+    while (wait.more()) {
+        last = (try listed(address)) orelse continue;
+        if (isShown(last, alias, subject)) return;
+    }
+    return rig.fail("the peer at the pane's address {s} is '{s}' about '{s}', not '{s}' about '{s}'", .{ address, last.alias, last.subject, alias, subject });
+}
+
+/// After time enough to change them, both are as they were.
+fn stays(address: []const u8, alias: []const u8, subject: []const u8, after: []const u8) !void {
     rig.pump(2_000);
-    const now = (try listedSubject(address)) orelse return rig.fail("the pane's peer left after {s}", .{after});
-    if (!std.mem.eql(u8, now, want)) return rig.fail("{s} changed the peer's subject to '{s}'", .{ after, now });
+    const now = (try listed(address)) orelse return rig.fail("the pane's peer left after {s}", .{after});
+    if (!isShown(now, alias, subject)) return rig.fail("after {s} the peer is '{s}' about '{s}'", .{ after, now.alias, now.subject });
 }
 
 fn peerInPane(session: Session) !void {
@@ -408,18 +415,14 @@ fn peerInPane(session: Session) !void {
     // so it inherits the session's origin id and runs in its process tree.
     try setPaneTitle(session.name, PEER_TITLE);
     try rig.tell(.{ .cmd = "send-text", .data = try std.fmt.allocPrint(rig.arena, "sleep 300 | '{s}' mcp --shared --no-record >/dev/null 2>&1\r", .{bindir.path(.sketerm)}) });
-    try subjectBecomes(address, PEER_TITLE);
-    rig.say("PASS 5a: the pane's peer is {s} with subject '{s}'", .{ address, PEER_TITLE });
+    try becomes(address, PEER_ALIAS, "");
+    rig.say("PASS 5a: the pane's peer is {s}, '{s}', and its title is no subject", .{ address, PEER_ALIAS });
 
-    // 5b. re-titling the pane leaves the subject alone.
+    // 5b. what the user says it is about stays when the pane is titled anew.
+    _ = try sketerm("peer subject --name {s} 'template links'", .{address});
+    try becomes(address, PEER_ALIAS, "template links");
     try setPaneTitle(session.name, PEER_RETITLE);
-    try subjectStays(address, PEER_TITLE, "re-titling the pane");
-    rig.say("PASS 5b: re-titled to '{s}', the subject stayed '{s}'", .{ PEER_RETITLE, PEER_TITLE });
-
-    // 5c. the user clears the subject: the pane does not default it again.
-    _ = try sketerm("peer subject --clear --name {s}", .{address});
-    try subjectBecomes(address, "");
-    try subjectStays(address, "", "a cleared subject and the pane's title");
-    rig.say("PASS 5c: cleared, and the pane did not default the subject again", .{});
+    try stays(address, PEER_ALIAS, "template links", "re-titling the pane");
+    rig.say("PASS 5b: re-titled to '{s}', the alias and the subject stayed", .{PEER_RETITLE});
     try rig.tell(.{ .cmd = "send-keys", .data = "ctrl+c" });
 }

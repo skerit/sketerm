@@ -729,9 +729,17 @@ the very `Link` both settings have and closes the rest, `Store.configure` does t
 routes, whose boxes stay. A link's connection ids are never used twice (`Links.next_id` survives an
 emptied `Links`), since `Stored.delivered_to` tells by them what a link was given. **Aliases**
 (capability `peer_alias`)
-live in `peermail.Store` alone, kept with the address in `<address>.meta.json`: assigned once (a
-requested alias, else the first title `daemon_peers.sessionTitle` offers, never an OSC title or
-a `sessname`-minted name), never moved by a retitle; a LIVE holder forces the next suffix, a
+live in `peermail.Store` alone, kept with the address in `<address>.meta.json`: a requested alias,
+else the session's own name, else its title, else its folder (`defaultAlias`, over what
+`daemon_peers.sessionNames` offers: never an OSC title or a `sessname`-minted name). `AliasFrom`,
+stored beside it, says what moves it: a rename moves one made of the name, nothing but another
+request one that was asked for, a retitle none. A rename is told by `Box.alias_of`, the slug the
+alias was made of, since the alias itself can have a suffix. An address whose worker is not known
+yet is offered null, which decides nothing: a broker that just took over would otherwise take every
+session for unnamed. The aliases an address gave up (`Box.former`, 8, `PeerInfo.former` in the
+presence) still reach it until somebody has them; the `Moved` ring is for ADDRESSES that yielded,
+in memory only. A grant of another base than the peer's alias is stale (the session was renamed
+meanwhile) and dropped on both sides. A LIVE holder forces the next suffix, a
 gone holder's alias is resumed and its mailbox and subject move (`yieldBox`). The hub is the one
 authority across hosts: members assign from their last view and take the hub's `grants`; never
 add a second registry or a second slug rule (`peeraddr.slugify` is the one).

@@ -537,7 +537,7 @@ They are still accepted and ignored, so old files do not warn; use
 | `new_tab_after_current` | bool | `false` | Insert new tabs after the focused one instead of appending. In the tab tree a new tab is always at the top level, never a child: with this on it comes right after the whole tree the focused tab is in, otherwise at the end. That holds for the pages of a browser too. What a page opens itself (a link in a new tab, a popup, Duplicate) stays its child. |
 | `new_tab_split` | bool | `false` | A new tab from the "+" buttons or the `new_tab` keybind opens split into two side-by-side panes. Tabs opened by other paths (CLI, layout restore, duplicate, profile picker) are unaffected. |
 | `confirm_close` | enum | `multiple` | `never`, `multiple` (only when more than one pane is being lost), `always` |
-| `show_titlebar` | bool | `false` | Per-pane title bar carrying the OSC 0/1/2 title. A pane on another computer shows it whatever this says: its bar names that computer before the title, and a click on the name tells how it is doing (`docs/computers.md`). |
+| `show_titlebar` | bool | `false` | Per-pane title bar carrying what the session is called. A pane on another computer shows it whatever this says: its bar names that computer before the title, and a click on the name tells how it is doing (`docs/computers.md`). |
 | `title_active_fg` | colour | `#ffffff` | |
 | `title_active_bg` | colour | `#c80003` | |
 | `title_inactive_fg` | colour | `#000000` | |
@@ -547,7 +547,7 @@ They are still accepted and ignored, so old files do not warn; use
 
 | Key | Type | Default | Notes |
 | --- | --- | --- | --- |
-| `tab_title_template` | string | `{{ TITLE }}` | Format of a tab label. The default is the OSC 0/2 title verbatim. |
+| `tab_title_template` | string | `{{ TITLE }}` | Format of a tab label. The default is what the session is called ([computers.md](computers.md), "What a session is called"). |
 | `window_title_template` | string | *(empty)* | Format of the window title, from the FOCUSED pane. Empty gives `sketerm \| <tab> \| <pane>` (or `Sketerm Files \| ...`): the selected tab's label, then the focused pane's own title, each left out when empty or when it repeats an earlier part. |
 
 Both are app-level, not per-profile: a tab strip mixing two title
@@ -562,7 +562,7 @@ The set is closed:
 
 | Placeholder | Resolves to |
 | --- | --- |
-| `title` | The OSC 0/2 title, exactly as the application set it. |
+| `title` | What the pane shows: a file, folder or page in front of the terminal, else what its session is called: the title you gave the pane, the name you gave the session, its subject, or the OSC 0/2 title exactly as the application set it. |
 | `program` | The program in front on the pane's terminal, by the name you would call it (`nvim`, `ssh`, `deploy.sh`, `claude` also when it runs under node), or the shell at its prompt. The daemon finds it, so it needs no shell integration. |
 | `absolute_path` | Working directory (OSC 7, or the daemon's `/proc` lookup). |
 | `relative_path` | The same path with `$HOME` folded to `~`. |

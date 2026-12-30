@@ -92,26 +92,34 @@ test "a session label names the host by its domain, else by its spec" {
     try t.expect(sessionLabelFor(&cfg, &small, "Hohenheim", "box") == null);
 }
 
-/// The label a session named by a person keeps as its title fact, ahead
-/// of whatever title its program emits; null for a minted name
-/// (`sessname.isMinted`) and for an app session, whose tab follows the app.
-fn namedSessionLabel(self: *Window, term: *Terminal, buf: []u8) ?[]const u8 {
-    const remote = term.remote orelse return null;
-    if (remote.is_app or remote.session.len == 0 or sessname.isMinted(remote.session)) return null;
-    return sessionLabel(self, buf, remote.session, remote.host);
+/// The one word for `pane` in its tab and in the window's title: the title
+/// of a face in front of its terminal (the file browser's folder, a
+/// document, a web page), where the shell behind it has nothing to say
+/// about what the user looks at, else what its session is called
+/// (`sessname.called`), a name with the computer it is on; "" = nothing yet.
+fn paneTitle(self: *Window, pane: *Pane, buf: []u8) []const u8 {
+    if (pane.shownFaceTitle()) |face| return face;
+    const known = pane.knownNames();
+    return switch (sessname.called(known) orelse return "") {
+        .name => sessionLabel(self, buf, known.name, pane.terminal.remote.?.host) orelse known.name,
+        inline else => |by| @field(known, @tagName(by)),
+    };
 }
 
 /// Wired from `Pane.sinks.on_session_renamed` — the daemon confirmed a
-/// session rename; rebuild the "⌁ name [@ host]" tab title.
+/// session rename; rebuild the "⌁ name [@ host]" tab title, unless the user
+/// gave the tab one.
 pub fn onTermSessionRenamed(ctx: ?*anyopaque, pane: *Pane, name: []const u8) void {
     const self = cast.userData(Window, ctx);
     const page = tabPageForPane(self, pane) orelse return;
     const remote = pane.terminal.remote orelse return;
     var title_buf: [SESSION_LABEL_MAX:0]u8 = undefined;
     const title_z = sessionLabel(self, &title_buf, name, remote.host) orelse return;
-    c.adw_tab_page_set_title(page, title_z.ptr);
-    c.adw_tab_page_set_tooltip(page, title_z.ptr);
-    // The name is a title fact too (`namedSessionLabel`): templates follow.
+    if (c.g_object_get_data(@ptrCast(@alignCast(page)), "sketerm-title-locked") == null) {
+        c.adw_tab_page_set_title(page, title_z.ptr);
+        c.adw_tab_page_set_tooltip(page, title_z.ptr);
+    }
+    // The name is a title fact too (`paneTitle`): templates follow.
     titleFactChanged(self, pane, .title);
     titleFactChanged(self, pane, .session);
 }
@@ -312,9 +320,8 @@ pub fn abbreviateHome(cwd: []const u8, buf: []u8) []const u8 {
 
 /// Everything a title template can substitute, gathered for one pane.
 ///
-/// `title` comes from facts upstream of the label (a face, the peer
-/// subject, a person's session name, `Screen.last_title` — the RAW OSC
-/// 0/2 string), never from `adw_tab_page_get_title`. Reading back the rendered
+/// `title` comes from facts upstream of the label (`paneTitle`: a face, what
+/// the session is called), never from `adw_tab_page_get_title`. Reading back the rendered
 /// label would make a template like `"{{ TITLE }} !"` append a `!` on
 /// every render and grow without bound; sourcing the fact upstream of
 /// the label is what makes re-rendering idempotent.
@@ -324,14 +331,8 @@ pub fn abbreviateHome(cwd: []const u8, buf: []u8) []const u8 {
 pub fn paneFacts(self: *Window, pane: *Pane, rel_buf: []u8, label_buf: []u8) titlefmt.Facts {
     const term = pane.terminal;
     const cwd: []const u8 = if (term.cwd) |p| p else "";
-    // A face covering the terminal (the file browser's folder, an
-    // editor's document, a web page) titles the tab; the shell behind
-    // it has nothing to say about what the user is looking at. Else the
-    // subject its user set on the peer running in the session does,
-    // then the name a person gave the session, each ahead of whatever
-    // title that app emits itself.
     var facts = titlefmt.Facts{
-        .title = if (pane.shownFaceTitle()) |ft| ft else if (pane.shownSubject()) |sj| sj else if (namedSessionLabel(self, term, label_buf)) |nl| nl else if (term.screen.last_title) |t| t else "",
+        .title = paneTitle(self, pane, label_buf),
         .program = term.program(),
         .absolute_path = cwd,
         .relative_path = if (cwd.len > 0) abbreviateHome(cwd, rel_buf) else "",
@@ -391,10 +392,11 @@ pub fn refreshWindowTitle(self: *Window) void {
     const tab: []const u8 = if (page) |pg| std.mem.span(c.adw_tab_page_get_title(pg)) else "";
     // Focus can briefly sit in another tab while a tab switch settles;
     // the window's focus-widget notify refreshes again once it lands.
+    var label_buf: [SESSION_LABEL_MAX]u8 = undefined;
     const pane_title: []const u8 = blk: {
         const pane = self.focusedPane() orelse break :blk "";
         if (page == null or tabPageForPane(self, pane) != page) break :blk "";
-        break :blk pane.displayTitle() orelse "";
+        break :blk paneTitle(self, pane, &label_buf);
     };
     self.setWindowTitleText(titlefmt.composeWindowTitle(&out, self.title_base, tab, pane_title));
 }

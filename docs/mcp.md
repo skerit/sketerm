@@ -3533,29 +3533,36 @@ broker assigns it (`src/mux/peermail.zig`, the one home of the rules) and
 keeps it with the address like the subject, so a reconnect, `/mcp`, a
 restart of Claude, of the server or of the daemon keeps it.
 
-- **From the session's title**, once: a peer at a session's address (`p-`)
-  is offered that session's title: the one the user gave it in the GUI
-  (the pane title from Set Pane Title…, else the tab's user-set name; the
-  GUI sends it to the session as `peer_subject` `title`, also for a
-  restored layout) or a spawner's fixed title (an agent's name), else the
-  session's name unless sketerm minted that (`s<pid>-<n>`, `mcpterm-…`,
-  `mcpapp-…`); never the title a program sets with OSC. Headless
-  sessions behave the same: `sketerm mux new zenit`, `term_open {name:
-  "zenit"}`. Its slug becomes the alias, and the title becomes the
-  subject when the address has none. A later title (a rename) moves
-  neither: a live alias does not churn, and a subject the user cleared
-  stays cleared.
-- **Else from the working directory**: a peer with no usable title (an
-  untitled or sketerm-named session, a session outside sketerm that asked
-  for no name) takes the slug of its registered working directory's last
+- **From the session's own name** first: a peer at a session's address
+  (`p-`) is offered what its session is called (`daemon_peers.sessionNames`),
+  and the name comes first when a person or a spawner gave it: `sketerm mux
+  new zenit`, Rename Session…, but not one sketerm made up (`s<pid>-<n>`,
+  `mcpterm-…`, `mcpapp-…`). So `sketerm mux list` and `peer_list` call a
+  session the same, and where they cannot, the first says so: `Local
+  (local-1)`. The session of a sub-agent is named by its id
+  (`agent-claude-k3f9`), which stands back for the name the agent was given.
+- **Else from its title**: the one the user gave its pane or tab in the GUI
+  (Set Pane Title…, Rename Tab…; the GUI sends it to the session as
+  `peer_subject` `title`, also for a restored layout) or a spawner's fixed
+  title (`term_open {name: "zenit"}`), never the title a program sets with
+  OSC. A later title moves nothing; the session's first own name does.
+- **Else from the working directory**: a peer with neither (an untitled
+  session sketerm named, a session outside sketerm that asked for no name)
+  takes the slug of its registered working directory's last
   component, suffixed by the same rules: two untitled sessions in
   `/tmp/x/zenit-workspace` are `zenit-workspace` and `zenit-workspace-1`.
-  A title always wins: the first title a directory-named peer is offered
-  replaces its alias, once (mail sent to the old alias in between is
-  refused `unknown_address`); a later `cd` never moves it. A session
+  The first name or title it is offered replaces that; a later `cd` never
+  moves it. A session
   outside sketerm (an `anon-` address, not durable) never resumes a gone
   holder's alias, since its mail would die with the connection: it takes
   the next free suffix. `peermail.defaultAlias` is the one source order.
+- **A rename moves it**: a session that gets another name gets that name's
+  alias. What it was called before still reaches it, from other hosts too and
+  after a daemon restart (the last 8 are kept with the address, `former` in
+  the presence), until another session has that alias. Where an alias came
+  from is kept beside it, so one that was asked for (below) is moved by no
+  rename. An alias from before that was kept stays as it is until its session
+  gets another name.
 - **Taken**: while a LIVE holder has the slug, the next free suffix:
   `zenit`, `zenit-1`, `zenit-2`.
 - **Resumed**: a holder that is gone (its session ended, a reboot) forces
@@ -3568,7 +3575,8 @@ restart of Claude, of the server or of the daemon keeps it.
   ask for that name as the alias, suffixed the same way (`sketerm peer
   read --follow` says so on stderr when it is).
 - **Set by the user**: `sketerm peer alias zenit` inside the session
-  (Claude Code: `! sketerm peer alias zenit`), refused while a live
+  (Claude Code: `! sketerm peer alias zenit`), which no rename moves after
+  that, refused while a live
   session holds it; with no argument it prints the current one. No MCP
   tool sets an alias, as for the subject.
 - **Addressing**: `peer_send` takes an alias wherever it takes an address,
@@ -3881,14 +3889,10 @@ characters (no newlines or tabs); anything else is refused.
 - From the sketerm GUI: the pane menu's Pane > Set Subject… names the peer
   whose process runs in that pane's process tree (insensitive when none
   does). Empty clears it.
-- By default, from the session's title, decided by the daemon (so a
-  headless session gets one too): the first title a peer's address is
-  offered becomes its subject when it has none ("Aliases" above: the title
-  the user gave the session in the GUI, or its name unless sketerm minted
-  it; never an OSC title). It happens once per address: a later title
-  does not move the subject, and a subject the user cleared is not set
-  again. A Claude restarted in the same session keeps its `p-` address, so
-  it gets its stored subject back and is not touched; a new session that
+- Nothing else sets it: no title and no session name becomes a subject. (Until
+  December 2026 the first title did, once per address; a subject from then
+  stays until its user changes it.) A Claude restarted in the same session
+  keeps its `p-` address and with it its subject; a new session that
   resumes an alias takes over the old address's subject.
 
 The broker keeps the subject with the address, not the connection: a
@@ -3899,8 +3903,8 @@ it lives. It shows in `peer_list` (`subject`, text and JSON, and in
 (`Peer message from Arcana (claude-code on h, /w, idle; subject: template
 links). ...`, `meta.sender_subject`, the CLI's `sender_subject`), across
 federation with the rest of the presence, and as the sketerm tab and pane
-title in place of the app's own OSC title until it is cleared (a manual
-pane title or a covering face still wins). `capabilities.peers.subject`
+title of a session that has neither a title nor a name of its own, in place
+of the app's OSC title (docs/computers.md, "What a session is called"). `capabilities.peers.subject`
 says the daemon keeps subjects (welcome flag `peer_subject`).
 
 ### Note

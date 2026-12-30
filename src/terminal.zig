@@ -3433,8 +3433,8 @@ pub const Terminal = struct {
     }
 
     /// Tell the daemon the title the user gave this session ("" = none):
-    /// its peer takes its alias and default subject from the first one
-    /// (`peermail.Store.offerTitle`). A daemon without `peer_alias`, or a
+    /// its peer's alias is made of the first one when the session has no name
+    /// of its own (`peermail.Store.offerNames`). A daemon without `peer_alias`, or a
     /// view-only attachment, is sent nothing.
     pub fn setSessionTitle(self: *Terminal, text: []const u8) void {
         const remote = self.remote orelse return;

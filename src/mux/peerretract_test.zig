@@ -766,7 +766,7 @@ test "a recipient that goes on at another address takes the message along, and w
     const s = try w.side(false);
     const from = try s.up("p-a");
     const to = try s.up("p-b");
-    try s.store.offerTitle("p-b", "Zenit", w.now);
+    try s.store.offerNames("p-b", .{ .title = "Zenit" }, w.now);
     const one = try from.send("zenit", "one");
     const two = try from.send("zenit", "two");
     const three = try from.send("zenit", "three");
@@ -779,7 +779,7 @@ test "a recipient that goes on at another address takes the message along, and w
     // The session goes on in another pane.
     const next = try s.server("p-c");
     try next.dial();
-    try s.store.offerTitle("p-c", "Zenit", w.now);
+    try s.store.offerNames("p-c", .{ .title = "Zenit" }, w.now);
     try w.settle();
     try t.expect(!s.store.knows("p-b"));
     try t.expectEqual(@as(usize, 2), next.pending.items.len);
@@ -1308,7 +1308,7 @@ test "a session that moves to another computer and back keeps its unread mail" {
     defer w.deinit();
     const p = try Pair.init(&w);
     const home = try p.mem.up("p-z");
-    try p.mem.store.offerTitle("p-z", "zenit", w.now);
+    try p.mem.store.offerNames("p-z", .{ .title = "zenit" }, w.now);
     try w.pass(1_000);
     home.end();
     for (0..4) |_| try w.pass(1_000);
@@ -1316,13 +1316,13 @@ test "a session that moves to another computer and back keeps its unread mail" {
     // It is opened on the hub, which is given the mail, and closed there
     // before its next turn.
     const there = try p.hub.up("p-y");
-    try p.hub.store.offerTitle("p-y", "zenit", w.now);
+    try p.hub.store.offerNames("p-y", .{ .title = "zenit" }, w.now);
     for (0..4) |_| try w.pass(1_000);
     try t.expectEqual(@as(usize, 1), there.pending.items.len);
     there.end();
     for (0..4) |_| try w.pass(1_000);
     const again = try p.mem.up("p-z");
-    try p.mem.store.offerTitle("p-z", "zenit", w.now);
+    try p.mem.store.offerNames("p-z", .{ .title = "zenit" }, w.now);
     for (0..6) |_| try w.pass(1_000);
     try t.expectEqual(@as(usize, 1), again.pending.items.len);
     // Who had it over there is not known here.
@@ -1553,7 +1553,7 @@ fn open(p: Pair, k: usize) !void {
     };
     const s = if (k == 0) p.hub else p.mem;
     const v = try s.up(if (k == 0) "p-y" else "p-z");
-    try s.store.offerTitle(v.address, "zenit", p.w.now);
+    try s.store.offerNames(v.address, .{ .title = "zenit" }, p.w.now);
 }
 
 test "no message is lost that nobody asked back, with retractions beside it, moves, and daemons killed at the worst moment" {
@@ -1615,9 +1615,9 @@ fn chaos(seed: u64) !void {
                 x.durable = r.uintLessThan(u32, 8) != 0;
                 x.armed = r.boolean();
                 try x.dial();
-                if (r.boolean()) try s.store.offerTitle(x.address, "zenit", w.now);
+                if (r.boolean()) try s.store.offerNames(x.address, .{ .title = "zenit" }, w.now);
             },
-            17 => if (v.conn != 0 and s.store.addressOf(v.conn) != null) try s.store.offerTitle(s.store.addressOf(v.conn).?, "zenit", w.now),
+            17 => if (v.conn != 0 and s.store.addressOf(v.conn) != null) try s.store.offerNames(s.store.addressOf(v.conn).?, .{ .title = "zenit" }, w.now),
             18 => if (v.runs and v.conn == 0) try v.dial(),
             19 => if (r.uintLessThan(u32, 3) == 0) try w.pass(r.uintLessThan(u32, 30 * 3_600_000)) else try w.pass(r.uintLessThan(u32, 4_000)),
             else => {

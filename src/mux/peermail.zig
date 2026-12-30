@@ -17,10 +17,12 @@
 //!
 //! Aliases: the one home of the alias rules. An alias is a slug
 //! (`peeraddr.slugify`) kept with the address like the subject (persisted
-//! in `META_EXT`), assigned once (a requested alias, else the first user
-//! title the broker offers, else its working directory's name, which the
-//! first title replaces once, else a legacy name's own slug) and never moved
-//! by a later title. A live holder forces the next suffix; a gone holder's
+//! in `META_EXT`): a requested one, else the session's own name, else its
+//! title, else its working directory's name (`defaultAlias`), else a legacy
+//! name's own slug. `AliasFrom` says what moves it: a rename of the session
+//! does, a later title does not. What it was before still reaches the
+//! address until somebody else has it (`Box.former`). A live holder forces
+//! the next suffix; a gone holder's
 //! alias is RESUMED: its mailbox and subject move to the new address
 //! (`yieldBox`). Uniqueness across hosts is the hub's: a member assigns
 //! from its last view of the network, and the hub answers a conflicting
@@ -233,11 +235,17 @@ pub fn freshNote(note: []const u8, note_ms: i64, now: i64) []const u8 {
 pub const AddressMeta = struct {
     subject: []const u8 = "",
     alias: []const u8 = "",
-    /// The address was offered its session's first title (`offerTitle`):
-    /// later titles never set a default subject again.
-    titled: bool = false,
-    /// The alias came from the working directory (no title yet): the
-    /// first title replaces it once (`offerTitle`).
+    /// Where the alias came from, an `AliasFrom` by name; "" = a daemon
+    /// from before that was kept wrote this.
+    alias_from: []const u8 = "",
+    /// The slug the alias was made of (`Box.alias_of`).
+    alias_of: []const u8 = "",
+    /// `Box.former`, the latest first.
+    former: []const []const u8 = &.{},
+    /// Only for a daemon from before `alias_from`, which gives an address
+    /// without it its session's title as a subject.
+    titled: bool = true,
+    /// `alias_from` is `dir`, for such a daemon.
     alias_from_dir: bool = false,
     /// Wall ms its last server left (`Box.last_seen_ms`); 0 = unknown.
     last_seen_ms: i64 = 0,
@@ -377,6 +385,10 @@ pub const PeerInfo = struct {
     link_why: ?PeerLinkWhy = null,
     /// The address's alias, empty = none (or a broker that predates them).
     alias: []const u8 = "",
+    /// Aliases it had before that nobody has now: mail to one reaches it.
+    /// A hub from before this passes none on, and then only this address's
+    /// own host still knows them.
+    former: []const []const u8 = &.{},
     /// What its session runs besides its main turn, as its daemon reads
     /// its screen (`mux/peerwork.zig`); null = nothing, or not read (a
     /// session outside sketerm, an app without a screen reader, an older
@@ -613,8 +625,8 @@ pub const SubjectReq = struct {
     /// Null = only ask; "" = clear it.
     subject: ?[]const u8 = null,
     /// On an attached session only: the title the user gave it in the
-    /// viewer (pane or tab), the source of its peer's alias and default
-    /// subject (`offerTitle`). Null = unchanged, "" = none.
+    /// viewer (pane or tab), which its peer's alias is made of when it has
+    /// no name of its own (`offerNames`). Null = unchanged, "" = none.
     title: ?[]const u8 = null,
     /// On a broker connection only (welcome `peer_note`): set ("" clears)
     /// the note of the live peer `address`. Null = unchanged.
@@ -868,10 +880,14 @@ const Box = struct {
     subject: []u8 = &.{},
     /// Owned; the address's alias, "" = none. Kept like the subject.
     alias: []u8 = &.{},
-    /// `AddressMeta.titled`.
-    titled: bool = false,
-    /// `AddressMeta.alias_from_dir`.
-    alias_from_dir: bool = false,
+    alias_from: AliasFrom = .unknown,
+    /// Owned; the slug of the session name the alias was made of, which is
+    /// how a rename is told from the same name offered again. The alias
+    /// itself does not tell: it can have a suffix, and so can a name.
+    alias_of: []u8 = &.{},
+    /// Owned, each too; the aliases it had before, the latest first, at most
+    /// `FORMER_MAX`. Each still reaches it until somebody else has it.
+    former: std.ArrayList([]u8) = .empty,
     /// The client pid its last live server registered (`RegisterReq.client_pid`).
     client_pid: i32 = 0,
     /// Wall ms of the last hook report while no server was live; 0 = none.
@@ -1051,6 +1067,25 @@ const Moved = struct {
         return self.alias_buf[0..self.alias_len];
     }
 };
+
+/// Where an address has its alias from, which is what may move it.
+const AliasFrom = enum {
+    /// A daemon from before this was kept gave it.
+    unknown,
+    /// Asked for: `sketerm peer alias`, a program's `--name`, an address that
+    /// is a name. Only another request moves it.
+    asked,
+    /// The session's own name: a rename moves it.
+    name,
+    /// The title of its pane or tab, or its spawner's: the session's first
+    /// own name replaces it, a later title does not.
+    title,
+    /// The working directory: a name or a title replaces it, a `cd` does not.
+    dir,
+};
+
+/// Former aliases one address keeps.
+const FORMER_MAX: usize = 8;
 
 /// Yielded addresses remembered (`Moved`).
 pub const MOVED_RING: usize = 64;
@@ -2087,6 +2122,7 @@ pub const Store = struct {
                 .note = if (box) |b| freshNote(b.note, b.note_ms, now) else "",
                 .note_ms = if (box) |b| (if (freshNote(b.note, b.note_ms, now).len > 0) b.note_ms else 0) else 0,
                 .alias = if (box) |b| b.alias else "",
+                .former = if (box) |b| b.former.items else &.{},
                 .work = if (box) |b| (if (b.work.isEmpty()) null else b.work) else null,
             });
         }
@@ -2102,6 +2138,7 @@ pub const Store = struct {
                 .pending = @intCast(b.items.items.len),
                 .subject = b.subject,
                 .alias = b.alias,
+                .former = b.former.items,
                 .no_mcp = no_mcp,
             });
         }
@@ -2295,45 +2332,46 @@ pub const Store = struct {
         return if (self.boxOf(address)) |b| b.alias else "";
     }
 
-    /// Offer the live peer `address` its default alias and subject: its
-    /// session's user title `title` ("" = none; the owner derives it:
-    /// `daemon_peers.sessionTitle`) and its registered working directory
+    /// Offer the live peer `address` what its session is called now; null
+    /// when no session here is known to have that address (yet), and then
+    /// only its working directory can give it a first alias
     /// (`defaultAlias` is the source order). An address without an alias
-    /// takes it; one whose alias came from the directory takes the first
-    /// usable title instead, once; nothing else moves an alias, so a later
-    /// title or `cd` does not. The first title is also its subject when it
-    /// has none, once (`titled`), and a subject the user cleared stays
-    /// cleared. A non-durable address never resumes a gone holder's alias:
-    /// that would move the holder's durable mail into a box that dies
-    /// with its connection.
-    pub fn offerTitle(self: *Store, address: []const u8, title: []const u8, now: i64) error{OutOfMemory}!void {
+    /// takes what comes first; `AliasFrom` says what moves one it has. An
+    /// alias from before that was kept stays until the session is called
+    /// something else than it is now. A non-durable address never resumes a
+    /// gone holder's alias: that would move the holder's durable mail into a
+    /// box that dies with its connection.
+    pub fn offerNames(self: *Store, address: []const u8, names: ?Names, now: i64) error{OutOfMemory}!void {
         const p = self.livePeer(address) orelse return;
         if (p.name_taken) return;
         const box = self.boxOf(address) orelse return;
-        if (box.alias.len == 0 or box.alias_from_dir) {
-            var sb: [peeraddr.SLUG_MAX]u8 = undefined;
-            var ab: [peeraddr.ALIAS_MAX]u8 = undefined;
-            if (defaultAlias(&sb, title, p.cwd)) |src| if (box.alias.len == 0 or !src.from_dir) {
-                if (self.chooseAlias(&ab, src.slug, address, if (box.durable) .resume_gone else .free_only)) |ch| {
-                    const flag_moved = box.alias_from_dir != src.from_dir;
-                    box.alias_from_dir = src.from_dir;
-                    const alias_moved = !std.mem.eql(u8, box.alias, ch.alias);
-                    try self.giveAlias(box, ch, now);
-                    if (flag_moved and !alias_moved) self.writeMeta(box);
-                }
-            };
-        }
-        if (title.len == 0 or box.titled) return;
-        box.titled = true;
-        const subject = utf8Prefix(title, SUBJECT_MAX);
-        if (box.subject.len == 0 and if (checkSubject(subject)) true else |_| false) {
-            const owned = try self.allocator.dupe(u8, subject);
-            self.allocator.free(box.subject);
-            box.subject = owned;
-            self.presence_dirty = true;
-            self.roster_gen +%= 1;
-        }
+        if (names == null and box.alias.len > 0) return;
+        var sb: [peeraddr.SLUG_MAX]u8 = undefined;
+        const src = defaultAlias(&sb, names orelse .{}, p.cwd) orelse return;
+        if (box.alias.len > 0) switch (box.alias_from) {
+            .asked => return,
+            .unknown => {
+                box.alias_from = if (src.from == .name) .name else .title;
+                try self.noteSource(box, src);
+                return self.writeMeta(box);
+            },
+            .dir => if (src.from == .dir) return,
+            .title => if (src.from != .name) return,
+            .name => if (src.from != .name or std.mem.eql(u8, src.slug, box.alias_of)) return,
+        };
+        var ab: [peeraddr.ALIAS_MAX]u8 = undefined;
+        const ch = self.chooseAlias(&ab, src.slug, address, if (box.durable) .resume_gone else .free_only) orelse return;
+        box.alias_from = src.from;
+        try self.noteSource(box, src);
+        try self.giveAlias(box, ch, now);
         self.writeMeta(box);
+    }
+
+    /// Remember the session name `src` as what `box`'s alias is made of.
+    fn noteSource(self: *Store, box: *Box, src: AliasSource) error{OutOfMemory}!void {
+        const owned = try self.allocator.dupe(u8, if (src.from == .name) src.slug else "");
+        self.allocator.free(box.alias_of);
+        box.alias_of = owned;
     }
 
     /// The address of this host that `name` names (an alias or an
@@ -2346,16 +2384,61 @@ pub const Store = struct {
     /// What `to` names, as this side addresses it: a host-qualified
     /// address as it is; the holder of the exact alias `to` (a live one
     /// first); a known address; the holder of `to`'s slug (so `Zenit`
-    /// finds `zenit`); where a yielded address's alias went (`Moved`);
-    /// else `to` itself. May borrow the store until its next mutation.
+    /// finds `zenit`); whoever had that alias last (`Box.former`); where a
+    /// yielded address's alias went (`Moved`); else `to` itself. May borrow
+    /// the store until its next mutation.
     fn resolve(self: *const Store, to: []const u8) []const u8 {
         if (std.mem.indexOfScalar(u8, to, '/') != null) return to;
         if (self.holderOf(to, null)) |h| return h.address;
         if (self.boxOf(to) != null or self.goneHas(to)) return to;
         var sb: [peeraddr.SLUG_MAX]u8 = undefined;
-        if (peeraddr.slugify(&sb, to)) |slug| if (self.holderOf(slug, null)) |h| return h.address;
-        if (self.movedAlias(to)) |al| if (self.holderOf(al, null)) |h| return h.address;
+        if (peeraddr.slugify(&sb, to)) |slug| {
+            if (self.holderOf(slug, null)) |h| return h.address;
+            if (self.formerHolder(slug)) |a| return a;
+        }
+        if (self.movedAlias(to)) |al| {
+            if (self.holderOf(al, null)) |h| return h.address;
+            if (self.formerHolder(al)) |a| return a;
+        }
         return to;
+    }
+
+    /// Whose alias `alias` was before nobody had it, as this side names the
+    /// address: one here before one elsewhere, a live one first.
+    fn formerHolder(self: *const Store, alias: []const u8) ?[]const u8 {
+        var gone: ?[]const u8 = null;
+        for (self.boxes.items) |b| for (b.former.items) |f| {
+            if (!std.mem.eql(u8, f, alias)) continue;
+            if (self.livePeer(b.address) != null) return b.address;
+            if (gone == null) gone = b.address;
+        };
+        for (self.routes.items) |r| for (r.peers) |p| for (p.former) |f| {
+            if (!std.mem.eql(u8, f, alias)) continue;
+            if (p.live) return p.address;
+            if (gone == null) gone = p.address;
+        };
+        return gone;
+    }
+
+    /// `box` had `alias` until now; it still reaches it unless somebody has it.
+    fn addFormer(self: *Store, box: *Box, alias: []const u8) error{OutOfMemory}!void {
+        if (alias.len == 0 or self.holderOf(alias, box.address) != null) return;
+        for (box.former.items) |f| if (std.mem.eql(u8, f, alias)) return;
+        const owned = try self.allocator.dupe(u8, alias);
+        errdefer self.allocator.free(owned);
+        try box.former.insert(self.allocator, 0, owned);
+        if (box.former.items.len > FORMER_MAX) self.allocator.free(box.former.pop().?);
+    }
+
+    /// Somebody has `alias` now: it reaches nobody who had it before.
+    fn dropFormer(self: *Store, alias: []const u8) void {
+        for (self.boxes.items) |b| {
+            const i = for (b.former.items, 0..) |f, i| {
+                if (std.mem.eql(u8, f, alias)) break i;
+            } else continue;
+            self.allocator.free(b.former.orderedRemove(i));
+            self.writeMeta(b);
+        }
     }
 
     /// The live peer `p` asks for the alias `want`. Explicit: exactly its
@@ -2371,8 +2454,11 @@ pub const Store = struct {
             if (self.holderOf(slug, p.address)) |h| p.alias_refused = try self.allocator.dupe(u8, h.address);
             return;
         };
-        box.alias_from_dir = false;
+        const first = box.alias_from != .asked;
+        box.alias_from = .asked;
         try self.giveAlias(box, choice, now);
+        // A presence update asks again: only a change is written.
+        if (first) self.writeMeta(box);
     }
 
     /// Who holds `alias` other than `except` (null: anyone): a live holder
@@ -2420,8 +2506,11 @@ pub const Store = struct {
     fn giveAlias(self: *Store, box: *Box, choice: Choice, now: i64) error{OutOfMemory}!void {
         if (!std.mem.eql(u8, box.alias, choice.alias)) {
             const owned = try self.allocator.dupe(u8, choice.alias);
+            errdefer self.allocator.free(owned);
+            try self.addFormer(box, box.alias);
             self.allocator.free(box.alias);
             box.alias = owned;
+            self.dropFormer(box.alias);
             self.writeMeta(box);
             self.presence_dirty = true;
             self.roster_gen +%= 1;
@@ -2454,6 +2543,7 @@ pub const Store = struct {
         defer items.deinit(self.allocator);
         if (local) |nb| {
             if (nb.subject.len == 0 and old.subject.len > 0) self.subjectFromRegistration(nb.address, old.subject);
+            for (old.former.items) |f| self.addFormer(nb, f) catch self.warnf("peermail: out of memory; mail to {s} finds nobody", .{f});
             self.ledger.reown(old.address, nb.address) catch self.warnf("peermail: out of memory; {s} cannot take back what it sent as {s}", .{ nb.address, old.address });
             for (items.items) |s| {
                 if (s.item.kind == .message) {
@@ -2493,6 +2583,7 @@ pub const Store = struct {
     /// yields to it (a session that resumed the alias on another host, or
     /// a member's claim the hub kept).
     fn reconcile(self: *Store, now: i64) void {
+        for (self.routes.items) |r| for (r.peers) |p| if (p.alias.len > 0) self.dropFormer(p.alias);
         var i: usize = 0;
         while (i < self.boxes.items.len) {
             const b = self.boxes.items[i];
@@ -2556,8 +2647,9 @@ pub const Store = struct {
 
     /// Hub: judge the aliases link `r`'s member reported against everyone
     /// else's. A grant already decided overrides what the member still
-    /// reports and goes once it reports it; a live peer whose alias another
-    /// live holder already has (the newer claim) is granted the next one.
+    /// reports and goes once it reports it, or once its session has another
+    /// name altogether; a live peer whose alias another live holder already
+    /// has (the newer claim) is granted the next one.
     fn judgeAliases(self: *Store, r: *Route) error{OutOfMemory}!void {
         const a = r.arena.allocator();
         var gi: usize = 0;
@@ -2566,7 +2658,7 @@ pub const Store = struct {
             const p: ?*PeerInfo = for (r.peers) |*pp| {
                 if (std.mem.eql(u8, pp.address, g.address)) break pp;
             } else null;
-            if (p == null or std.mem.eql(u8, p.?.alias, g.alias)) {
+            if (p == null or std.mem.eql(u8, p.?.alias, g.alias) or !sameBase(p.?.alias, g.alias)) {
                 freeGrant(self.allocator, r.grants.orderedRemove(gi));
                 continue;
             }
@@ -2603,6 +2695,8 @@ pub const Store = struct {
             if (!peeraddr.validAlias(g.alias)) continue;
             const box = self.boxOf(g.address) orelse continue;
             if (box.isRoute() or std.mem.eql(u8, box.alias, g.alias)) continue;
+            // Decided before the hub heard that the session has another name.
+            if (box.alias.len > 0 and !sameBase(box.alias, g.alias)) continue;
             self.giveAlias(box, .{ .alias = g.alias }, now) catch self.warnf("peermail: out of memory taking the hub's alias {s} for {s}", .{ g.alias, g.address });
         }
     }
@@ -2628,6 +2722,7 @@ pub const Store = struct {
             const slug = peeraddr.slugify(&sb, b.address) orelse continue;
             const ch = self.chooseAlias(&ab, slug, b.address, .free_only) orelse continue;
             b.alias = self.allocator.dupe(u8, ch.alias) catch return self.warnf("peermail: out of memory migrating mailboxes to aliases", .{});
+            b.alias_from = .asked;
             self.writeMeta(b);
         }
     }
@@ -2979,6 +3074,7 @@ pub const Store = struct {
                 .note = try a.dupe(u8, p.note),
                 .note_ms = RelayAge.seenAt(now, p.note_ms),
                 .alias = try a.dupe(u8, p.alias),
+                .former = try dupeNames(a, p.former[0..@min(p.former.len, FORMER_MAX)]),
                 .work = p.work,
                 .via_host = via,
                 // A hub judges its own links; a member keeps the hub's view.
@@ -3989,11 +4085,11 @@ pub const Store = struct {
         if (!box.durable or self.dir == null) return;
         var pbuf: [4096]u8 = undefined;
         const path = self.metaPath(&pbuf, box.address) orelse return;
-        if (box.subject.len == 0 and box.alias.len == 0 and !box.titled and !box.alias_from_dir and box.last_seen_ms == 0) return self.unlinkPath(path);
+        if (box.subject.len == 0 and box.alias.len == 0 and box.former.items.len == 0 and box.last_seen_ms == 0) return self.unlinkPath(path);
         pathz.makeDirs(self.dir.?, 0o700) catch return self.warnf("peermail: cannot create {s}; the subject and alias of {s} are kept in memory only", .{ self.dir.?, box.address });
         var aw: std.Io.Writer.Allocating = .init(self.allocator);
         defer aw.deinit();
-        std.json.Stringify.value(AddressMeta{ .subject = box.subject, .alias = box.alias, .titled = box.titled, .alias_from_dir = box.alias_from_dir, .last_seen_ms = box.last_seen_ms }, .{}, &aw.writer) catch return self.warnf("peermail: out of memory writing {s}", .{path});
+        std.json.Stringify.value(AddressMeta{ .subject = box.subject, .alias = box.alias, .alias_from = if (box.alias_from == .unknown) "" else @tagName(box.alias_from), .alias_of = box.alias_of, .former = box.former.items, .alias_from_dir = box.alias_from == .dir, .last_seen_ms = box.last_seen_ms }, .{}, &aw.writer) catch return self.warnf("peermail: out of memory writing {s}", .{path});
         atomicwrite.writeFileExact(path, aw.written(), 0o600) catch |e| self.warnf("peermail: cannot write {s} ({s})", .{ path, @errorName(e) });
     }
 
@@ -4005,8 +4101,16 @@ pub const Store = struct {
         const parsed = readfile.json(AddressMeta, self.allocator, path, 4096) orelse return;
         defer parsed.deinit();
         const m = parsed.value;
-        box.titled = m.titled;
-        box.alias_from_dir = m.alias_from_dir;
+        box.alias_from = std.meta.stringToEnum(AliasFrom, m.alias_from) orelse if (m.alias_from_dir) .dir else .unknown;
+        if (self.allocator.dupe(u8, m.alias_of)) |owned| {
+            self.allocator.free(box.alias_of);
+            box.alias_of = owned;
+        } else |_| {}
+        for (m.former[0..@min(m.former.len, FORMER_MAX)]) |f| {
+            if (!peeraddr.validAlias(f)) continue;
+            const owned = self.allocator.dupe(u8, f) catch continue;
+            box.former.append(self.allocator, owned) catch self.allocator.free(owned);
+        }
         box.last_seen_ms = m.last_seen_ms;
         if (m.alias.len > 0) {
             if (!peeraddr.validAlias(m.alias)) {
@@ -4415,6 +4519,9 @@ pub const Store = struct {
         self.allocator.free(b.note);
         self.allocator.free(b.last_conversation);
         self.allocator.free(b.alias);
+        self.allocator.free(b.alias_of);
+        for (b.former.items) |f| self.allocator.free(f);
+        b.former.deinit(self.allocator);
         self.allocator.destroy(b);
     }
 };
@@ -4455,22 +4562,41 @@ fn freeGrant(allocator: std.mem.Allocator, g: Grant) void {
     allocator.free(g.alias);
 }
 
+/// What a person or a spawner calls a session; "" = nothing.
+pub const Names = struct {
+    /// Its own name, unique on its computer: never one sketerm made up.
+    name: []const u8 = "",
+    /// The title of its pane or tab, or its spawner's.
+    title: []const u8 = "",
+};
+
 /// Where a default alias comes from (`defaultAlias`).
 pub const AliasSource = struct {
     /// Borrowed from the caller's buffer.
     slug: []const u8,
-    /// The working directory gave it, not a title.
-    from_dir: bool,
+    from: AliasFrom,
 };
 
 /// The one source order of a peer's default alias: the slug of its
-/// session's title, else of its working directory's last component
-/// (`/tmp/x/zenit-workspace` gives `zenit-workspace`); null when neither
-/// has a slug.
-pub fn defaultAlias(buf: *[peeraddr.SLUG_MAX]u8, title: []const u8, cwd: []const u8) ?AliasSource {
-    if (title.len > 0) if (peeraddr.slugify(buf, title)) |s| return .{ .slug = s, .from_dir = false };
+/// session's own name, else of its title, else of its working directory's
+/// last component (`/tmp/x/zenit-workspace` gives `zenit-workspace`); null
+/// when none has a slug.
+pub fn defaultAlias(buf: *[peeraddr.SLUG_MAX]u8, names: Names, cwd: []const u8) ?AliasSource {
+    if (peeraddr.slugify(buf, names.name)) |s| return .{ .slug = s, .from = .name };
+    if (peeraddr.slugify(buf, names.title)) |s| return .{ .slug = s, .from = .title };
     const s = peeraddr.slugify(buf, pathz.baseName(std.mem.trimEnd(u8, cwd, "/"))) orelse return null;
-    return .{ .slug = s, .from_dir = true };
+    return .{ .slug = s, .from = .dir };
+}
+
+/// Whether two aliases differ in their suffix alone.
+fn sameBase(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, peeraddr.aliasBase(a), peeraddr.aliasBase(b));
+}
+
+fn dupeNames(a: std.mem.Allocator, names: []const []const u8) error{OutOfMemory}![]const []const u8 {
+    const out = try a.alloc([]const u8, names.len);
+    for (names, out) |n, *o| o.* = try a.dupe(u8, n);
+    return out;
 }
 
 /// `text` cut to at most `max` bytes, never inside a UTF-8 sequence.
@@ -5764,7 +5890,7 @@ fn regPane(comptime hex8: []const u8) RegisterReq {
     return regSlow(peeraddr.PANE_PREFIX ++ hex8);
 }
 
-test "aliases: the first title is the alias and the default subject; a live holder forces a suffix; the same address keeps it" {
+test "aliases: a session without a name goes by its first title, which is no subject; a live holder forces a suffix; the same address keeps it" {
     var td = pathz.TempDir.make("peermail-alias") orelse return error.SkipZigTest;
     defer td.remove();
     var rec = Rec.init();
@@ -5777,27 +5903,27 @@ test "aliases: the first title is the alias and the default subject; a live hold
         var s = try Store.init(t.allocator, .{ .dir = td.path(), .host = "h", .emit = rec.emit() });
         defer s.deinit();
         // 1. A pane peer offered its session's title (by the daemon, no GUI
-        // involved): the slug is its alias, the title its subject.
+        // involved): the slug is its alias. What it is about is its
+        // user's to say.
         try s.register(1, regPane("00000001"), 0);
         try t.expectEqualStrings("", s.aliasOf("p-00000001"));
-        try s.offerTitle("p-00000001", "Zenit", 0);
+        try s.offerNames("p-00000001", .{ .title = "Zenit" }, 0);
         try t.expectEqualStrings("zenit", s.aliasOf("p-00000001"));
-        try t.expectEqualStrings("Zenit", s.subjectOf("p-00000001"));
+        try t.expectEqualStrings("", s.subjectOf("p-00000001"));
         try t.expectEqualStrings("zenit", (try s.selfInfo(a, 1)).?.alias);
         try t.expectEqualStrings("zenit", (listed(&s, a, "p-00000001") orelse return error.TestUnexpectedResult).alias);
         // 2. A second LIVE session of the same title: zenit-1, then zenit-2.
         try s.register(2, regPane("00000002"), 0);
-        try s.offerTitle("p-00000002", "zenit", 0);
+        try s.offerNames("p-00000002", .{ .title = "zenit" }, 0);
         try t.expectEqualStrings("zenit-1", s.aliasOf("p-00000002"));
         try s.register(5, regPane("00000005"), 0);
-        try s.offerTitle("p-00000005", "ZENIT!", 0);
+        try s.offerNames("p-00000005", .{ .title = "ZENIT!" }, 0);
         try t.expectEqualStrings("zenit-2", s.aliasOf("p-00000005"));
-        // 3. A later title moves neither the alias nor the subject, and a
-        // cleared subject stays cleared.
-        try s.setSubject("p-00000001", "");
-        try s.offerTitle("p-00000001", "Other", 10);
+        // 3. A later title moves neither the alias nor the subject.
+        try s.setSubject("p-00000001", "template links");
+        try s.offerNames("p-00000001", .{ .title = "Other" }, 10);
         try t.expectEqualStrings("zenit", s.aliasOf("p-00000001"));
-        try t.expectEqualStrings("", s.subjectOf("p-00000001"));
+        try t.expectEqualStrings("template links", s.subjectOf("p-00000001"));
         // 4. Mail by alias (its slug finds it too), stamped with the sender's alias.
         try t.expectEqual(PeerOutcome.delivered, (try sendText(&s, 2, "zenit", "hi", 20, &idb)).outcome);
         try t.expectEqualStrings("p-00000002", rec.last().from);
@@ -5808,16 +5934,16 @@ test "aliases: the first title is the alias and the default subject; a live hold
         // 5. The same address on a new connection (a reconnect, /mcp) keeps it.
         s.deregister(1, 30);
         try s.register(3, regPane("00000001"), 40);
-        try s.offerTitle("p-00000001", "Zenit", 40);
+        try s.offerNames("p-00000001", .{ .title = "Zenit" }, 40);
         try t.expectEqualStrings("zenit", s.aliasOf("p-00000001"));
         try t.expectEqualStrings("zenit-1", s.aliasOf("p-00000002"));
         // 6. A title whose slug reads as an address gives no alias of its
         // own: the working directory's (`/w`) stands in.
         try s.register(4, regPane("00000004"), 50);
-        try s.offerTitle("p-00000004", "p-dead", 50);
+        try s.offerNames("p-00000004", .{ .title = "p-dead" }, 50);
         try t.expectEqualStrings("w", s.aliasOf("p-00000004"));
     }
-    // 7. A broker restart: the aliases and the titled mark come back.
+    // 7. A broker restart: the aliases and where they came from come back.
     {
         var s = try Store.init(t.allocator, .{ .dir = td.path(), .host = "h", .emit = rec.emit() });
         defer s.deinit();
@@ -5825,9 +5951,12 @@ test "aliases: the first title is the alias and the default subject; a live hold
         try t.expectEqualStrings("zenit", s.aliasOf("p-00000001"));
         try t.expectEqualStrings("zenit-1", s.aliasOf("p-00000002"));
         try s.register(1, regPane("00000001"), 0);
-        try s.offerTitle("p-00000001", "New title", 0);
-        try t.expectEqualStrings("", s.subjectOf("p-00000001"));
+        try s.offerNames("p-00000001", .{ .title = "New title" }, 0);
+        try t.expectEqualStrings("template links", s.subjectOf("p-00000001"));
         try t.expectEqualStrings("zenit", s.aliasOf("p-00000001"));
+        // 8. The first name of its own replaces the title's alias.
+        try s.offerNames("p-00000001", .{ .name = "Folio", .title = "New title" }, 1);
+        try t.expectEqualStrings("folio", s.aliasOf("p-00000001"));
     }
 }
 
@@ -5849,21 +5978,21 @@ test "aliases: an untitled peer takes its working directory's name; the first ti
         defer s.deinit();
         // 1. Two untitled sessions in one repo (the trailing slash is no name).
         try s.register(1, regIn("00000001", ws), 0);
-        try s.offerTitle("p-00000001", "", 0);
+        try s.offerNames("p-00000001", .{ .title = "" }, 0);
         try t.expectEqualStrings("zenit-workspace", s.aliasOf("p-00000001"));
         try t.expectEqualStrings("", s.subjectOf("p-00000001"));
         try s.register(2, regIn("00000002", ws), 0);
-        try s.offerTitle("p-00000002", "", 0);
+        try s.offerNames("p-00000002", .{ .title = "" }, 0);
         try t.expectEqualStrings("zenit-workspace-1", s.aliasOf("p-00000002"));
         // 2. A cd (a re-registration with another cwd) does not move it.
         try s.register(1, regIn("00000001", "/tmp/elsewhere"), 5);
-        try s.offerTitle("p-00000001", "", 5);
+        try s.offerNames("p-00000001", .{ .title = "" }, 5);
         try t.expectEqualStrings("zenit-workspace", s.aliasOf("p-00000001"));
         // 3. The first title wins over the directory, once.
-        try s.offerTitle("p-00000002", "Folio", 6);
+        try s.offerNames("p-00000002", .{ .title = "Folio" }, 6);
         try t.expectEqualStrings("folio", s.aliasOf("p-00000002"));
-        try t.expectEqualStrings("Folio", s.subjectOf("p-00000002"));
-        try s.offerTitle("p-00000002", "Other", 7);
+        try t.expectEqualStrings("", s.subjectOf("p-00000002"));
+        try s.offerNames("p-00000002", .{ .title = "Other" }, 7);
         try t.expectEqualStrings("folio", s.aliasOf("p-00000002"));
         // 4. Its holder gone, mail to the directory alias waits for it.
         s.deregister(1, 10);
@@ -5875,7 +6004,7 @@ test "aliases: an untitled peer takes its working directory's name; the first ti
         try s.register(3, anon, 12);
         const anon_addr = try t.allocator.dupe(u8, s.addressOf(3).?);
         defer t.allocator.free(anon_addr);
-        try s.offerTitle(anon_addr, "", 12);
+        try s.offerNames(anon_addr, .{ .title = "" }, 12);
         try t.expectEqualStrings("zenit-workspace-1", s.aliasOf(anon_addr));
     }
     // 6. After a broker restart a new durable session in the repo resumes
@@ -5885,13 +6014,220 @@ test "aliases: an untitled peer takes its working directory's name; the first ti
         defer s.deinit();
         s.load(0);
         try s.register(4, regIn("00000004", ws), 100);
-        try s.offerTitle("p-00000004", "", 100);
+        try s.offerNames("p-00000004", .{ .title = "" }, 100);
         try t.expectEqualStrings("zenit-workspace", s.aliasOf("p-00000004"));
         try t.expectEqualStrings("for the repo", rec.last().text);
         try t.expectEqualStrings("p-00000004", rec.last().to);
-        try s.offerTitle("p-00000004", "Zenit", 101);
+        try s.offerNames("p-00000004", .{ .title = "Zenit" }, 101);
         try t.expectEqualStrings("zenit", s.aliasOf("p-00000004"));
     }
+}
+
+test "aliases: a renamed session takes its new name's alias; the old one reaches it until somebody else has it" {
+    var td = pathz.TempDir.make("peermail-rename") orelse return error.SkipZigTest;
+    defer td.remove();
+    var rec = Rec.init();
+    defer rec.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var idb: [ID_LEN]u8 = undefined;
+    const k = "p-00000001";
+    {
+        var s = try Store.init(t.allocator, .{ .dir = td.path(), .host = "h", .emit = rec.emit() });
+        defer s.deinit();
+        try s.register(1, regPane("00000001"), 0);
+        try s.register(2, regPane("00000002"), 0);
+        try s.register(9, regPane("00000009"), 0);
+        // 1. The session's own name comes before its title.
+        try s.offerNames(k, .{ .name = "Kozze", .title = "Some pane" }, 0);
+        try s.offerNames("p-00000002", .{ .name = "Zenit" }, 0);
+        try t.expectEqualStrings("kozze", s.aliasOf(k));
+        // 2. The same name again, and another title, change nothing.
+        try s.offerNames(k, .{ .name = "Kozze", .title = "Another" }, 1);
+        try t.expectEqualStrings("kozze", s.aliasOf(k));
+        // 3. A rename moves it, suffixed while a live one has the name, and
+        // the peer is told its new alias.
+        const before = rec.count(1, .self_changed);
+        try s.offerNames(k, .{ .name = "Zenit" }, 2);
+        try t.expectEqualStrings("zenit-1", s.aliasOf(k));
+        try t.expect(rec.count(1, .self_changed) > before);
+        // The suffix is not its name: offered again it stays.
+        try s.offerNames(k, .{ .name = "Zenit" }, 3);
+        try t.expectEqualStrings("zenit-1", s.aliasOf(k));
+        // 4. What it was called reaches it, in a title's spelling too.
+        for ([_][]const u8{ "kozze", "Kozze", "zenit-1" }) |to| {
+            try t.expectEqual(PeerOutcome.delivered, (try sendText(&s, 9, to, to, 4, &idb)).outcome);
+            try t.expectEqualStrings(k, rec.last().to);
+        }
+        try s.offerNames(k, .{ .name = "qq-2" }, 5);
+        try t.expectEqualStrings("qq-2", s.aliasOf(k));
+    }
+    // 5. All of it is kept with the address.
+    var s = try Store.init(t.allocator, .{ .dir = td.path(), .host = "h", .emit = rec.emit() });
+    defer s.deinit();
+    s.load(0);
+    try s.register(1, regPane("00000001"), 10);
+    try s.register(9, regPane("00000009"), 10);
+    try s.offerNames(k, .{ .name = "qq-2" }, 10);
+    try t.expectEqualStrings("qq-2", s.aliasOf(k));
+    try t.expectEqual(PeerOutcome.delivered, (try sendText(&s, 9, "kozze", "old name", 11, &idb)).outcome);
+    try t.expectEqualStrings(k, rec.last().to);
+    // 6. Another session called Kozze takes it, and it is that one's alone.
+    try s.register(3, regPane("00000003"), 20);
+    try s.offerNames("p-00000003", .{ .name = "Kozze" }, 20);
+    try t.expectEqualStrings("kozze", s.aliasOf("p-00000003"));
+    _ = try sendText(&s, 9, "kozze", "to the new one", 21, &idb);
+    try t.expectEqualStrings("p-00000003", rec.last().to);
+    const me = listed(&s, a, k) orelse return error.TestUnexpectedResult;
+    try t.expectEqual(@as(usize, 1), me.former.len);
+    try t.expectEqualStrings("zenit-1", me.former[0]);
+    // 7. Back to a name it had: it is no former one any more.
+    try s.offerNames(k, .{ .name = "Zenit 1" }, 22);
+    try t.expectEqualStrings("zenit-1", s.aliasOf(k));
+    try t.expectEqualStrings("qq-2", (listed(&s, a, k) orelse return error.TestUnexpectedResult).former[0]);
+    // 8. It ends, and a new session of its name takes over everything.
+    s.deregister(1, 30);
+    try s.register(4, regPane("00000004"), 31);
+    try s.offerNames("p-00000004", .{ .name = "Zenit 1" }, 31);
+    _ = try sendText(&s, 9, "qq-2", "an older name", 32, &idb);
+    try t.expectEqualStrings("p-00000004", rec.last().to);
+}
+
+test "aliases: at most FORMER_MAX old ones are kept, the latest" {
+    var rec = Rec.init();
+    defer rec.deinit();
+    var s = try Store.init(t.allocator, .{ .host = "h", .emit = rec.emit() });
+    defer s.deinit();
+    try s.register(1, regPane("00000001"), 0);
+    var buf: [16]u8 = undefined;
+    for (0..FORMER_MAX + 3) |i| try s.offerNames("p-00000001", .{ .name = try std.fmt.bufPrint(&buf, "n{c}", .{@as(u8, @intCast('a' + i))}) }, 0);
+    const former = s.boxOf("p-00000001").?.former.items;
+    try t.expectEqual(FORMER_MAX, former.len);
+    try t.expectEqualStrings("nj", former[0]);
+    try t.expectEqualStrings("nc", former[FORMER_MAX - 1]);
+}
+
+test "aliases: one that was asked for is moved by no rename" {
+    var td = pathz.TempDir.make("peermail-asked") orelse return error.SkipZigTest;
+    defer td.remove();
+    var rec = Rec.init();
+    defer rec.deinit();
+    {
+        var s = try Store.init(t.allocator, .{ .dir = td.path(), .host = "h", .emit = rec.emit() });
+        defer s.deinit();
+        for ([_]bool{ true, false }, 1..) |explicit, conn| {
+            var ask = if (conn == 1) regPane("00000001") else regPane("00000002");
+            try s.register(@intCast(conn), ask, 0);
+            try s.offerNames(ask.address, .{ .name = "work" }, 0);
+            ask.alias = if (explicit) "kozze" else "qq";
+            ask.alias_explicit = explicit;
+            try s.register(@intCast(conn), ask, 1);
+        }
+        try s.offerNames("p-00000001", .{ .name = "Zenit" }, 2);
+        try s.offerNames("p-00000002", .{ .name = "Folio" }, 2);
+        try t.expectEqualStrings("kozze", s.aliasOf("p-00000001"));
+        try t.expectEqualStrings("qq", s.aliasOf("p-00000002"));
+    }
+    var s = try Store.init(t.allocator, .{ .dir = td.path(), .host = "h", .emit = rec.emit() });
+    defer s.deinit();
+    s.load(0);
+    try s.register(1, regPane("00000001"), 10);
+    try s.offerNames("p-00000001", .{ .name = "Proteus" }, 10);
+    try t.expectEqualStrings("kozze", s.aliasOf("p-00000001"));
+}
+
+test "aliases: one from before its origin was kept stays until the next rename; a daemon from then reads what is written now" {
+    var td = pathz.TempDir.make("peermail-origin") orelse return error.SkipZigTest;
+    defer td.remove();
+    var rec = Rec.init();
+    defer rec.deinit();
+    var pbuf: [4096]u8 = undefined;
+    try pathz.makeDirs(td.path(), 0o700);
+    for ([_][2][]const u8{
+        .{ "p-00000001", "{\"subject\":\"Folio\",\"alias\":\"games\",\"titled\":true,\"alias_from_dir\":false,\"last_seen_ms\":5}" },
+        .{ "p-00000002", "{\"alias\":\"old\",\"titled\":true}" },
+        .{ "p-00000003", "{\"alias\":\"shop\",\"alias_from_dir\":true}" },
+    }) |f| {
+        try atomicwrite.writeFileExact(try std.fmt.bufPrint(&pbuf, "{s}/{s}.meta.json", .{ td.path(), f[0] }), f[1], 0o600);
+        try atomicwrite.writeFileExact(try std.fmt.bufPrint(&pbuf, "{s}/{s}.jsonl", .{ td.path(), f[0] }), "", 0o600);
+    }
+    var s = try Store.init(t.allocator, .{ .dir = td.path(), .host = "h", .emit = rec.emit() });
+    defer s.deinit();
+    s.load(10);
+    try s.register(1, regPane("00000001"), 10);
+    try s.register(2, regPane("00000002"), 10);
+    try s.register(3, regPane("00000003"), 10);
+    // 1. Its session is not known yet: that decides nothing.
+    try s.offerNames("p-00000001", null, 10);
+    // 2. The first start after the upgrade moves none, and guesses at no subject.
+    for (0..2) |_| {
+        try s.offerNames("p-00000001", .{ .name = "Kozze", .title = "Kozze" }, 11);
+        try s.offerNames("p-00000002", .{ .title = "Some pane" }, 11);
+        try s.offerNames("p-00000003", .{}, 11);
+    }
+    try t.expectEqualStrings("games", s.aliasOf("p-00000001"));
+    try t.expectEqualStrings("Folio", s.subjectOf("p-00000001"));
+    try t.expectEqualStrings("old", s.aliasOf("p-00000002"));
+    try t.expectEqualStrings("shop", s.aliasOf("p-00000003"));
+    // 3. A real rename does.
+    try s.offerNames("p-00000001", .{ .name = "Proteus" }, 12);
+    try t.expectEqualStrings("proteus", s.aliasOf("p-00000001"));
+    try s.offerNames("p-00000002", .{ .name = "Zed", .title = "Some pane" }, 12);
+    try t.expectEqualStrings("zed", s.aliasOf("p-00000002"));
+    try s.offerNames("p-00000003", .{ .title = "Magpie" }, 12);
+    try t.expectEqualStrings("magpie", s.aliasOf("p-00000003"));
+    // 4. An older daemon would give an address that is not `titled` a
+    // subject from its title.
+    const Old = struct { subject: []const u8 = "", alias: []const u8 = "", titled: bool = false, alias_from_dir: bool = false };
+    const back = readfile.json(Old, t.allocator, try std.fmt.bufPrint(&pbuf, "{s}/p-00000003.meta.json", .{td.path()}), 4096) orelse return error.TestUnexpectedResult;
+    defer back.deinit();
+    try t.expectEqualStrings("magpie", back.value.alias);
+    try t.expect(back.value.titled and !back.value.alias_from_dir);
+}
+
+test "aliases: a session renamed on one host is reached by its old alias from another, and no old grant undoes it" {
+    var net: Net = undefined;
+    try net.init(null);
+    defer net.deinit();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var idb: [ID_LEN]u8 = undefined;
+    try net.hub.register(1, regPane("000000a1"), 0);
+    try net.hub.offerNames("p-000000a1", .{ .name = "zenit" }, 0);
+    try net.mem.register(1, regPane("000000b1"), 0);
+    try net.mem.offerNames("p-000000b1", .{ .name = "zenit" }, 0);
+    // 1. The hub grants the member's zenit another alias; before it hears
+    // of that, the session is renamed.
+    try net.connect(100);
+    net.mem.tick(100);
+    while (net.queue.items.len > 0 and net.queue.items[0].to_hub) {
+        const f = net.queue.orderedRemove(0);
+        defer t.allocator.free(f.json);
+        const parsed = try std.json.parseFromSlice(Relay, t.allocator, f.json, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        try net.hub.relayIn(net.hub_link, parsed.value, 100);
+    }
+    net.hub.tick(100);
+    try t.expectEqualStrings("zenit-1", (listed(&net.hub, a, "box/p-000000b1") orelse return error.TestUnexpectedResult).alias);
+    try net.mem.offerNames("p-000000b1", .{ .name = "kozze" }, 101);
+    try net.pump(110);
+    try net.pump(120);
+    try t.expectEqualStrings("kozze", net.mem.aliasOf("p-000000b1"));
+    try t.expectEqualStrings("kozze", (listed(&net.hub, a, "box/p-000000b1") orelse return error.TestUnexpectedResult).alias);
+    // 2. Renamed again: the hub still finds it as kozze.
+    try net.mem.offerNames("p-000000b1", .{ .name = "folio" }, 130);
+    try net.pump(130);
+    _ = try net.hub.send(1, .{ .to = "kozze", .text = "by its old name" }, 140, &idb);
+    try net.pump(140);
+    try t.expectEqualStrings("by its old name", (lastOf(&net.mem_rec, 1, .deliver) orelse return error.TestUnexpectedResult).text);
+    // 3. A session of the hub takes the name, and the member lets go of it.
+    try net.hub.register(2, regPane("000000a2"), 150);
+    try net.hub.offerNames("p-000000a2", .{ .name = "kozze" }, 150);
+    try t.expectEqualStrings("kozze", net.hub.aliasOf("p-000000a2"));
+    try net.pump(150);
+    for (net.mem.boxOf("p-000000b1").?.former.items) |f| try t.expect(!std.mem.eql(u8, f, "kozze"));
 }
 
 test "aliases: an explicit request takes a gone holder's alias and is refused a live one's; a requested one is suffixed" {
@@ -5903,7 +6239,7 @@ test "aliases: an explicit request takes a gone holder's alias and is refused a 
     var s = try Store.init(t.allocator, .{ .host = "h", .emit = rec.emit() });
     defer s.deinit();
     try s.register(1, regPane("00000001"), 0);
-    try s.offerTitle("p-00000001", "zenit", 0);
+    try s.offerNames("p-00000001", .{ .title = "zenit" }, 0);
     // 1. Explicit, live-held: refused, naming the holder.
     var ask = regPane("00000002");
     ask.alias = "zenit";
@@ -5941,7 +6277,7 @@ test "aliases: a new session resumes a gone holder's alias with its mail and sub
         var s = try Store.init(t.allocator, .{ .dir = td.path(), .host = "h", .emit = rec.emit() });
         defer s.deinit();
         try s.register(1, regPane("00000001"), 0);
-        try s.offerTitle("p-00000001", "Zenit", 0);
+        try s.offerNames("p-00000001", .{ .title = "Zenit" }, 0);
         try s.setSubject("p-00000001", "template links");
         try s.register(9, regPane("00000009"), 0);
         // 1. The session ends (a reboot): mail to its alias waits.
@@ -5959,7 +6295,7 @@ test "aliases: a new session resumes a gone holder's alias with its mail and sub
         s.load(0);
         try s.register(9, regPane("00000009"), 100);
         try s.register(2, regPane("00000002"), 100);
-        try s.offerTitle("p-00000002", "Zenit", 100);
+        try s.offerNames("p-00000002", .{ .title = "Zenit" }, 100);
         try t.expectEqualStrings("zenit", s.aliasOf("p-00000002"));
         try t.expectEqualStrings("template links", s.subjectOf("p-00000002"));
         try t.expectEqual(@as(usize, 2), rec.count(2, .deliver));
@@ -6013,7 +6349,7 @@ test "aliases: migration gives a named mailbox from before aliases its slug, whi
     try t.expectEqualStrings("qq-1", s.aliasOf("qq_"));
     // 3. A session titled "Qq" resumes qq and gets the mail and the subject.
     try s.register(1, regPane("00000001"), 100);
-    try s.offerTitle("p-00000001", "Qq", 100);
+    try s.offerNames("p-00000001", .{ .title = "Qq" }, 100);
     try t.expectEqualStrings("qq", s.aliasOf("p-00000001"));
     try t.expectEqualStrings("Folio", s.subjectOf("p-00000001"));
     try t.expectEqualStrings("for qq", rec.last().text);
@@ -6033,9 +6369,9 @@ test "aliases: the hub keeps an alias unique across hosts, and a session on anot
     var idb: [ID_LEN]u8 = undefined;
     // 1. Unlinked, each host gives its own "zenit" session zenit (provisional).
     try net.hub.register(1, regPane("000000a1"), 0);
-    try net.hub.offerTitle("p-000000a1", "zenit", 0);
+    try net.hub.offerNames("p-000000a1", .{ .title = "zenit" }, 0);
     try net.mem.register(1, regPane("000000b1"), 0);
-    try net.mem.offerTitle("p-000000b1", "zenit", 0);
+    try net.mem.offerNames("p-000000b1", .{ .title = "zenit" }, 0);
     try t.expectEqualStrings("zenit", net.mem.aliasOf("p-000000b1"));
     // 2. Link-up: the hub keeps the alias it held and suffixes the member's
     // newer claim, which the member takes; both sides list both.
@@ -6056,7 +6392,7 @@ test "aliases: the hub keeps an alias unique across hosts, and a session on anot
     try t.expectEqualStrings("zenit-1", d.from_alias);
     // 4. A new member session of the same title, linked: zenit-2.
     try net.mem.register(2, regPane("000000b2"), 300);
-    try net.mem.offerTitle("p-000000b2", "zenit", 300);
+    try net.mem.offerNames("p-000000b2", .{ .title = "zenit" }, 300);
     try t.expectEqualStrings("zenit-2", net.mem.aliasOf("p-000000b2"));
     try net.pump(300);
     try t.expectEqualStrings("zenit-2", net.mem.aliasOf("p-000000b2"));
@@ -6068,7 +6404,7 @@ test "aliases: the hub keeps an alias unique across hosts, and a session on anot
     // 6. A new member session titled zenit resumes it across hosts: the
     // hub forwards the waiting mail to it and forgets the old address.
     try net.mem.register(3, regPane("000000b3"), 500);
-    try net.mem.offerTitle("p-000000b3", "zenit", 500);
+    try net.mem.offerNames("p-000000b3", .{ .title = "zenit" }, 500);
     try t.expectEqualStrings("zenit", net.mem.aliasOf("p-000000b3"));
     try net.pump(500);
     try net.pump(510);
@@ -6429,9 +6765,9 @@ test "federation: a to_list naming a far peer by its alias is answered; the far 
     const a = arena_state.allocator();
     try net.hub.register(1, regPane("000000a1"), 0);
     try net.hub.register(2, regPane("000000a2"), 0);
-    try net.hub.offerTitle("p-000000a2", "proteus", 0);
+    try net.hub.offerNames("p-000000a2", .{ .title = "proteus" }, 0);
     try net.mem.register(1, regPane("000000b1"), 0);
-    try net.mem.offerTitle("p-000000b1", "hohenheim", 0);
+    try net.mem.offerNames("p-000000b1", .{ .title = "hohenheim" }, 0);
     try net.connect(100);
     try net.pump(100);
     try net.pump(110);

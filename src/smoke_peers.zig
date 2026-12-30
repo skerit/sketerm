@@ -461,19 +461,32 @@ fn awaitAssistant(conn: *muxclient.Conn, arena: std.mem.Allocator, name: []const
     }
 }
 
-/// Poll the list until `title` is the title of `name` and the subject of its assistant, which learns it later than it
-/// is listed; its entry.
-fn awaitTitled(conn: *muxclient.Conn, arena: std.mem.Allocator, name: []const u8, title: []const u8, comptime what: []const u8) mux_cli.SessionInfo {
+/// Poll the list until the assistant of `name` has `subject`, which it learns later than it is listed; its entry.
+fn awaitAbout(conn: *muxclient.Conn, arena: std.mem.Allocator, name: []const u8, subject: []const u8, comptime what: []const u8) mux_cli.SessionInfo {
     const deadline = nowMs() + patience.wait(10_000);
     while (true) {
         const s = listedSession(conn, arena, name, what);
-        const subject = if (s.assistant) |it| it.subject else "";
-        if (std.mem.eql(u8, s.user_title, title) and std.mem.eql(u8, subject, title)) return s;
+        const got = if (s.assistant) |it| it.subject else "";
+        if (std.mem.eql(u8, got, subject)) return s;
         if (nowMs() > deadline) {
-            std.debug.print("smoke peers stage: the title is '{s}' and the subject '{s}', wanted '{s}'\n", .{ s.user_title, subject, title });
+            std.debug.print("smoke peers stage: the subject is '{s}', wanted '{s}'\n", .{ got, subject });
             fail(what);
         }
         _ = c.usleep(50_000);
+    }
+}
+
+/// Poll until `m` is told that its own alias is `alias`.
+fn awaitAlias(m: *Mcp, arena: std.mem.Allocator, alias: []const u8, comptime what: []const u8) void {
+    const deadline = nowMs() + 10_000;
+    while (true) {
+        const got = str(registered(m, arena, what), "alias", what);
+        if (std.mem.eql(u8, got, alias)) return;
+        if (nowMs() > deadline) {
+            std.debug.print("{s}: the alias is '{s}', wanted '{s}'\n", .{ what, got, alias });
+            fail(what ++ " never became the alias");
+        }
+        _ = c.usleep(100_000);
     }
 }
 
@@ -1211,11 +1224,16 @@ pub fn run(allocator: std.mem.Allocator, sock_path: []const u8, exe: [*:0]const 
         if (work.get("subagents").?.integer != 2 or work.get("shells").?.integer != 2 or work.get("monitors").?.integer != 1) fail("45. the counts read off the screen are wrong");
         contains(listText(&obs, arena, "45. text"), "  2 subagents, 2 shells, 1 monitor", "45. the text row names the work");
         // 46. The session list names it too, by the process tree it runs in.
-        _ = awaitAssistant(&conn, arena, "claude-work", "unknown", "46. the assistant in its session");
-        const s = awaitTitled(&conn, arena, "claude-work", "TCG @ box", "46. the title is not the session's and its assistant's subject");
+        //     Its alias is the session's own name, not the title beside it,
+        //     and the title is no subject: that is the user's to set.
+        const listing = awaitAssistant(&conn, arena, "claude-work", "unknown", "46. the assistant in its session");
+        if (!std.mem.eql(u8, listing.user_title, "TCG @ box")) fail("46. the title is not the session's");
+        if (listing.assistant.?.subject.len != 0) fail("46. the title became the subject");
+        if (!std.mem.eql(u8, runInTree(arena, runs, exe, "'{exe}' peer subject --name claude-work 'the trading card game'", "46. subject").rc, "0")) fail("46. peer subject did not exit 0");
+        const s = awaitAbout(&conn, arena, "claude-work", "the trading card game", "46. the subject its user set");
         const it = s.assistant.?;
         if (!std.mem.eql(u8, it.app, agentpush.CLAUDE_CODE_CLIENT)) fail("46. the app is not the one that registered");
-        if (!std.mem.eql(u8, it.alias, "tcg-box") or it.context_pct != null) fail("46. the alias, or a context nobody reported");
+        if (!std.mem.eql(u8, it.alias, "claude-work") or it.context_pct != null) fail("46. the alias, or a context nobody reported");
         // 46a. What its conversation is resumed by, as its hooks and status
         //      line report it: the newest one, also when the hook of a
         //      /clear that ends the old one comes last.
@@ -1244,7 +1262,7 @@ pub fn run(allocator: std.mem.Allocator, sock_path: []const u8, exe: [*:0]const 
         awaitNoAssistant(&conn, arena, "claude-work", "47. a server that is gone and no hook yet");
         expectSilentOk(runInTree(arena, runs, exe, hook, "47. hook"), "47. hook");
         const alone = awaitAssistant(&conn, arena, "claude-work", "working", "47. the assistant without its server").assistant.?;
-        if (!std.mem.eql(u8, alone.app, agentpush.CLAUDE_CODE_CLIENT) or !std.mem.eql(u8, alone.subject, "TCG @ box")) fail("47. the assistant lost its name or its subject with its server");
+        if (!std.mem.eql(u8, alone.app, agentpush.CLAUDE_CODE_CLIENT) or !std.mem.eql(u8, alone.subject, "the trading card game")) fail("47. the assistant lost its name or its subject with its server");
         if (!std.mem.eql(u8, alone.conversation, "s")) fail("47. the conversation the hook named is not listed");
         conn.sendJson(.kill, .{ .name = "claude-work" }) catch fail("45. kill send");
         (conn.recvExpectFor(&.{.ok}, 10_000) catch fail("45. kill ok")).deinit(allocator);
@@ -1829,8 +1847,10 @@ pub fn runFederation(allocator: std.mem.Allocator, exe: [*:0]const u8, comptime 
             // 10. A session nobody named (a minted name) is named after its
             //     server's working directory until a viewer titles it (what the
             //     GUI sends for a pane or tab title): the title then replaces
-            //     that alias, the server inside is told, and the title is its
-            //     subject.
+            //     that alias, and the server inside is told. Once the session
+            //     itself is given a name, that replaces the title's, and a
+            //     rename moves it again. It is still reached by what it was
+            //     called, from the other host too, and no title is its subject.
             {
                 const origin = hub.spawnTitled(allocator, arena, "s4242-1");
                 var inner = hub.sessionServer(allocator, arena, exe, origin);
@@ -1838,23 +1858,30 @@ pub fn runFederation(allocator: std.mem.Allocator, exe: [*:0]const u8, comptime 
                 var cwd_buf: [4096]u8 = undefined;
                 const cwd = std.mem.sliceTo(c.getcwd(&cwd_buf, cwd_buf.len) orelse fail("f10. getcwd"), 0);
                 var sb: [peeraddr.SLUG_MAX]u8 = undefined;
-                const dir_alias = (peermail.defaultAlias(&sb, "", cwd) orelse fail("f10. the rig's directory has no slug")).slug;
+                const dir_alias = (peermail.defaultAlias(&sb, .{}, cwd) orelse fail("f10. the rig's directory has no slug")).slug;
                 if (!std.mem.startsWith(u8, str(registered(&inner, arena, "f10. an untitled session"), "alias", "f10."), dir_alias)) fail("f10. an untitled session is not named after its directory");
                 var viewer = muxclient.Conn.connectProbed(allocator, hub.sock(arena)) catch fail("f10. connect a viewer");
                 defer viewer.deinit();
                 viewer.sendJson(.attach, .{ .name = "s4242-1" }) catch fail("f10. attach");
                 (viewer.recvExpectFor(&.{.snapshot}, 10_000) catch fail("f10. attach snapshot")).deinit(allocator);
                 viewer.sendJson(.peer_subject, peermail.SubjectReq{ .title = "Qq Work" }) catch fail("f10. send the title");
-                const deadline = nowMs() + 10_000;
-                while (!std.mem.eql(u8, str(registered(&inner, arena, "f10. titled"), "alias", "f10."), "qq-work")) {
-                    if (nowMs() > deadline) fail("f10. the viewer's title never became the alias");
-                    _ = c.usleep(100_000);
-                }
-                awaitSubject(&zed, arena, "qq-work", "Qq Work", "f10. the title is the default subject");
+                awaitAlias(&inner, arena, "qq-work", "f10. the viewer's title");
+                viewer.sendJson(.rename, .{ .name = "s4242-1", .new_name = "Kozze" }) catch fail("f10. rename");
+                (viewer.recvExpectFor(&.{.ok}, 10_000) catch fail("f10. rename ok")).deinit(allocator);
+                awaitAlias(&inner, arena, "kozze", "f10. the session's own name");
+                viewer.sendJson(.rename, .{ .name = "Kozze", .new_name = "Folio Two" }) catch fail("f10. rename again");
+                (viewer.recvExpectFor(&.{.ok}, 10_000) catch fail("f10. rename again ok")).deinit(allocator);
+                awaitAlias(&inner, arena, "folio-two", "f10. a rename");
+                viewer.sendJson(.peer_subject, peermail.SubjectReq{ .title = "Something else" }) catch fail("f10. another title");
+                _ = awaitListed(&mia, arena, "folio-two", "up", 20_000, "f10. the member sees the new alias");
+                expectStr(send(&mia, arena, "kozze", "by its old name", "f10. send"), "outcome", "delivered", "f10. mail to the old alias");
+                expectStr(readOne(&inner, arena, 10_000, "f10. mail by the old alias"), "text", "by its old name", "f10. the mail");
+                awaitSubject(&zed, arena, "folio-two", null, "f10. no title is a subject");
+                expectStr(registered(&inner, arena, "f10. a later title"), "alias", "folio-two", "f10. a later title moved the alias");
                 inner.closeStdinWait();
             }
             zh.closeStdinWait();
-            std.debug.print("smoke: peers: federated aliases zenit / zenit-1, a new session resumes zenit-1 with its mail, a viewer's title names an untitled session ok ({d} ms)\n", .{nowMs() - t0});
+            std.debug.print("smoke: peers: federated aliases zenit / zenit-1, a new session resumes zenit-1 with its mail, a title and then a name and a rename move an alias ok ({d} ms)\n", .{nowMs() - t0});
         }
 
         // 11. The member's daemon restarts while mia sits idle, and no tool is

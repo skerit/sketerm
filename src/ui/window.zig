@@ -3876,10 +3876,8 @@ fn onRenameActivate(entry: *c.GtkEntry, user: ?*anyopaque) callconv(.c) void {
     const text = cast.editableText(entry);
 
     if (text.len == 0) {
-        // Empty input → clear the user-lock and resume OSC tracking.
-        // Pull the current title from the page's first pane's
-        // `titlebar_text` so the tab doesn't stay frozen on whatever
-        // we last wrote — that field tracks OSC 0/1/2 in real time.
+        // Empty input → clear the user-lock: the tab goes by what the
+        // session of its first pane is called again.
         c.g_object_set_data(@ptrCast(@alignCast(ctx.page)), "sketerm-title-locked", null);
         // Find Window via the dialog's parent — RenameCtx doesn't
         // carry it, but the tab view does via the page.
@@ -3888,8 +3886,8 @@ fn onRenameActivate(entry: *c.GtkEntry, user: ?*anyopaque) callconv(.c) void {
         if (child != null) {
             for (win.panes.items) |p| {
                 if (widgetIsAncestor(@ptrCast(child), p.widget())) {
-                    const t: []const u8 = if (p.titlebar_text) |tt| tt else "sketerm";
-                    termsinks_mod.setTabPageTitleFromUtf8(win.allocator, ctx.page, t);
+                    termsinks_mod.setTabPageTitleFromUtf8(win.allocator, ctx.page, "sketerm");
+                    termsinks_mod.refreshTabTitle(win, p);
                     break;
                 }
             }

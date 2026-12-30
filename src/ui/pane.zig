@@ -21,6 +21,7 @@ const mux_client = @import("../mux/client.zig");
 const logins = @import("../mux/logins.zig");
 const pathz = @import("../util/pathz.zig");
 const hosts = @import("../machines/hosts.zig");
+const sessname = @import("../mux/sessname.zig");
 const input = @import("input.zig");
 const a11y = @import("../a11y/atspi.zig");
 const platform = @import("../util/platform.zig");
@@ -1606,23 +1607,28 @@ pub const Pane = struct {
             self.panelFaceVisible() or self.webFaceVisible();
     }
 
-    /// The pane's own title by the precedence chain manual lock >
-    /// visible face title > the subject of the peer running in its
-    /// session (set by its user) > OSC title; null when it has none yet.
-    pub fn displayTitle(self: *Pane) ?[]const u8 {
-        if (!self.title_locked) {
-            if (self.face_title) |ft| {
-                if (self.faceCoversTerminal()) return ft;
-            }
-        }
-        return self.shownSubject() orelse self.titlebar_text;
+    /// What this pane's session is called, for `sessname.called`. The name
+    /// of a session that only shows an app says nothing: the app does. The
+    /// title of the tab is the tab's, and stands above this pane already.
+    pub fn knownNames(self: *const Pane) sessname.Known {
+        const remote = self.terminal.remote;
+        return .{
+            .title = if (self.title_locked) self.titlebar_text orelse "" else "",
+            .name = if (remote) |r| (if (r.is_app) "" else r.session) else "",
+            .subject = self.terminal.peerSubject() orelse "",
+            .program = self.terminal.screen.last_title orelse "",
+        };
     }
 
-    /// The subject of the peer running in this pane's session, while it
-    /// titles the pane in place of the OSC title (never over a lock).
-    pub fn shownSubject(self: *Pane) ?[]const u8 {
-        if (self.title_locked) return null;
-        return self.terminal.peerSubject();
+    /// What the title bar says: a title set by hand, else that of the face
+    /// in front of the terminal, else what the session is called; null when
+    /// nothing is known yet.
+    fn displayTitle(self: *Pane) ?[]const u8 {
+        if (self.shownFaceTitle()) |face| return face;
+        const known = self.knownNames();
+        return switch (sessname.called(known) orelse return null) {
+            inline else => |by| @field(known, @tagName(by)),
+        };
     }
 
     fn refreshTitlebarLabel(self: *Pane) void {
@@ -1646,11 +1652,11 @@ pub const Pane = struct {
         self.notifyTitleFact();
     }
 
-    /// Resume tracking incoming OSC 0/1/2 titles. The current label
-    /// stays as-is until the next OSC update arrives -- unless a face
-    /// title is waiting behind the lock, which shows immediately.
+    /// Go by what the session is called again, and by its program's title
+    /// as it is by now.
     pub fn unlockTitle(self: *Pane) void {
         self.title_locked = false;
+        self.applyTitle(self.terminal.screen.last_title orelse "");
         self.refreshTitlebarLabel();
         self.notifyTitleFact();
     }
@@ -1680,6 +1686,8 @@ pub const Pane = struct {
     /// always shows; null when it is this one.
     pub fn setComputer(self: *Pane, name: ?[]const u8) void {
         if (self.widgets_dead) return;
+        // Another session can be behind this now, with another name.
+        self.refreshTitlebarLabel();
         const badge = if (self.titlebar.host) |*b| b else return;
         const spec = self.sessionHost();
         self.titlebar.away = name != null and spec != null;
@@ -2102,12 +2110,12 @@ fn onNotificationEvent(ctx: ?*anyopaque, ev: Screen.NotificationEvent) void {
 
 fn onSessionRenamedEvent(ctx: ?*anyopaque, name: []const u8) void {
     const self = cast.userData(Pane, ctx);
+    self.refreshTitlebarLabel();
     if (self.sinks.on_session_renamed) |f| f(self.sinks.ctx, self, name);
 }
 
 /// The daemon said which peer runs in this session, or its subject
-/// moved: the subject titles the pane and its tab in place of the OSC
-/// title. (Its default comes from the daemon: `Window.syncSessionTitles`.)
+/// moved, which is one of the things the session is called by.
 fn onSessionPeerEvent(ctx: ?*anyopaque) void {
     const self = cast.userData(Pane, ctx);
     self.refreshTitlebarLabel();

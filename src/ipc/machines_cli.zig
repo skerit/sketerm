@@ -164,7 +164,7 @@ fn writeColumns(w: *std.Io.Writer, rows: []const [4][]const u8) !void {
 }
 
 /// Characters, which is close enough to columns for lining up names.
-fn columns(text: []const u8) usize {
+pub fn columns(text: []const u8) usize {
     return std.unicode.utf8CountCodepoints(text) catch text.len;
 }
 

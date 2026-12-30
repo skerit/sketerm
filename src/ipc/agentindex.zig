@@ -33,7 +33,7 @@ pub const DESCRIPTOR_MAX_BYTES = 4 * 1024 * 1024;
 /// A name (alias) is at most this long.
 pub const MAX_NAME = 64;
 /// Random characters after `<app>-` in an id.
-pub const ID_CHARS = 4;
+pub const ID_CHARS = @import("../mux/sessname.zig").AGENT_ID_CHARS;
 /// The id alphabet (`util/ids.zig`, shared with peer message ids).
 const ID_ALPHABET = idgen.ALPHABET;
 

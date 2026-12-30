@@ -287,8 +287,8 @@ pub const Session = struct {
     /// Owned `SpawnReq.title`: listed instead of the app's own title.
     fixed_title: ?[]u8 = null,
     /// Owned; the title the user gave this session in a viewer (a pane or
-    /// tab title, `SubjectReq.title`), "" / null = none. The source of its
-    /// peer's alias and default subject, with `fixed_title` behind it.
+    /// tab title, `SubjectReq.title`), "" / null = none. Its peer's alias is
+    /// made of it when it has no name, with `fixed_title` behind it.
     user_title: ?[]u8 = null,
     /// The attached client currently allowed to drive this session's
     /// Wayland seat (null = nobody). Every other viewer is read-only:

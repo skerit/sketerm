@@ -448,15 +448,11 @@ fn describe(k: Known, names: *const Names) struct { name: []const u8, subject: [
     const doing = if (k.program.len > 0 and !isPlaceTitle(k.doing) and !isShellTitle(k.doing, k.program, k.command) and !isJustProgram(k.doing, k.program)) k.doing else "";
     const subject = ownName(k.subject, names);
     const given = ownName(k.title, names);
-    const name = if (given.len > 0)
-        given
-    else if (!sessname.isMinted(k.session))
-        ownName(k.session, names)
-    else if (subject.len > 0)
-        subject
-    else if (doing.len > 0)
-        doing
-    else if (lastFolder(k.cwd).len > 0)
+    const goes_by: sessname.Known = .{ .title = given, .name = k.session, .subject = subject, .program = doing };
+    const name = if (sessname.called(goes_by)) |by| switch (by) {
+        .name => ownName(k.session, names),
+        inline else => |b| @field(goes_by, @tagName(b)),
+    } else if (lastFolder(k.cwd).len > 0)
         lastFolder(k.cwd)
     else
         k.session;

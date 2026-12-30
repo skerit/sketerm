@@ -29,6 +29,9 @@ const mux_tty = @import("mux_tty.zig");
 const mcp_registry = @import("mcp_registry.zig");
 const publicaddr = @import("../util/publicaddr.zig");
 const strz = @import("../util/strz.zig");
+const fdio = @import("../util/fdio.zig");
+const peeraddr = @import("peeraddr.zig");
+const machines_cli = @import("machines_cli.zig");
 
 const MUX_HELP =
     \\Usage: sketerm mux [host] [--alternate] [command]
@@ -55,7 +58,9 @@ const MUX_HELP =
     \\  --new-tab      open a GUI tab even from another terminal
     \\
     \\Commands (each accepts an optional leading host):
-    \\  list                  print sessions
+    \\  list                  print sessions, each with the alias its
+    \\                        assistant has for others where the name
+    \\                        does not tell it: Local (local-1)
     \\      --all        of every computer sketerm works with: the ones in
     \\                   config.conf and the ones it remembers, how busy
     \\                   each is, and what a restart ended there
@@ -222,6 +227,68 @@ test "an older daemon's list reads as nothing known, a current one's in full, a 
     try t.expectEqualStrings("h", later.machine.?.hostname);
     try t.expectEqual(@as(?u32, null), later.machine.?.cores);
     try t.expectEqualStrings("dreaming", later.sessions[0].assistant.?.state);
+}
+
+/// The alias other assistants know the one in session `s` by, where the
+/// session's name does not tell it; "" = none, or an older daemon.
+fn otherAlias(s: SessionInfo) []const u8 {
+    const alias = if (s.assistant) |a| a.alias else return "";
+    var buf: [peeraddr.SLUG_MAX]u8 = undefined;
+    const slug = peeraddr.slugify(&buf, s.name) orelse return alias;
+    return if (std.mem.eql(u8, slug, alias)) "" else alias;
+}
+
+/// `sketerm mux list`: a line per session, its name first, which is what
+/// every other command takes, with the alias in brackets where that is
+/// something else.
+fn writeSessions(w: *std.Io.Writer, sessions: []const SessionInfo) !void {
+    const NAME_WIDTH = 24;
+    var width: usize = NAME_WIDTH;
+    for (sessions) |s| {
+        const alias = otherAlias(s);
+        if (alias.len > 0) width = @max(width, machines_cli.columns(s.name) + alias.len + " ()".len);
+    }
+    for (sessions) |s| {
+        const alias = otherAlias(s);
+        try w.writeAll(s.name);
+        if (alias.len > 0) try w.print(" ({s})", .{alias});
+        const used = machines_cli.columns(s.name) + if (alias.len > 0) alias.len + " ()".len else 0;
+        try w.splatByteAll(' ', width -| used);
+        var idle_buf: [32]u8 = undefined;
+        try w.print(" {s: <5} {d}x{d}  {d} client(s)  {s: <11}{s}  {s}  {s}\n", .{
+            if (s.app) "app" else "shell",
+            s.cols,
+            s.rows,
+            s.viewerCount(),
+            fmtIdle(&idle_buf, s.idle_ms),
+            if (s.exited) " [exited]" else if (s.audio) " [audio]" else "",
+            s.cwd,
+            s.title,
+        });
+    }
+}
+
+test "mux list: the alias stands beside a name that does not tell it, and the columns stay in line" {
+    const t = std.testing;
+    var out: std.Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    // An older daemon tells of no assistant.
+    try writeSessions(&out.writer, &.{.{ .name = "Local", .rows = 27, .cols = 90, .clients = 1, .idle_ms = 90_000, .cwd = "/w", .title = "vim" }});
+    try t.expectEqualStrings("Local                    shell 90x27  1 client(s)  idle 1m      /w  vim\n", out.written());
+    out.clearRetainingCapacity();
+    try writeSessions(&out.writer, &.{
+        .{ .name = "Local", .assistant = .{ .app = "claude-code", .alias = "local-1" }, .cwd = "/a" },
+        .{ .name = "Wildtype", .assistant = .{ .app = "claude-code", .alias = "wildtype" }, .cwd = "/b" },
+        .{ .name = "mcpterm-1552159-183", .assistant = .{ .app = "claude-code", .alias = "m2-pippin" }, .cwd = "/c", .exited = true },
+        .{ .name = "caf\u{e9}", .assistant = .{ .app = "claude-code" }, .cwd = "/d", .app = true },
+    });
+    try t.expectEqualStrings(
+        "Local (local-1)                 shell 0x0  0 client(s)  active       /a  \n" ++
+            "Wildtype                        shell 0x0  0 client(s)  active       /b  \n" ++
+            "mcpterm-1552159-183 (m2-pippin) shell 0x0  0 client(s)  active      [exited]  /c  \n" ++
+            "caf\u{e9}                            app   0x0  0 client(s)  active       /d  \n",
+        out.written(),
+    );
 }
 
 /// Human-readable activity for the `idle_ms` a session reports. Recent output
@@ -433,28 +500,13 @@ pub fn run(allocator: std.mem.Allocator, args_in: []const []const u8) u8 {
         return 0;
     }
     if (std.mem.eql(u8, cmd, "list")) {
-        if (hasFlag(args[1..], "--all")) return @import("machines_cli.zig").run(allocator, hasFlag(args[1..], "--json"));
+        if (hasFlag(args[1..], "--all")) return machines_cli.run(allocator, hasFlag(args[1..], "--json"));
         var sessions = fetchSessions(allocator, host) orelse return 1;
         defer sessions.deinit();
-        for (sessions.value.sessions) |s| {
-            var idle_buf: [32]u8 = undefined;
-            _ = c.printf(
-                "%-24.*s %-5s %ux%u  %u client(s)  %-11s%s  %.*s  %.*s\n",
-                @as(c_int, @intCast(s.name.len)),
-                s.name.ptr,
-                @as([*:0]const u8, if (s.app) "app" else "shell"),
-                @as(c_uint, s.cols),
-                @as(c_uint, s.rows),
-                @as(c_uint, s.viewerCount()),
-                fmtIdle(&idle_buf, s.idle_ms).ptr,
-                @as([*:0]const u8, if (s.exited) " [exited]" else if (s.audio) " [audio]" else ""),
-                @as(c_int, @intCast(s.cwd.len)),
-                s.cwd.ptr,
-                @as(c_int, @intCast(s.title.len)),
-                s.title.ptr,
-            );
-        }
-        return 0;
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        writeSessions(&out.writer, sessions.value.sessions) catch return 1;
+        return if (fdio.writeAll(1, out.written())) 0 else 1;
     }
     if (std.mem.eql(u8, cmd, "attach") and args.len >= 2) {
         const opts = AttachArgs.parse(args[1..]);
