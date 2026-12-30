@@ -67,8 +67,10 @@ pub const Shell = enum {
         return if (std.mem.eql(u8, name, "csh") or std.mem.eql(u8, name, "tcsh")) .csh else .posix;
     }
 
-    /// The command that gives the variable `name` the bytes `value`.
+    /// The command that gives the variable `name` the bytes `value`; nothing of it is left in `out` on an error.
     pub fn appendSet(self: Shell, out: *std.ArrayList(u8), allocator: std.mem.Allocator, name: []const u8, value: []const u8) !void {
+        const before = out.items.len;
+        errdefer out.shrinkRetainingCapacity(before);
         try out.appendSlice(allocator, switch (self) {
             .posix => "",
             .fish => "set -gx ",
@@ -314,7 +316,10 @@ test "a variable is set in the words of each shell" {
         if (want) |line| {
             try shell.appendSet(&out, a, "V", case.value);
             try t.expectEqualStrings(line, out.items);
-        } else try t.expectError(error.NoShellForm, shell.appendSet(&out, a, "V", case.value));
+        } else {
+            try t.expectError(error.NoShellForm, shell.appendSet(&out, a, "V", case.value));
+            try t.expectEqualStrings("", out.items);
+        }
     };
 }
 
