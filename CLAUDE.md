@@ -288,5 +288,5 @@ refactor · `✅` tests · `📝` docs/SESSION. `docs/SESSION.md` is a running l
   without root.
 - Each mode is its own application identity: `StartupWMClass` in a desktop entry MUST stay equal
   to its app id. SVG icons are staged by glob, never by a list.
-- A fresh clone sets up the `pkgver` clean filter, or `dist/PKGBUILD` shows as changed after
-  every build.
+- `dist/PKGBUILD` has no `pkgver()` function: makepkg would write its answer into the file, which
+  git then shows as changed after every build.

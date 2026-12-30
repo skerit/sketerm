@@ -6,24 +6,31 @@
 #     cd dist && ./install.sh              # or: makepkg -sif
 #     cd dist && ./install.sh --no-install # or: makepkg -sf
 #
-# The -f matters: pkgver() below derives the version from HEAD, so
-# rebuilding the same commit produces a package file that already
-# exists, and makepkg then refuses with "A package has already been
-# built" and exits WITHOUT installing -- leaving the previously
-# installed binary in place. Uncommitted source changes do not move
-# pkgver either, so -f is the normal case, not the exception.
-#
-# makepkg rewrites the pkgver= line below on every run; the resulting
-# dirty PKGBUILD in git status is expected, not a local edit.
+# The -f matters: the version is derived from HEAD, so rebuilding the
+# same commit produces a package file that already exists, and makepkg
+# then refuses with "A package has already been built" and exits WITHOUT
+# installing -- leaving the previously installed binary in place.
+# Uncommitted source changes do not move the version either, so -f is the
+# normal case, not the exception.
 #
 # No check(): installing is not the time to run the suite. Run it
 # yourself with `zig build test` from the checkout.
 #
 # A future AUR-submitted PKGBUILD will use a public git+ source instead.
 
+source "$startdir/stage.sh"
+
+# $startdir is dist/; the actual repo root is one level up.
+_srcroot() { echo "$startdir/.."; }
+
 pkgname=sketerm-git
 _pkgname=sketerm
-pkgver=0.0.0
+# Worked out here and NOT in a pkgver() function: makepkg writes what that
+# returns into this file, and git then shows it as changed after every build.
+# makepkg reads this file a second time for package(). The exported value is
+# for that: a commit made during the build must not rename the package.
+export _SKETERM_PKGVER=${_SKETERM_PKGVER:-$(sketerm_pkgver "$(_srcroot)")}
+pkgver=$_SKETERM_PKGVER
 pkgrel=1
 pkgdesc='Native GTK4 terminal emulator written in Zig'
 arch=('x86_64')
@@ -93,15 +100,6 @@ provides=("$_pkgname")
 conflicts=("$_pkgname")
 source=()
 sha256sums=()
-
-source "$startdir/stage.sh"
-
-# $startdir is dist/; the actual repo root is one level up.
-_srcroot() { echo "$startdir/.."; }
-
-pkgver() {
-    sketerm_pkgver "$(_srcroot)"
-}
 
 build() {
     # The browser helper is built against the DISTRO cef (see depends), so

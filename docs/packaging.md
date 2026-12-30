@@ -12,33 +12,31 @@ without installing the resulting package. Because `-s` remains enabled, `--no-in
 ask pacman to install missing build/runtime dependencies. There is no `check()`: installing is
 not the time to run the suite.
 
-**Plain `makepkg -si` is a trap**: `pkgver()` derives from HEAD and uncommitted changes do not
+**Plain `makepkg -si` is a trap**: the version derives from HEAD and uncommitted changes do not
 move it, so rebuilding the same commit hits "A package has already been built", exits 13, and
 installs NOTHING while leaving the old binary in place.
 
-## The `pkgver=` line and its filter
+## `PKGBUILD` has no `pkgver()` function
 
-makepkg rewrites the `pkgver=` line on every build; a **clean filter keeps that out of git** so
-it no longer shows as a permanent local edit (which made `git pull` complain). `.gitattributes`
-marks `dist/PKGBUILD filter=pkgver`, and the driver lives in local git config: **a fresh clone
-must set it up or the dirt comes back**:
+makepkg writes what a `pkgver()` returns into the PKGBUILD itself, on every build, and git then
+showed the file as changed. A clean filter in `.gitattributes` hid that from `git diff` only:
+`git status` and `git pull` go by the file's size and still complained. So `pkgver=` is worked
+out where the file is read (`sketerm_pkgver`), and makepkg has nothing to write.
 
-```bash
-git config filter.pkgver.clean  "sed -E 's/^pkgver=.*/pkgver=0.0.0/'"
-git config filter.pkgver.smudge cat
-```
+makepkg reads the file a second time, under fakeroot, for `package()`. The exported
+`_SKETERM_PKGVER` hands the first answer to that second time, so that a commit made during the
+build does not rename the package.
 
-The stored `pkgver=0.0.0` is a deliberate placeholder: `pkgver()` derives the real version from
-`build.zig.zon` at build time, so the committed value is never read for anything. The filter
-masks ONLY that one assignment line: every other edit to PKGBUILD still diffs normally, and a
-clone without the driver configured degrades gracefully (git no-ops on an undefined filter).
+A clone from before this change still has the old line in its copy, and `git pull` may refuse
+once: `git checkout dist/PKGBUILD` first. `git config --remove-section filter.pkgver` removes
+what is left of the filter there.
 
 ## The version has one source
 
 **It is `.version` in `build.zig.zon`.** `build.zig` imports the zon and hands the string to
 every target as `build_options.version`; `src/version.zig` re-exports it (with the `:0` sentinel
 re-attached, since callers pass it to `fprintf`) for the GUI, the daemon and the MCP server,
-which is how `sketerm doctor` detects binary skew. `pkgver()` greps the same line and appends
+which is how `sketerm doctor` detects binary skew. `sketerm_pkgver` greps the same line and appends
 `.r<commit-count>.g<sha>`. Bump that one line and everything moves together; never hardcode a
 version anywhere else.
 

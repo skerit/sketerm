@@ -6,12 +6,12 @@
 # installed with dpkg -i, so the install is tracked and removable.
 # Everything else falls back to a plain install into a prefix.
 #
-# The Arch path passes -f deliberately: pkgver() derives the version
-# from HEAD, so rebuilding the same commit produces a package file that
-# already exists, and makepkg then refuses with "A package has already
-# been built" and exits WITHOUT installing -- leaving the previously
-# installed binary in place. Uncommitted source changes do not move
-# pkgver either, so -f is the normal case, not the exception.
+# The Arch path passes -f deliberately: the version is derived from HEAD,
+# so rebuilding the same commit produces a package file that already
+# exists, and makepkg then refuses with "A package has already been
+# built" and exits WITHOUT installing -- leaving the previously installed
+# binary in place. Uncommitted source changes do not move the version
+# either, so -f is the normal case, not the exception.
 #
 # Usage:
 #   ./install.sh                 build + install everything available
@@ -156,7 +156,7 @@ check_zig() {
 
 # ---------------------------------------------------------------- version
 #
-# Shared with PKGBUILD's pkgver() so the semver has one derivation as well as
+# Shared with PKGBUILD's pkgver so the semver has one derivation as well as
 # one source of truth (.version in build.zig.zon).
 
 pkg_version() { sketerm_pkgver "$root"; }

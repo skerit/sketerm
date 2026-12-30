@@ -1225,14 +1225,25 @@ shared_ver=$(sketerm_pkgver "$fixture")
 [[ "$(basename "$(<"$INSTALL_TEST_DEB_LOG")")" == *"_${shared_ver}-1_amd64.deb" ]] \
     || fail "dpkg backend version diverged from sketerm_pkgver"
 
-# ...and so must PKGBUILD's pkgver().
+# ...and so must PKGBUILD's pkgver, without a pkgver() function: makepkg writes
+# what that returns into the PKGBUILD, which git then shows as changed.
 arch_ver=$(
+    unset _SKETERM_PKGVER
     startdir="$fixture/dist"
     source "$here/PKGBUILD"
-    pkgver
+    ! declare -F pkgver >/dev/null || printf 'pkgver() is back: '
+    printf '%s' "$pkgver"
 )
 [ "$arch_ver" = "$shared_ver" ] \
-    || fail "PKGBUILD pkgver() diverged from sketerm_pkgver ($arch_ver vs $shared_ver)"
+    || fail "PKGBUILD pkgver diverged from sketerm_pkgver ($arch_ver vs $shared_ver)"
+# makepkg reads the file again for package(): the version of the first time stays.
+kept_ver=$(
+    export _SKETERM_PKGVER=1.2.3
+    startdir="$fixture/dist"
+    source "$here/PKGBUILD"
+    printf '%s' "$pkgver"
+)
+[ "$kept_ver" = 1.2.3 ] || fail "PKGBUILD changed its version during a build ($kept_ver)"
 
 # PKGBUILD build() must be nothing but the shared recipe with the distro
 # CEF paths: same zig invocations, same order.

@@ -2,7 +2,7 @@ const std = @import("std");
 
 /// Single source of truth for the semver: `build.zig.zon`'s `.version`,
 /// handed to every target as `build_options.version` and re-exported by
-/// `src/version.zig`. `dist/PKGBUILD`'s `pkgver()` greps the same line.
+/// `src/version.zig`. `dist/stage.sh`'s `sketerm_pkgver` greps the same line.
 const semver = @import("build.zig.zon").version;
 
 /// Spelled `Optimize.ReleaseFast` etc., never `.ReleaseFast`: Zig 0.17 renamed
