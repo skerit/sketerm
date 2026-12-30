@@ -64,7 +64,12 @@ pub const HostBadge = struct {
             c.gtk_label_set_text(self.name, name_z.ptr);
         const same = std.mem.eql(u8, whole, to);
         const tip = std.fmt.bufPrintSentinel(&buf, "{s}{s}{s}", .{ whole, if (same) "" else "\n", if (same) "" else to }, 0) catch return;
+        const before = c.gtk_widget_get_tooltip_text(self.label);
+        if (before != null and std.mem.orderZ(u8, before, tip.ptr) == .eq) return;
+        // It is off while the popover is open, and a new text turns it on.
+        const off = before != null and c.gtk_widget_get_has_tooltip(self.label) == 0;
         c.gtk_widget_set_tooltip_text(self.label, tip.ptr);
+        if (off) c.gtk_widget_set_has_tooltip(self.label, 0);
     }
 
     pub fn wholeName(self: *const HostBadge) []const u8 {
