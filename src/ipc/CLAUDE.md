@@ -12,7 +12,9 @@ chord→bytes encoder for send-keys). Socket discovery in `resolveSocket` must s
 + `mux/ttyrender.zig` Screen→ANSI diff renderer, both GTK-free and in both test roots;
 `smoke_tty.zig` runs the real loop over a socketpair in smoke-mux). `Placement.inTerminal` is
 the one rule: `--new-tab` = GUI, `--alternate` = here, else here iff no `SKETERM_PANE_ID` and a
-real tty. The prefix chord is `Ctrl-\`; detaching never kills a session. **A daemon-spawned
+real tty. The prefix key is `Ctrl-\` or `Ctrl-F12`, read in every encoding that
+the renderer switches the host to for the session (`mux_tty.Key`: kitty, modifyOtherKeys);
+detaching never kills a session. **A daemon-spawned
 shell must NOT inherit the daemon's own pane identity** (`pty.zig` unsets
 SKETERM_PANE_ID/SESSION/SOCKET when not exported): before that fix, `sketerm mux attach` typed
 into an MCP headless term took over the pane the MCP server had been launched from. When testing

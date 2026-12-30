@@ -106,6 +106,15 @@ const Host = struct {
         return false;
     }
 
+    fn waitRaw(self: *Host, needle: []const u8, timeout_ms: i64) bool {
+        const deadline = clock.nowMs() + timeout_ms;
+        while (clock.nowMs() < deadline) {
+            _ = self.pump(100);
+            if (std.mem.indexOf(u8, self.raw.items, needle) != null) return true;
+        }
+        return false;
+    }
+
     fn send(self: *Host, bytes: []const u8) void {
         var off: usize = 0;
         while (off < bytes.len) {
@@ -218,10 +227,15 @@ pub fn run(allocator: std.mem.Allocator, sock_path: []const u8) void {
     if (job.outcome != .failed) fail("prefix+backslash must not detach");
 
     // ── detach: session survives, host handed back ──
-    host.send("\x1c\x1c");
+    // The session asks for the kitty protocol, as Claude Code does. The
+    // viewer passes that on, so the host sends the prefix encoded too.
+    host.send("printf '\\033[>1u'\r");
+    if (!host.waitRaw("\x1b[=1;1u", 10_000)) fail("the kitty flags never reached the host");
+    host.send("\x1b[92;5u\x1b[92;5u");
     v.thread.join();
     job.conn.deinit();
     if (job.outcome != .detached) fail("double prefix did not detach");
+    if (!host.waitRaw("\x1b[=0;1u", 5_000)) fail("the host kept the session's kitty flags");
     _ = host.pump(100);
     if (std.mem.indexOf(u8, host.raw.items, "\x1b[?1049l") == null) fail("viewer never left the alternate screen");
     if (!sessionListed(allocator, sock_path)) fail("session died on detach");

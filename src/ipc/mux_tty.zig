@@ -5,8 +5,8 @@
 //! plain VT, another terminal emulator, an ssh client). This is the
 //! fallback: raw tty, a local `Screen` mirror fed from the daemon's
 //! snapshot + event stream, and `mux/ttyrender.zig` diffing it onto
-//! the host. Keys go to the session unchanged except for the one
-//! prefix chord (`Ctrl-\`), which is how a person leaves WITHOUT
+//! the host. Keys go to the session unchanged except for the prefix key
+//! (`Ctrl-\` or `Ctrl-F12`), which is how a person leaves WITHOUT
 //! ending the session: detaching never kills anything, only the
 //! shell exiting does.
 //!
@@ -25,12 +25,16 @@ const Screen = @import("../grid/screen.zig").Screen;
 const Event = @import("../parser/event.zig").Event;
 
 /// `Ctrl-\`: SIGQUIT's key on a cooked tty, which nothing interactive
-/// wants, and easy to hit twice.
+/// wants, and easy to hit twice. This is its plain form; `Key` knows the
+/// others, and `Ctrl-F12`, which is the same key for a layout that has
+/// `\` behind AltGr: a host in the kitty protocol can report `Ctrl-<` for
+/// it there, and nothing tells the two apart.
 pub const PREFIX: u8 = 0x1c;
 
 pub const HINT =
-    "sketerm mux: detach with Ctrl-\\ Ctrl-\\ (or Ctrl-\\ d) -- the session keeps running.\n" ++
-    "             Ctrl-\\ [ scrolls back (q returns); Ctrl-\\ \\ sends a literal Ctrl-\\.\n";
+    "sketerm mux: detach with Ctrl-\\ Ctrl-\\ or Ctrl-F12 Ctrl-F12 -- the session keeps running.\n" ++
+    "             Either key once, then: d detaches, [ or PgUp scrolls back (q returns),\n" ++
+    "             \\ sends the key itself.\n";
 
 pub const Outcome = enum {
     /// The person detached (or the terminal went away); the session lives on.
@@ -69,10 +73,98 @@ pub const Command = union(enum) {
     scroll_bottom,
 };
 
+/// One key at the start of raw input. The renderer mirrors the session's
+/// kitty flags and modifyOtherKeys onto the host, so the keys meant for
+/// this viewer arrive in those encodings too, not as plain bytes only.
+const Key = struct {
+    len: usize = 1,
+    /// The plain byte the key stands for, 0 when it has none.
+    char: u8 = 0,
+    /// For a cursor or page key (`CSI num ~`, `CSI final`), else 0.
+    nav: u8 = 0,
+    num: u32 = 0,
+    prefix: bool = false,
+    event: enum { press, repeat, release } = .press,
+    /// Shift, Ctrl and their like, reported as keys of their own.
+    modifier: bool = false,
+
+    const MAX = 32;
+    const SHIFT = 1;
+    const CTRL = 4;
+    /// Super, hyper and meta: a chord with one is another chord.
+    const OTHERS = 8 | 16 | 32;
+    const LOCKS = 64 | 128;
+    const F12 = 24;
+
+    /// Neither presses anything, so neither answers a pending prefix.
+    fn idle(self: Key) bool {
+        return self.event == .release or self.modifier;
+    }
+
+    fn read(bytes: []const u8) Key {
+        if (bytes[0] == PREFIX) return .{ .prefix = true };
+        if (bytes[0] != 0x1b or bytes.len < 3 or bytes[1] != '[') return .{ .char = bytes[0] };
+        // Up to three parameters of up to three `:` parts each.
+        var p: [3][3]u32 = @splat(@splat(0));
+        var param: usize = 0;
+        var part: usize = 0;
+        const end = for (bytes[2..@min(bytes.len, MAX)], 2..) |b, i| switch (b) {
+            '0'...'9' => if (param < 3 and part < 3) {
+                p[param][part] = p[param][part] *| 10 +| (b - '0');
+            },
+            ':' => part += 1,
+            ';' => {
+                param += 1;
+                part = 0;
+            },
+            0x40...0x7e => break i,
+            else => return .{ .char = 0x1b },
+        } else return .{ .char = 0x1b };
+
+        var key: Key = .{ .len = end + 1 };
+        const mods = (p[1][0] -| 1) & ~@as(u32, LOCKS);
+        key.event = switch (p[1][1]) {
+            2 => .repeat,
+            3 => .release,
+            else => .press,
+        };
+        const final = bytes[end];
+        // kitty and xterm's formatOtherKeys: `CSI code ; mods u`.
+        // modifyOtherKeys: `CSI 27 ; mods ; code ~`.
+        const other_keys = final == '~' and p[0][0] == 27;
+        if (final != 'u' and !other_keys) {
+            key.nav = final;
+            key.num = p[0][0];
+            key.prefix = final == '~' and key.num == F12 and mods == CTRL;
+            return key;
+        }
+        const code = if (other_keys) p[2][0] else p[0][0];
+        const text = if (other_keys) 0 else p[2][0];
+        key.prefix = code == '\\' and mods & CTRL != 0 and mods & OTHERS == 0;
+        key.modifier = (code >= 57358 and code <= 57360) or (code >= 57441 and code <= 57454);
+        const char = if (text != 0)
+            text
+        else if (mods & ~@as(u32, SHIFT) != 0)
+            0
+        else if (mods & SHIFT != 0 and p[0][1] != 0)
+            p[0][1]
+        else if (mods & SHIFT != 0 and code >= 'a' and code <= 'z')
+            code - 32
+        else
+            code;
+        if (char < 0x80) key.char = @intCast(char);
+        return key;
+    }
+};
+
 /// The prefix-chord state machine over raw input bytes. Pass-through
 /// bytes land in `pass`; recognised chords come back as commands.
 pub const Filter = struct {
     prefix: bool = false,
+    /// The pending prefix as the host sent it, for the chord that gives
+    /// it to the session: that asked for this encoding.
+    prefix_bytes: [Key.MAX]u8 = undefined,
+    prefix_len: usize = 0,
     scrolling: bool = false,
     /// Inside a bracketed paste (the host sends the markers only when
     /// the session asked for mode 2004): every byte is data, a 0x1c in
@@ -95,7 +187,7 @@ pub const Filter = struct {
         self.n = 0;
         var i: usize = 0;
         while (i < bytes.len) {
-            const b = bytes[i];
+            const rest = bytes[i..];
             if (self.in_paste) {
                 if (std.mem.indexOfPos(u8, bytes, i, PASTE_END)) |k| {
                     try pass.appendSlice(allocator, bytes[i .. k + PASTE_END.len]);
@@ -107,55 +199,74 @@ pub const Filter = struct {
                 }
                 continue;
             }
+            const key = Key.read(rest);
+            if (key.prefix) {
+                i += key.len;
+                // The session saw no press, so it gets no release either.
+                if (key.event != .press) continue;
+                if (self.prefix) {
+                    self.push(.detach);
+                } else {
+                    @memcpy(self.prefix_bytes[0..key.len], rest[0..key.len]);
+                    self.prefix_len = key.len;
+                }
+                self.prefix = !self.prefix;
+                continue;
+            }
+            if (key.idle() and (self.prefix or self.scrolling)) {
+                if (!self.scrolling) try pass.appendSlice(allocator, rest[0..key.len]);
+                i += key.len;
+                continue;
+            }
             if (self.prefix) {
                 self.prefix = false;
-                switch (b) {
-                    PREFIX, 'd', 'D' => self.push(.detach),
-                    '\\' => if (!self.scrolling) try pass.append(allocator, PREFIX),
-                    '[' => if (!self.scrolling) {
-                        self.scrolling = true;
-                        self.push(.scroll_enter);
+                const chord = switch (key.char) {
+                    'd', 'D' => blk: {
+                        self.push(.detach);
+                        break :blk true;
                     },
-                    else => {
-                        // Not a chord: the prefix was a stray press. Give
-                        // the key back to the session (page keys after the
-                        // prefix open scrollback instead).
-                        if (std.mem.startsWith(u8, bytes[i..], "\x1b[5~")) {
-                            if (!self.scrolling) {
-                                self.scrolling = true;
-                                self.push(.scroll_enter);
-                            }
-                            self.push(.{ .scroll_pages = 1 });
-                            i += 4;
-                            continue;
-                        }
-                        if (!self.scrolling) try pass.append(allocator, b);
+                    '\\' => blk: {
+                        if (!self.scrolling) try pass.appendSlice(allocator, self.prefix_bytes[0..self.prefix_len]);
+                        break :blk true;
                     },
+                    '[' => blk: {
+                        self.enterScroll();
+                        break :blk true;
+                    },
+                    else => false,
+                };
+                if (chord) {
+                    i += key.len;
+                    continue;
                 }
-                i += 1;
-                continue;
-            }
-            if (b == PREFIX) {
-                self.prefix = true;
-                i += 1;
-                continue;
+                // PageUp opens scrollback and scrolls. Any other key means
+                // the prefix was a stray press: it is handled as ever.
+                if (key.nav == '~' and key.num == 5) self.enterScroll();
             }
             if (self.scrolling) {
-                i += self.scrollKey(bytes[i..]);
+                i += self.scrollKey(rest, key);
                 continue;
             }
-            const next_prefix = std.mem.indexOfScalarPos(u8, bytes, i, PREFIX) orelse bytes.len;
-            const next_paste = std.mem.indexOfPos(u8, bytes, i, PASTE_START) orelse bytes.len;
-            if (next_paste < next_prefix) {
-                try pass.appendSlice(allocator, bytes[i .. next_paste + PASTE_START.len]);
-                i = next_paste + PASTE_START.len;
-                self.in_paste = true;
-                continue;
+            // Pass everything up to the next prefix or paste.
+            var end = i;
+            while (end < bytes.len) : (end += 1) {
+                if (std.mem.startsWith(u8, bytes[end..], PASTE_START)) {
+                    end += PASTE_START.len;
+                    self.in_paste = true;
+                    break;
+                }
+                if (Key.read(bytes[end..]).prefix) break;
             }
-            try pass.appendSlice(allocator, bytes[i..next_prefix]);
-            i = next_prefix;
+            try pass.appendSlice(allocator, bytes[i..end]);
+            i = end;
         }
         return self.cmds[0..self.n];
+    }
+
+    fn enterScroll(self: *Filter) void {
+        if (self.scrolling) return;
+        self.scrolling = true;
+        self.push(.scroll_enter);
     }
 
     const ScrollKey = struct { seq: []const u8, cmd: Command };
@@ -186,7 +297,7 @@ pub const Filter = struct {
     };
 
     /// Consume one key in scroll mode; returns the bytes eaten.
-    fn scrollKey(self: *Filter, rest: []const u8) usize {
+    fn scrollKey(self: *Filter, rest: []const u8, key: Key) usize {
         // SGR mouse wheel from a host that reports the mouse (the
         // session asked for it): 64 = up, 65 = down.
         if (std.mem.startsWith(u8, rest, "\x1b[<")) {
@@ -194,6 +305,25 @@ pub const Filter = struct {
             if (std.mem.startsWith(u8, rest[3..], "64;")) self.push(.{ .scroll_lines = 3 });
             if (std.mem.startsWith(u8, rest[3..], "65;")) self.push(.{ .scroll_lines = -3 });
             return end + 1;
+        }
+        // An encoded key is looked up in its plain form and eaten whole:
+        // the letters inside one are no keys.
+        if (key.len > 1) {
+            var buf: [16]u8 = undefined;
+            const plain = if (key.nav == 0)
+                buf[0..1]
+            else if (key.nav == '~')
+                std.fmt.bufPrint(&buf, "\x1b[{d}~", .{key.num}) catch return key.len
+            else
+                std.fmt.bufPrint(&buf, "\x1b[{c}", .{key.nav}) catch return key.len;
+            if (key.nav == 0) buf[0] = key.char;
+            for (scroll_keys) |k| {
+                if (std.mem.eql(u8, plain, k.seq)) {
+                    self.apply(k.cmd);
+                    break;
+                }
+            }
+            return key.len;
         }
         for (scroll_keys) |k| {
             if (k.seq.len == 1 and k.seq[0] == 0x1b) continue;
@@ -721,4 +851,88 @@ test "Filter: a paste split across reads stays a paste until its end marker" {
     try testing.expectEqual(@as(usize, 1), cmds.len);
     try testing.expect(cmds[0] == .detach);
     try testing.expectEqualStrings("\x1b[200~one\x1c\x1ctwo\x1b[201~", pass.items);
+}
+
+test "Filter: every encoding of the prefix detaches, twice or with d" {
+    const Case = struct { on: []const u8, d: []const u8 = "d" };
+    for ([_]Case{
+        .{ .on = "\x1b[92;5u" }, // kitty, disambiguate
+        .{ .on = "\x1b[92;133u" }, // the same with Num Lock on
+        .{ .on = "\x1b[92:124;5:1u", .d = "\x1b[100;1:1;100u" }, // kitty, all flags
+        .{ .on = "\x1b[27;5;92~" }, // modifyOtherKeys
+        .{ .on = "\x1b[24;5~" }, // Ctrl-F12
+    }) |case| {
+        inline for (.{ true, false }) |twice| {
+            var f: Filter = .{};
+            var pass: std.ArrayList(u8) = .empty;
+            defer pass.deinit(testing.allocator);
+            var cmds = try feedFilter(&f, "ab", &pass);
+            cmds = try feedFilter(&f, case.on, &pass);
+            try testing.expectEqual(@as(usize, 0), cmds.len);
+            cmds = try feedFilter(&f, if (twice) case.on else case.d, &pass);
+            try testing.expectEqual(@as(usize, 1), cmds.len);
+            try testing.expect(cmds[0] == .detach);
+            try testing.expectEqualStrings("ab", pass.items);
+        }
+    }
+}
+
+test "Filter: releases, repeats and bare modifiers do not answer the prefix" {
+    var f: Filter = .{};
+    var pass: std.ArrayList(u8) = .empty;
+    defer pass.deinit(testing.allocator);
+    // Ctrl down, `\` down, held, up, Ctrl up: one press of the prefix.
+    var cmds = try feedFilter(&f, "\x1b[57442;5u\x1b[92;5u\x1b[92;5:2u\x1b[92;5:3u\x1b[57442;1:3u", &pass);
+    try testing.expectEqual(@as(usize, 0), cmds.len);
+    try testing.expect(f.prefix);
+    // The session learns that Ctrl went down and came up, no more.
+    try testing.expectEqualStrings("\x1b[57442;5u\x1b[57442;1:3u", pass.items);
+    cmds = try feedFilter(&f, "\x1b[92;5u", &pass);
+    try testing.expectEqual(@as(usize, 1), cmds.len);
+    try testing.expect(cmds[0] == .detach);
+}
+
+test "Filter: other encoded keys reach the session, and the literal keeps its encoding" {
+    var f: Filter = .{};
+    var pass: std.ArrayList(u8) = .empty;
+    defer pass.deinit(testing.allocator);
+    // Ctrl-<, a plain `\`, Super-Ctrl-\, F12, Shift-F12, Ctrl-Up.
+    const keys = "\x1b[60;5u\x1b[92u\x1b[92;13u\x1b[24~\x1b[24;2~\x1b[1;5A";
+    var cmds = try feedFilter(&f, keys, &pass);
+    try testing.expectEqual(@as(usize, 0), cmds.len);
+    try testing.expectEqualStrings(keys, pass.items);
+
+    pass.clearRetainingCapacity();
+    cmds = try feedFilter(&f, "\x1b[92;5u\\", &pass);
+    try testing.expectEqual(@as(usize, 0), cmds.len);
+    try testing.expectEqualStrings("\x1b[92;5u", pass.items);
+}
+
+test "Filter: scroll mode reads encoded keys and eats the rest whole" {
+    var f: Filter = .{};
+    var pass: std.ArrayList(u8) = .empty;
+    defer pass.deinit(testing.allocator);
+    var cmds = try feedFilter(&f, "\x1b[24;5~\x1b[5~", &pass);
+    try testing.expectEqual(@as(usize, 2), cmds.len);
+    try testing.expect(cmds[0] == .scroll_enter);
+    try testing.expectEqual(@as(i32, 1), cmds[1].scroll_pages);
+    // A held arrow scrolls, its release and an unknown `CSI u` do nothing.
+    cmds = try feedFilter(&f, "\x1b[1;1:2A\x1b[1;1:3A\x1b[120;5u", &pass);
+    try testing.expectEqual(@as(usize, 1), cmds.len);
+    try testing.expectEqual(@as(i32, 1), cmds[0].scroll_lines);
+    // Escape, as the kitty protocol sends it.
+    cmds = try feedFilter(&f, "\x1b[27u", &pass);
+    try testing.expectEqual(@as(usize, 1), cmds.len);
+    try testing.expect(cmds[0] == .scroll_leave);
+    try testing.expect(!f.scrolling);
+    try testing.expectEqualStrings("", pass.items);
+}
+
+test "Filter: a paste right after a stray prefix is still a paste" {
+    var f: Filter = .{};
+    var pass: std.ArrayList(u8) = .empty;
+    defer pass.deinit(testing.allocator);
+    const cmds = try feedFilter(&f, "\x1c\x1b[200~a\x1c\x1cb\x1b[201~", &pass);
+    try testing.expectEqual(@as(usize, 0), cmds.len);
+    try testing.expectEqualStrings("\x1b[200~a\x1c\x1cb\x1b[201~", pass.items);
 }

@@ -47,7 +47,9 @@ const MUX_HELP =
     \\session is shown right here, tmux-style. In that mode
     \\  Ctrl-\ Ctrl-\  (or Ctrl-\ d)  detach -- the session keeps running
     \\  Ctrl-\ [       scroll back (PgUp/PgDn/j/k/g/G; q returns)
-    \\  Ctrl-\ \       send a literal Ctrl-\
+    \\  Ctrl-\ \       send the key itself
+    \\  Ctrl-F12 does all that Ctrl-\ does, for keyboards that have \
+    \\  behind AltGr: press it twice to detach.
     \\Only the shell exiting ends a session; detaching never does.
     \\  --alternate    show it here even inside a sketerm pane
     \\  --new-tab      open a GUI tab even from another terminal
@@ -1631,7 +1633,7 @@ fn drawTui(sessions: []const SessionInfo, selected: usize, drawn_lines: *usize, 
     _ = c.printf("\x1b[1msketerm sessions\x1b[0m  (Enter attach · n new · r rename · x kill · q quit)\r\n");
     var lines: usize = 1;
     if (here) {
-        _ = c.printf("\x1b[2mshown in this terminal; Ctrl-\\ Ctrl-\\ detaches and returns here\x1b[0m\r\n");
+        _ = c.printf("\x1b[2mshown in this terminal; Ctrl-\\ or Ctrl-F12, twice, detaches and returns here\x1b[0m\r\n");
         lines += 1;
     }
     for (sessions, 0..) |s, i| {
