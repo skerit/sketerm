@@ -18,6 +18,7 @@ const vcodec = @import("../../wlhost/vcodec.zig");
 const surfenc = @import("../../wlhost/surfenc.zig");
 const clock = @import("../../util/clock.zig");
 const host_mod = @import("../cefhost.zig");
+const focus = @import("focus.zig");
 const Host = host_mod.Host;
 const View = host_mod.View;
 const releaseArg = host_mod.releaseArg;
@@ -191,7 +192,7 @@ fn focusStream(self: *Host, s: *srv.Stream, on: bool) void {
     const prev = self.dispatch_conn;
     self.dispatch_conn = s.owner;
     defer self.dispatch_conn = prev;
-    self.focus(.{ .view = s.view, .focused = @intFromBool(on) });
+    focus.say(self, .{ .view = s.view, .focused = @intFromBool(on) }, .stream);
 }
 
 /// Input only a focused window receives (a press, a key, text) refocuses
@@ -221,6 +222,7 @@ fn streamReap(self: *Host) void {
         }
         _ = self.streams.swapRemove(i);
         releaseHeld(self, s);
+        if (self.findAny(s.view)) |v| focus.ended(v, .stream);
         // Routed by the view id's window, so it reaches the owner even
         // when the view itself is already gone.
         self.post(proto.EvStreamClosed{ .view = s.view, .reason = s.closed.? });

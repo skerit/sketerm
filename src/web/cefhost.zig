@@ -70,6 +70,7 @@ const emulation = @import("cefhost/emulation.zig");
 const devtools_session = @import("cefhost/devtools_session.zig");
 const host_perf = @import("cefhost/perf.zig");
 const host_repaint = @import("cefhost/repaint.zig");
+const host_focus = @import("cefhost/focus.zig");
 const host_find = @import("cefhost/find.zig");
 const host_icon = @import("cefhost/siteicon.zig");
 const SpinLock = @import("../util/spinlock.zig").SpinLock;
@@ -483,6 +484,7 @@ pub const View = struct {
     buf_unpainted: bool = false,
     gen: u32 = 0,
     hidden: bool = false,
+    focus: host_focus.State = .{},
     /// Client-set frame-rate cap (`view_max_fps`), 0 = uncapped.
     max_fps: u16 = 0,
     /// Last address CEF reported, owned; the `ev_nav_state` payload,
@@ -4239,10 +4241,7 @@ pub const Host = struct {
         if (frame.del) |del| del(frame);
     }
 
-    pub fn focus(self: *Host, req: proto.InputFocus) void {
-        const v = self.findWake(req.view) orelse return;
-        withHostArgs(v, setFocus, .{@as(c_int, if (req.focused != 0) 1 else 0)});
-    }
+    pub const focus = host_focus.request;
 
     pub const webextSet = host_webext.webextSet;
     pub const webextInstallPrepare = host_webext.webextInstallPrepare;
@@ -7966,6 +7965,7 @@ fn sendKey(host: *cef.cef_browser_host_t, ev: *const cef.cef_key_event_t) void {
     if (host.send_key_event) |f| f(host, ev);
 }
 
+/// For `cefhost/focus.zig` alone: it knows who may focus a view.
 pub fn setFocus(host: *cef.cef_browser_host_t, on: c_int) void {
     if (host.set_focus) |f| f(host, on);
 }
@@ -8495,6 +8495,7 @@ fn installHandlers() void {
     // asked for audio and leaves every other page playing normally.
     client.get_audio_handler = host_stream.getAudioHandler;
     client.on_process_message_received = onProcessMessage;
+    host_focus.install(&client);
 }
 
 /// Browser-process end of the semantic bridge.

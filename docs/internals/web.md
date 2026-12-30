@@ -2513,7 +2513,8 @@ half in `cefhost/stream.zig`.
 - **A streamed view behaves like a window someone is using.** AUTH
   focuses it (`Stream.focused`, set by the glue once the view is awake),
   a FOCUS 0 blurs it, and a press, a key down or TEXT on a blurred view
-  refocuses it first (`focusForInput`). KEY frames are typing: a key with
+  refocuses it first (`focusForInput`); which page has it after that is
+  "Focus outlives the page". KEY frames are typing: a key with
   no client keycode gets the US-keyboard XKB keycode of its keysym
   (`keymap.physKey` over the embedded US keymap), so `KeyboardEvent.code`
   is `KeyA`, never empty. On macOS it gets the Mac's key code instead, and
@@ -2584,6 +2585,71 @@ half in `cefhost/stream.zig`.
   live map, composing the `<select>` popup over a scratch copy only while
   one shows. smoke-mcp's `streamEncodedStage` decodes a real helper's
   stream and proves the raw fallback with `SKETERM_WEB_DISABLE_STREAM_ENCODED`.
+
+## Focus outlives the page (capability "focus-kept")
+
+`input_focus` and a stream's FOCUS speak of a VIEW: what a window last said
+there (`State.said`) decides about every page the view shows next. The
+engine keeps focus on the widget of ONE page, and every main-frame navigation
+brings a new widget, same site or not. Until 2026-12-30
+only the first page had it: typing worked on the next ones, but
+`document.hasFocus()` was false, no text cursor was painted and no element
+heard `focus`. A client that thinks its view is focused has no reason to say
+so again. Read in the sources and measured on CEF 151.3.16 and 158.0.7
+(`cefhost/focus.zig`):
+
+- **The cause is `CefRenderWidgetHostViewOSR::HasFocus`, a plain `false` up
+  to CEF 154.** Chromium asks the old view (`RenderFrameHostManager::
+  CommitPending`) whether to focus the new one. CEF 156 answers it, so there
+  a navigation keeps the focus by itself. `on_main_frame_changed` gives it to
+  the new page on every version; a page that has it hears nothing.
+- **An assistant's click or typing focuses the page it acts on, whoever has
+  the keyboard** (`focus.grant`), as a click into a window does: without it no
+  element hears `focus`. No window's word changes, so on a view its window
+  left the NEXT page is blurred again. The actions grant it themselves;
+  `web_key`, typed text and a `web_input` press send `input_focus` with
+  `InputFocus.FOR_INPUT` first, which an older helper takes for a plain 1.
+  While no window has said a word, the assistant's grant counts as one
+  (`State.acted`), or its typing would be lost on the page after a navigation.
+- **A page comes back from the back/forward cache with the focus it had when
+  it was left**, whatever was said since, so `on_frame_attached` takes it from
+  a view its window left. Chromium 151 brings such a page back half focused:
+  the focus is on, and no frame has it. Giving it again changes nothing
+  (`FocusController::SetFocused` returns early), which is why a lone FOCUS 1
+  did not help there; taking it first does, and reaches no script because no
+  frame has it. Chromium 152 keeps the frame, and there the page would hear a
+  blur, so that is done on 151 only. `reattached` does not tell such a page:
+  CEF sets it for a connection it had to retry as well, so the helper
+  remembers which main frames it has seen. With no word at all the page is
+  left as it is.
+- **`load_url` focuses the page by itself** (`FOCUS_SOURCE_NAVIGATION`). On
+  151 that was lost with the old page, since 156 it is handed on, so a
+  blurred stream had the focus back after the next address. `on_set_focus`
+  refuses what the engine asks while the last word is a blur, and never the
+  helper's own `set_focus`, which calls it before it returns. The focus source
+  tells nothing: CEF 158 hands on as SYSTEM, the same as ours. Without any
+  word the engine has its choice: an assistant's page nobody looks at has the
+  focus on CEF 158, and on 151 every page but the first has none until the
+  first click, key or text.
+- **What a page hears**: the first page and a page after it `focus` on
+  `window`, once or twice (Chromium's own double), or nothing when it has the
+  focus before its first script. A restored page heard a `blur` when it was
+  left (151 only) and hears `focus` after `pageshow`. Navigations that bring
+  no page (204, a download, a cancelled one) are silent.
+- **A word goes with the window that gave it.** The owner's is kept apart
+  from that of a guest, a stream's peer or an observer in control, and the
+  newest counts. A stream that ends, an observer that closes or gives up
+  control takes its own word along (`focus.ended`), never a newer one, and
+  the owner's is the last again. smoke-web's stage ob4c closes one.
+
+smoke-mcp's WEBSTREAM walks one stream, focused and then blurred, through a
+link, another site, back, forward, a reload, a 204, a download, a failed load
+and two crashes, and waits for the text cursor to blink. On CEF 151 it fails
+without either handler of the page change, on 158 without the refusal. Then an
+assistant clicks, focuses, sets a value, presses and types on a blurred
+stream, with a new page after each, and goes back and forward in a view nobody
+focused.
+smoke-web's stage 22e does the same for a view that was discarded.
 
 ## Recorded-motion replay (0xE8 block, capability "motion-replay")
 

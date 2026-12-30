@@ -9116,9 +9116,37 @@ fn runObserveStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) 
         fail("stage ob4b: the clipboard answer did not carry the watched page's selection");
     // The owner is not disturbed by the observer's clipboard traffic.
     if (a.clip_seq != 0) fail("stage ob4b: the observer's clipboard answer was delivered to the owner as well");
-    b.send(proto.ViewDestroy{ .view = 3 });
-    a.send(proto.ViewDestroy{ .view = 3 });
     pass("stage ob4b a controlling observer pastes into the watched page and reads its selection back");
+
+    // ── ob4c: the observer's window loses the keyboard: so does the page, and
+    // the one after it, until that window is gone and the owner's word counts ──
+    {
+        const says = struct {
+            fn wait(owner: *Client, other: *Client, want: []const u8) bool {
+                const d = nowMs() + 15_000;
+                while (nowMs() < d) {
+                    if (std.mem.indexOf(u8, owner.evalWaitView(3, "document.title+' '+document.hasFocus()", false, 15_000), want) != null) return true;
+                    driveBoth(owner, other, 50);
+                }
+                return false;
+            }
+        }.wait;
+        b.send(proto.InputFocus{ .view = 3, .focused = 0 });
+        if (!says(&a, &b, " false")) fail("stage ob4c: the page kept the focus its observer lost");
+        a.send(proto.Navigate{ .view = 3, .url = "data:text/html,<title>ob:left</title>" });
+        if (!says(&a, &b, "ob:left")) fail("stage ob4c: the page after a blur never loaded");
+        driveBoth(&a, &b, 300);
+        if (!says(&a, &b, "ob:left false")) fail("stage ob4c: the page after a blur has the focus");
+        const told = a.vw_seq;
+        b.send(proto.ViewDestroy{ .view = 3 });
+        const d = nowMs() + 10_000;
+        while (a.vw_seq == told and nowMs() < d) driveBoth(&a, &b, 20);
+        if (a.vw_seq == told) fail("stage ob4c: the owner was not told that its observer left");
+        a.send(proto.Navigate{ .view = 3, .url = "data:text/html,<title>ob:gone</title>" });
+        if (!says(&a, &b, "ob:gone true")) fail("stage ob4c: an observer that left still blurs the pages of the owner's focused window");
+    }
+    a.send(proto.ViewDestroy{ .view = 3 });
+    pass("stage ob4c an observer's lost keyboard blurs the next page, and no page after the observer left");
 
     // ── ob5: a new page of A is announced to B ────────────────────
     const present_before = b.obs_present_seq;
@@ -12690,9 +12718,26 @@ fn runContentStages(cl: *Client) void {
             fail("stage 22e: the revived view did not load the url it was discarded holding");
         if (!cl.waitCenterColor(.{ 0, 255, 0 }, 20_000))
             fail("stage 22e: the revived view never repainted the page");
+        // The client's word on the focus outlives the browser that heard it.
+        for ([_]u8{ 1, 0 }) |on| {
+            cl.send(proto.InputFocus{ .view = discard_view_id, .focused = on });
+            cl.send(proto.ViewHide{ .view = discard_view_id });
+            cl.send(proto.ViewDiscard{ .view = discard_view_id });
+            cl.resetTitle();
+            cl.send(proto.ViewShow{ .view = discard_view_id });
+            if (!cl.waitTitle("discard-me", 20_000)) fail("stage 22e: the view did not come back after a change of focus");
+            const want = if (on != 0) "has it" else "has none";
+            const ask = "document.hasFocus()?'has it':'has none'";
+            const deadline = nowMs() + 10_000;
+            while (on != 0 and nowMs() < deadline and std.mem.indexOf(u8, cl.evalWaitView(discard_view_id, ask, false, 10_000), want) == null) cl.pump(50);
+            // A focus nobody gave would come a moment after the page.
+            cl.pump(300);
+            if (std.mem.indexOf(u8, cl.evalWaitView(discard_view_id, ask, false, 10_000), want) == null)
+                fail("stage 22e: a revived view has not the focus its client last gave it");
+        }
         cl.send(proto.ViewDestroy{ .view = discard_view_id });
     }
-    pass("stage 22e view_discard (browser destroyed, answered while discarded, revived on show)");
+    pass("stage 22e view_discard (browser destroyed, answered while discarded, revived on show with its focus)");
 }
 
 /// Stages 22h: a page printed to a PDF file.

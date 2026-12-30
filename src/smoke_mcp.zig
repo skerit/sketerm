@@ -552,7 +552,7 @@ const NO_DISPLAY = "no display session on this system";
 
 const PARTS = [_]Part{
     .{ .name = "WEBPAGE", .stages = &.{webStage}, .no_browser = .skip },
-    .{ .name = "WEBSTREAM", .stages = &.{webStreamStage}, .no_browser = .skip },
+    .{ .name = "WEBSTREAM", .stages = &.{ webStreamStage, webStreamFocusStage }, .no_browser = .skip },
     .{ .name = "WEBFPS", .stages = &.{webFpsStage}, .no_browser = .skip },
     .{ .name = "WEBVIEW", .stages = &.{ webglPolicyStage, webScreenStage, webScrollbarStage }, .no_browser = .skip },
     .{ .name = "WEBLOCALE", .stages = &.{webLocaleStage}, .no_browser = .skip },
@@ -4066,6 +4066,281 @@ fn streamFocusPopupStage(allocator: std.mem.Allocator, arena: std.mem.Allocator,
             _ = capSc(arena, m.callTool("web_close", std.fmt.bufPrint(&args, "{{\"pane\":{d}}}", .{tv.object.get("view").?.integer}) catch unreachable), "popup stage close", false);
         }
     }
+}
+
+/// Pages that tell whether they have the focus and what `window` heard of it, over loopback HTTP: 127.0.0.1 and
+/// localhost are two sites, and only a page from a server goes into the back/forward cache.
+const FocusHttp = struct {
+    lis: tcpserver.Listener = .{ .backlog = 32, .poll_ms = 100 },
+
+    const page = "<!doctype html><title>focus</title><style>body{margin:0;background:#112233}#field{position:fixed;left:40px;top:40px;width:200px;height:40px;font:24px monospace}" ++
+        "a{position:fixed;left:40px;top:150px;width:200px;height:40px;background:#445566}</style><input id=field aria-label=field><a href=/linked>next</a><script>" ++
+        "const heard=[];for(const type of ['focus','blur'])addEventListener(type,e=>{if(e.target===window)heard.push(type)});" ++
+        "addEventListener('pageshow',e=>{if(e.persisted)heard.push('restored')});field.addEventListener('focus',()=>heard.push('field'));" ++
+        "const said=()=>[location.host+location.pathname,document.hasFocus(),heard.join('+'),window.stays||''].join(' ')</script>";
+
+    fn onConn(_: ?*anyopaque, afd: c_int) bool {
+        var buf: [8192]u8 = undefined;
+        const raw = tcpserver.readRequest(afd, &buf, 3000);
+        const start = (std.mem.indexOfScalar(u8, raw, ' ') orelse return false) + 1;
+        const path = raw[start .. std.mem.indexOfScalarPos(u8, raw, start, ' ') orelse return false];
+        if (std.mem.eql(u8, path, "/empty"))
+            tcpserver.respond(afd, "204 No Content", "text/html", "", "")
+        else if (std.mem.eql(u8, path, "/file"))
+            tcpserver.respondOk(afd, "application/octet-stream", "file", "Content-Disposition: attachment; filename=\"focus.bin\"\r\n")
+        else {
+            // `respond` says no-store, which keeps a page out of that cache.
+            const answer = comptime std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ page.len, page });
+            _ = c.send(afd, answer, answer.len, c.MSG_NOSIGNAL);
+        }
+        return false;
+    }
+};
+
+/// One streamed view that walks through every way to change its page.
+const FocusWalk = struct {
+    m: *Mcp,
+    arena: std.mem.Allocator,
+    /// Null for a view nobody shows.
+    rig: ?*StreamRig = null,
+    port: u16,
+    /// What the client last said on the stream.
+    focused: bool = true,
+
+    /// `said()` of the page, null while there is none to ask.
+    fn said(self: FocusWalk) ?[]const u8 {
+        const line = self.m.callTool("web_eval", "{\"code\":\"said()\"}");
+        if (std.mem.indexOf(u8, line, "\"isError\":true") != null) return null;
+        const value = capSc(self.arena, line, "focus stage eval", false).get("value") orelse return null;
+        const inner = value.object.get("value") orelse return null;
+        return if (inner == .string) inner.string else null;
+    }
+
+    fn act(self: FocusWalk, tool: []const u8, args: []const u8) void {
+        _ = capSc(self.arena, self.m.callTool(tool, args), "focus stage call", false);
+    }
+
+    fn go(self: FocusWalk, host: []const u8, path: []const u8) void {
+        self.act("web_navigate", std.fmt.allocPrint(self.arena, "{{\"url\":\"http://{s}:{d}{s}\"}}", .{ host, self.port, path }) catch fail("oom"));
+    }
+
+    /// End the page's process.
+    fn crash(self: FocusWalk) void {
+        _ = self.m.callTool("web_navigate", "{\"url\":\"chrome://kill\",\"timeout_ms\":500}");
+        const deadline = nowMs() + 15_000;
+        while (std.mem.indexOf(u8, self.m.callTool("web_tabs", "{}"), "renderer crashed") == null) {
+            if (nowMs() > deadline) fail("stream focus: chrome://kill ended no page process");
+            self.pause(50);
+        }
+    }
+
+    fn click(self: FocusWalk, x: i32, y: i32) void {
+        for ([_]webstream.PointerAction{ .move, .down, .up }) |action| self.rig.?.pointer(action, x, y, 0);
+    }
+
+    fn pause(self: FocusWalk, ms: i64) void {
+        if (self.rig) |rig| _ = streamPump(rig, ms) else _ = c.usleep(@intCast(ms * 1000));
+    }
+
+    /// An assistant's `tool` focuses the page it acts on, and the field hears it with `field`.
+    fn acts(self: FocusWalk, comptime how: []const u8, tool: []const u8, args: []const u8, field: bool) void {
+        self.act(tool, args);
+        const deadline = nowMs() + 15_000;
+        while (nowMs() < deadline) : (self.pause(50)) {
+            const now = self.said() orelse continue;
+            if (std.mem.indexOf(u8, now, " true ") == null or (field and std.mem.indexOf(u8, now, "field") == null)) continue;
+            std.debug.print("smoke-mcp: {s}: {s}\n", .{ how, now });
+            return;
+        }
+        std.debug.print("smoke-mcp: after an assistant's {s} the page says \"{s}\"\n", .{ how, self.said() orelse "nothing" });
+        fail("stream focus: the page heard no focus from an assistant's " ++ how);
+    }
+
+    /// The page at `host``path` has the focus the client gave, and none it did not give; a page that has it was
+    /// never without it (`heard` holds no blur).
+    fn expect(self: FocusWalk, comptime how: []const u8, host: []const u8, path: []const u8) void {
+        const want = std.fmt.allocPrint(self.arena, "{s}:{d}{s} {} ", .{ host, self.port, path, self.focused }) catch fail("oom");
+        const deadline = nowMs() + 15_000;
+        var got: []const u8 = "";
+        while (nowMs() < deadline) {
+            if (self.said()) |now| {
+                got = now;
+                if (std.mem.startsWith(u8, now, want)) {
+                    // A focus nobody gave comes with the page, a moment after it can be asked.
+                    if (!self.focused) {
+                        _ = c.usleep(300_000);
+                        got = self.said() orelse "";
+                        if (!std.mem.startsWith(u8, got, want)) break;
+                    }
+                    if (self.focused and std.mem.indexOf(u8, now, "blur") != null) break;
+                    std.debug.print("smoke-mcp: {s}: {s}\n", .{ how, now });
+                    return;
+                }
+            }
+            self.pause(50);
+        }
+        std.debug.print("smoke-mcp: wanted \"{s}\", the page says \"{s}\"\n", .{ want, got });
+        fail("stream focus: wrong after " ++ how);
+    }
+
+    fn run(self: FocusWalk) void {
+        const here = "127.0.0.1";
+        const there = "localhost";
+        self.go(here, "/first");
+        self.expect("an address", here, "/first");
+        // A blurred stream clicks nothing: a press is a refocus.
+        if (self.focused) self.click(100, 170) else self.act("web_eval", "{\"code\":\"document.links[0].click()\"}");
+        self.expect("a link", here, "/linked");
+        self.go(there, "/other");
+        self.expect("another site", there, "/other");
+        self.act("web_navigate", "{\"action\":\"back\"}");
+        self.expectBack("going back", here, "/linked");
+        self.act("web_navigate", "{\"action\":\"forward\"}");
+        self.expectBack("going forward", there, "/other");
+        self.act("web_eval", "{\"code\":\"window.stays='old'\"}");
+        self.act("web_navigate", "{\"action\":\"reload\"}");
+        self.expect("a reload", there, "/other");
+        for ([_][]const u8{ "/empty", "/file" }) |none| {
+            self.act("web_eval", std.fmt.allocPrint(self.arena, "{{\"code\":\"window.stays='here';location.href='{s}'\"}}", .{none}) catch fail("oom"));
+            self.pause(500);
+            self.expect("a navigation that brought no page", there, "/other");
+        }
+        // Nothing listens there: the engine shows its own page about it.
+        _ = self.m.callTool("web_navigate", "{\"url\":\"http://127.0.0.1:9/\"}");
+        self.go(here, "/later");
+        self.expect("a page that failed to load", here, "/later");
+        self.crash();
+        self.go(here, "/anew");
+        self.expect("a crash and an address", here, "/anew");
+        self.crash();
+        self.act("web_navigate", "{\"action\":\"reload\"}");
+        self.expect("a crash and a reload", here, "/anew");
+    }
+
+    /// Like `expect` for a page out of the back/forward cache, which may have heard a blur when it was left; the
+    /// focus comes back without another.
+    fn expectBack(self: FocusWalk, comptime how: []const u8, host: []const u8, path: []const u8) void {
+        const want = std.fmt.allocPrint(self.arena, "{s}:{d}{s} {} ", .{ host, self.port, path, self.focused }) catch fail("oom");
+        const deadline = nowMs() + 15_000;
+        while (nowMs() < deadline) : (self.pause(50)) {
+            const now = self.said() orelse continue;
+            if (!std.mem.startsWith(u8, now, want)) continue;
+            const at = std.mem.indexOf(u8, now, "restored") orelse fail("stream focus: the page did not come out of the back/forward cache");
+            if (self.focused and std.mem.endsWith(u8, std.mem.trimEnd(u8, now[at..], " "), "blur")) break;
+            std.debug.print("smoke-mcp: {s}: {s}\n", .{ how, now });
+            return;
+        }
+        std.debug.print("smoke-mcp: wanted \"{s}\", the page says \"{s}\"\n", .{ want, self.said() orelse "nothing" });
+        fail("stream focus: wrong after " ++ how);
+    }
+
+    /// The text cursor blinks in the field at the top left: it is painted and gone again within the field.
+    fn expectCaret(self: FocusWalk, comptime how: []const u8) void {
+        self.click(100, 60);
+        const deadline = nowMs() + 15_000;
+        var changes: u32 = 0;
+        while (changes < 4 and nowMs() < deadline) {
+            const rig = self.rig.?;
+            const tag = rig.next(100) orelse continue;
+            if (tag != .frame_end) continue;
+            const r = rig.damage.takeBounds();
+            rig.ack();
+            if (r) |d| if (d.x >= 40 and d.y >= 40 and d.x + d.w <= 250 and d.y + d.h <= 90) {
+                changes += 1;
+            };
+        }
+        if (changes < 4) fail("stream focus: no text cursor blinks in a clicked field after " ++ how);
+    }
+};
+
+/// The focus a stream's client holds is its view's, whatever page the view shows; a client that has none gives none.
+fn webStreamFocusStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
+    _ = rt;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var http = FocusHttp{};
+    if (!http.lis.start(&http, FocusHttp.onConn)) fail("stream focus: no loopback server");
+    defer http.lis.deinit();
+    var m = Mcp.spawn(allocator, exe, &.{});
+    m.initialize();
+    defer m.closeStdinWait();
+    m.sendTool("web_open", std.fmt.allocPrint(arena, "{{\"url\":\"http://127.0.0.1:{d}/opened\",\"ephemeral\":true,\"width\":800,\"height\":600,\"snapshot\":\"none\"}}", .{http.lis.port}) catch fail("oom"));
+    _ = capSc(arena, m.recvLine(60_000), "stream focus open", false);
+    if (!capSc(arena, m.callTool("capabilities", "{}"), "stream focus fact", false).get("web_stream_focus_kept").?.bool)
+        fail("the built helper does not advertise focus-kept");
+    const offer = streamOffer(&m, arena);
+    var rig = StreamRig.connect(allocator, offer.get("socket_path").?.string);
+    defer rig.deinit();
+    rig.send(.auth, offer.get("token").?.string);
+    _ = rig.frame();
+    rig.ack();
+    var walk = FocusWalk{ .m = &m, .arena = arena, .rig = &rig, .port = http.lis.port };
+    walk.expect("the stream's start", "127.0.0.1", "/opened");
+    walk.expectCaret("the first page");
+    walk.click(100, 170);
+    walk.expect("a link", "127.0.0.1", "/linked");
+    walk.expectCaret("a link");
+    walk.run();
+    walk.expectCaret("every way to change the page");
+    say("smoke-mcp: a stream's focus goes on to every page: links, sites, history, reload, no page, a failed load, a crash; the cursor blinks");
+    // Blurred on one page, and back to one that was left with the focus.
+    walk.go("localhost", "/aside");
+    walk.expect("the page beside", "localhost", "/aside");
+    rig.send(.focus, &.{0});
+    walk.focused = false;
+    walk.expect("a blur", "localhost", "/aside");
+    walk.act("web_navigate", "{\"action\":\"back\"}");
+    walk.expectBack("a blur and going back", "127.0.0.1", "/anew");
+    rig.send(.focus, &.{1});
+    walk.focused = true;
+    walk.expectBack("a focus on a page gone back to", "127.0.0.1", "/anew");
+    rig.send(.focus, &.{0});
+    walk.focused = false;
+    walk.run();
+    // An assistant works in the view all the same: its own page hears it, and the next one is blurred again.
+    const act = "{\"name\":\"field\",\"action\":";
+    inline for (.{
+        .{ "click", "web_act", act ++ "\"click\"}", true },
+        .{ "focus", "web_act", act ++ "\"focus\"}", true },
+        .{ "set_value", "web_act", act ++ "\"set_value\",\"value\":\"typed\"}", true },
+        .{ "press", "web_input", "{\"events\":[{\"type\":\"pointer\",\"action\":\"down\",\"x\":100,\"y\":60},{\"type\":\"pointer\",\"action\":\"up\",\"x\":100,\"y\":60}]}", true },
+        .{ "key", "web_key", "{\"keys\":\"a\"}", false },
+    }) |it| {
+        walk.go("127.0.0.1", "/" ++ it[0]);
+        walk.expect("an assistant's address", "127.0.0.1", "/" ++ it[0]);
+        walk.acts(it[0], it[1], it[2], it[3]);
+    }
+    walk.go("localhost", "/after");
+    walk.expect("what the assistant did", "localhost", "/after");
+    walk.focused = true;
+    walk.expectCaret("a press on a blurred stream");
+    rig.send(.focus, &.{0});
+    walk.focused = false;
+    walk.expect("another blur", "localhost", "/after");
+    // The blurred window goes away; what is left is that the assistant typed here.
+    rig.disconnect();
+    walk.rig = null;
+    walk.focused = true;
+    _ = streamOffer(&m, arena);
+    walk.go("127.0.0.1", "/alone");
+    walk.expect("the end of a blurred stream", "127.0.0.1", "/alone");
+    _ = capSc(arena, m.callTool("web_close", "{}"), "stream focus close", false);
+    say("smoke-mcp: a blurred stream stays blurred on every page, whatever an assistant does in it, and a press gives the focus back");
+
+    // Pages nobody gave the focus, gone back to: the engine's own state is left alone, so a script's focus is heard.
+    m.sendTool("web_open", std.fmt.allocPrint(arena, "{{\"url\":\"http://127.0.0.1:{d}/nobody\",\"ephemeral\":true,\"width\":800,\"height\":600,\"snapshot\":\"none\"}}", .{http.lis.port}) catch fail("oom"));
+    _ = capSc(arena, m.recvLine(60_000), "stream focus second open", false);
+    walk.go("localhost", "/beside");
+    walk.go("127.0.0.1", "/third");
+    walk.act("web_navigate", "{\"action\":\"back\"}");
+    walk.acts("script on a page gone back to", "web_eval", "{\"code\":\"field.focus()\"}", true);
+    walk.act("web_navigate", "{\"action\":\"back\"}");
+    walk.acts("focus on a page gone back to", "web_act", act ++ "\"focus\"}", true);
+    for (0..2) |_| walk.act("web_navigate", "{\"action\":\"forward\"}");
+    walk.acts("click on a page gone forward to", "web_act", act ++ "\"click\"}", true);
+    _ = capSc(arena, m.callTool("web_close", "{}"), "stream focus second close", false);
+    say("smoke-mcp: an assistant's click and focus are heard in a view nobody ever focused");
 }
 
 fn streamOffer(m: *Mcp, arena: std.mem.Allocator) std.json.ObjectMap {

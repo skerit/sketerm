@@ -38,6 +38,7 @@ test {
     _ = @import("web/cefhost/dragdrop.zig");
     _ = @import("web/cefhost/upload.zig");
     _ = @import("web/cefhost/fedcm.zig");
+    _ = @import("web/cefhost/focus.zig");
     _ = @import("web/cefhost/loginwatch.zig");
     _ = @import("web/cefhost/siteicon.zig");
 }

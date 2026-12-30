@@ -497,6 +497,12 @@ pub const CAP_WEBGL_OFF = "webgl-off";
 /// opener's stream (`stream.Tag.popup`) and by an `ev_stream_open` with
 /// `req` 0. Without it a popup is a new view no stream peer hears of.
 pub const CAP_STREAM_POPUPS = "stream-popups";
+/// What a window last said of a view's focus (`input_focus`, a stream's
+/// FOCUS) decides about every page the view shows next. An action, or input
+/// after `InputFocus.FOR_INPUT`, focuses the page it is for all the same.
+/// Without it a page after the first may have no focus until the client
+/// blurs and refocuses.
+pub const CAP_FOCUS_KEPT = "focus-kept";
 pub const CAP_VIEW_MAX_FPS = "view-max-fps";
 /// `view_create_url` honours its optional trailing `flags` byte
 /// (`ViewCreateUrl.FLAG_*`): a BACKGROUND view is never presented,
@@ -701,6 +707,7 @@ pub const Cap = enum {
     lone_surrogates,
     query_current,
     eval_whole,
+    focus_kept,
 
     /// The wire name `hello_ack` carries.
     pub fn name(self: Cap) []const u8 {
@@ -1656,6 +1663,10 @@ pub const InputIme = struct {
 
 pub const InputFocus = struct {
     pub const tag: Tag = .input_focus;
+    /// `focused` for an assistant that is about to type: the page it types
+    /// into gets the focus, and no window's word changes (`focus-kept`). A
+    /// helper without that capability takes it for a plain 1.
+    pub const FOR_INPUT: u8 = 2;
     view: u32,
     focused: u8,
 };
@@ -6598,6 +6609,7 @@ test "round-trip: scalar and string frames" {
         .frame_name = "gischan1",
     });
     try roundTrip(InputFocus, .{ .view = 7, .focused = 1 });
+    try roundTrip(InputFocus, .{ .view = 7, .focused = InputFocus.FOR_INPUT });
     try roundTrip(FrameBuffer, .{ .view = 7, .buf_id = 3, .w = 800, .h = 600, .stride = 3200 });
     try roundTrip(FrameRelease, .{ .view = 7, .buf_id = 2 });
     try roundTrip(FrameRequest, .{ .view = 7, .flags = 0 });

@@ -211,6 +211,7 @@ const unconditional_caps = [_]proto.Cap{
     .lone_surrogates,
     .query_current,
     .eval_whole,
+    .focus_kept,
 };
 
 /// Test-only negotiation seam: an environment switch that withholds one

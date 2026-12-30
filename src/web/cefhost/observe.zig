@@ -7,6 +7,7 @@
 const presenter = @import("../presenter.zig");
 const proto = @import("../protocol.zig");
 const host_mod = @import("../cefhost.zig");
+const focus = @import("focus.zig");
 const Host = host_mod.Host;
 const Sub = host_mod.Sub;
 const View = host_mod.View;
@@ -257,6 +258,11 @@ pub fn notifyWatchers(self: *Host, target: u32) void {
     out.post(proto.EvViewWatchers{ .view = target - base, .watchers = watchers, .controllers = controllers }, null) catch {};
 }
 
+/// `sub`'s window drives the target no more: what it said of the focus goes with it.
+fn unfocus(self: *Host, sub: Sub) void {
+    if (self.findAny(sub.target)) |v| focus.ended(v, .{ .watcher = sub.alias });
+}
+
 /// `observe_control`: flip the lease of a live alias.
 pub fn observeControl(self: *Host, conn: u32, alias: u32, control: bool) void {
     const sub = self.aliasOf(conn, alias) orelse {
@@ -265,6 +271,7 @@ pub fn observeControl(self: *Host, conn: u32, alias: u32, control: bool) void {
         return;
     };
     sub.control = control;
+    if (!control) unfocus(self, sub.*);
     self.postObserveState(sub, self.findAny(sub.target), proto.observe_subscribed, "");
     notifyWatchers(self, sub.target);
 }
@@ -276,6 +283,7 @@ pub fn observeUnsubscribe(self: *Host, conn: u32, alias: u32) void {
         if (s.conn == conn and s.alias == alias) {
             var gone = self.subs.orderedRemove(i);
             gone.deinit(self.gpa);
+            unfocus(self, gone);
             notifyWatchers(self, gone.target);
             return;
         }
@@ -315,6 +323,7 @@ pub fn observeDropConn(self: *Host, conn: u32) void {
         if (self.subs.items[i].conn == conn) {
             var gone = self.subs.orderedRemove(i);
             gone.deinit(self.gpa);
+            unfocus(self, gone);
             // After the removal, so the owner hears the count without it.
             notifyWatchers(self, gone.target);
         } else i += 1;

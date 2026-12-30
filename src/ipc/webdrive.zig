@@ -3983,12 +3983,13 @@ pub const Engine = struct {
         };
     }
 
-    /// Tell the engine the view has keyboard focus; keys are dropped
-    /// into the void without it (a GUI sends this on focus-in).
+    /// Focus the page for input that follows: keys are dropped into the
+    /// void without it, and no element hears `focus`. It is no window's
+    /// word: a stream's peer that was blurred stays so on the next page.
     pub fn focusView(self: *Engine, id: u32) !void {
         if (!self.ensure()) return error.Unavailable;
         if (self.findView(id) == null) return error.NoView;
-        self.send(proto.InputFocus{ .view = id, .focused = 1 }) catch return error.Unavailable;
+        self.send(proto.InputFocus{ .view = id, .focused = proto.InputFocus.FOR_INPUT }) catch return error.Unavailable;
     }
 
     /// Resize the viewport in place; node geometry and media queries

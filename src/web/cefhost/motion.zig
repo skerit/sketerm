@@ -30,6 +30,7 @@ const clock = @import("../../util/clock.zig");
 const pack_mod = @import("../../motion/pack.zig");
 const replay = @import("../../motion/replay.zig");
 const host_mod = @import("../cefhost.zig");
+const focus = @import("focus.zig");
 const Host = host_mod.Host;
 const View = host_mod.View;
 const Pending = host_mod.Pending;
@@ -427,7 +428,7 @@ fn emit(self: *Host, v: *View, run: *Run, s: Step) void {
             switch (s.kind) {
                 .move => host_mod.withHostArgs(v, host_mod.sendMove, .{ &ev, @as(c_int, 0) }),
                 .down => {
-                    host_mod.withHostArgs(v, host_mod.setFocus, .{@as(c_int, 1)});
+                    focus.grant(v);
                     host_mod.withHostArgs(v, host_mod.sendClick, .{ &ev, cef.MBT_LEFT, @as(c_int, 0), @as(c_int, 1) });
                     run.held_button = true;
                 },
@@ -442,7 +443,7 @@ fn emit(self: *Host, v: *View, run: *Run, s: Step) void {
         .wheel => self.scroll(.{ .view = v.id, .x = s.x, .y = s.y, .dx = s.dx, .dy = s.dy, .mods = 0 }),
         .key_down, .key_up => {
             if (s.kind == .key_down and run.held_key == 0 and run.held_shift == false and run.next == 0)
-                host_mod.withHostArgs(v, host_mod.setFocus, .{@as(c_int, 1)});
+                focus.grant(v);
             self.keyTo(v, .{
                 .view = v.id,
                 .kind = @intFromEnum(if (s.kind == .key_down) proto.KeyKind.down else proto.KeyKind.up),

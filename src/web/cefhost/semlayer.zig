@@ -15,6 +15,7 @@ const nowMs = clock.nowMs;
 const proto = @import("../protocol.zig");
 const semantic = @import("../semantic.zig");
 const host_mod = @import("../cefhost.zig");
+const focus = @import("focus.zig");
 const Host = host_mod.Host;
 const Pending = host_mod.Pending;
 const View = host_mod.View;
@@ -26,7 +27,6 @@ const release = host_mod.release;
 const semantic_request_timeout_ms = host_mod.semantic_request_timeout_ms;
 const sendClick = host_mod.sendClick;
 const sendMove = host_mod.sendMove;
-const setFocus = host_mod.setFocus;
 const stale_reader_msg = host_mod.stale_reader_msg;
 const viewPoint = host_mod.viewPoint;
 const withHostArgs = host_mod.withHostArgs;
@@ -564,6 +564,7 @@ pub fn semAct(self: *Host, req: proto.SemAction) !void {
         },
         .focus, .scroll_into_view => {
             const what = if (req.action == @intFromEnum(proto.SemAct.focus)) "focus" else "scroll";
+            if (req.action == @intFromEnum(proto.SemAct.focus)) focus.grant(v);
             const rid = try self.pushPending(v, .{ .req = nextReq(v), .kind = .act, .sid = req.id });
             const cmd = std.fmt.bufPrint(
                 &buf,
@@ -573,6 +574,8 @@ pub fn semAct(self: *Host, req: proto.SemAction) !void {
             self.sendScript(v, cmd);
         },
         .set_value => {
+            // Its script focuses the element, whatever kind it is.
+            focus.grant(v);
             const arg = try self.gpa.dupe(u8, req.arg);
             errdefer self.gpa.free(arg);
             const rid = try self.pushPending(v, .{
@@ -1263,11 +1266,13 @@ pub fn semActAfterGuard(self: *Host, v: *View, p: Pending) void {
         },
         .focus, .scroll_into_view => {
             const what = if (p.mode == @intFromEnum(proto.SemAct.focus)) "focus" else "scroll";
+            if (p.mode == @intFromEnum(proto.SemAct.focus)) focus.grant(v);
             const rid = self.pushPending(v, .{ .req = nextReq(v), .kind = .act, .sid = p.sid, .guarded = true }) catch return;
             const cmd = std.fmt.bufPrint(&buf, "{{\"op\":\"act\",\"req\":{d},\"eid\":{d},\"action\":\"{s}\"}}", .{ rid, eid, what }) catch return;
             self.sendScript(v, cmd);
         },
         .set_value => {
+            focus.grant(v);
             const arg = self.gpa.dupe(u8, p.arg) catch return;
             const rid = self.pushPending(v, .{ .req = nextReq(v), .kind = .set_value, .sid = p.sid, .guarded = true, .arg = arg, .motion_conn = p.motion_conn }) catch {
                 self.gpa.free(arg);
@@ -1322,7 +1327,7 @@ pub fn onRect(self: *Host, v: *View, p: *Pending, json: []const u8) void {
     withHostArgs(v, sendMove, .{ &ev, @as(c_int, 0) });
     v.motion_ptr = .{ @floatFromInt(r.value.x), @floatFromInt(r.value.y) };
     if (click) {
-        withHostArgs(v, setFocus, .{@as(c_int, 1)});
+        focus.grant(v);
         withHostArgs(v, sendClick, .{ &ev, cef.MBT_LEFT, @as(c_int, 0), @as(c_int, 1) });
         withHostArgs(v, sendClick, .{ &ev, cef.MBT_LEFT, @as(c_int, 1), @as(c_int, 1) });
     }
@@ -1450,7 +1455,7 @@ pub fn onSetValue(self: *Host, v: *View, p: *Pending, json: []const u8) void {
         }
         const pt = viewPoint(v, s.value.x, s.value.y);
         var ev = cef.cef_mouse_event_t{ .x = pt.x, .y = pt.y, .modifiers = 0 };
-        withHostArgs(v, setFocus, .{@as(c_int, 1)});
+        focus.grant(v);
         withHostArgs(v, sendMove, .{ &ev, @as(c_int, 0) });
         withHostArgs(v, sendClick, .{ &ev, cef.MBT_LEFT, @as(c_int, 0), @as(c_int, 1) });
         withHostArgs(v, sendClick, .{ &ev, cef.MBT_LEFT, @as(c_int, 1), @as(c_int, 1) });
@@ -1475,7 +1480,7 @@ pub fn onSetValue(self: *Host, v: *View, p: *Pending, json: []const u8) void {
         _ = self.motionStartTyping(v, p);
         return;
     }
-    withHostArgs(v, setFocus, .{@as(c_int, 1)});
+    focus.grant(v);
     self.typeKeys(v, p.arg);
     semCommitTyped(self, v, p.sid, p.guarded, p.arg, null);
 }

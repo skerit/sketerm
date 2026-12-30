@@ -1024,13 +1024,13 @@ pub fn perfCapability() struct { perf: ?bool, profile: ?bool, trace: ?bool } {
 }
 
 /// Stream support is a code fact before startup and negotiated thereafter; audio is unknown before the handshake.
-/// `encoded` likewise: whether the helper honours an encoded open.
-pub fn streamCapability() struct { supported: bool, audio: ?bool, encoded: ?bool, popups: ?bool } {
-    if (guiDrivesWeb() or g_headless_alloc == null) return .{ .supported = false, .audio = false, .encoded = false, .popups = false };
-    const e = currentEngine() orelse return .{ .supported = true, .audio = null, .encoded = null, .popups = null };
-    if (e.state != .ready) return .{ .supported = true, .audio = null, .encoded = null, .popups = null };
+/// `encoded` likewise: whether the helper honours an encoded open; `focus_kept`: whether a stream's focus outlives a page.
+pub fn streamCapability() struct { supported: bool, audio: ?bool = null, encoded: ?bool = null, popups: ?bool = null, focus_kept: ?bool = null } {
+    if (guiDrivesWeb() or g_headless_alloc == null) return .{ .supported = false, .audio = false, .encoded = false, .popups = false, .focus_kept = false };
+    const e = currentEngine() orelse return .{ .supported = true };
+    if (e.state != .ready) return .{ .supported = true };
     const stream = e.has(.web_stream);
-    return .{ .supported = stream, .audio = stream and e.has(.stream_audio), .encoded = stream and e.has(.stream_encoded), .popups = stream and e.has(.stream_popups) };
+    return .{ .supported = stream, .audio = stream and e.has(.stream_audio), .encoded = stream and e.has(.stream_encoded), .popups = stream and e.has(.stream_popups), .focus_kept = stream and e.has(.focus_kept) };
 }
 
 /// Null until the current headless helper reports its WebGL launch policy:
@@ -8651,7 +8651,14 @@ fn inputTool(drv: Driver, arena: std.mem.Allocator, args: std.json.Value, view: 
     var focused = false;
     for (events, 0..) |ev, i| {
         const sent: anyerror!void = switch (ev) {
-            .pointer => |p| e.sendInput(web_proto.InputPointer{ .view = view.pane, .kind = @intFromEnum(p.kind), .x = p.x, .y = p.y, .button = p.button, .clicks = p.clicks, .mods = p.mods }),
+            .pointer => |p| blk: {
+                // A press focuses a real browser window.
+                if (p.kind == .down and !focused) {
+                    e.focusView(view.pane) catch |err| break :blk err;
+                    focused = true;
+                }
+                break :blk e.sendInput(web_proto.InputPointer{ .view = view.pane, .kind = @intFromEnum(p.kind), .x = p.x, .y = p.y, .button = p.button, .clicks = p.clicks, .mods = p.mods });
+            },
             .wheel => |w| e.sendInput(web_proto.InputScroll{ .view = view.pane, .x = w.x, .y = w.y, .dx = w.dx, .dy = w.dy, .mods = w.mods }),
             .key, .text => blk: {
                 if (!focused) {

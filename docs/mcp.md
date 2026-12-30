@@ -1124,7 +1124,13 @@ starts, then the current helper's negotiated `web-stream` capability.
 `web_stream_audio` is null before the handshake, then a runtime boolean
 from `stream-audio` (Opus available), not a promise that the page is audible.
 `web_stream_popups` is null before the handshake, then the `stream-popups`
-capability.
+capability. `web_stream_focus_kept` likewise (`focus-kept`): the last FOCUS of
+a stream decides about every page the view shows next, focused or blurred, so
+a client sends FOCUS when its own window gains or loses it and never because
+of a navigation. On a blurred stream an assistant's click or typing focuses
+the page it acts on, which then paints a text cursor, and no page after it.
+False or absent: a helper that may leave the pages after the first without
+focus, where a FOCUS 0 followed by a FOCUS 1 brings it back.
 `web_webgl` is null before the current helper's handshake (and for an
 older helper or the GUI), then the WebGL mode the helper advertised it
 actually launched with: `hardware`, `software` or `off`;

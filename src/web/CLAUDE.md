@@ -36,6 +36,7 @@ semantic bridge and the process bootstrap. Feature code moved out
 | `cefhost/usercontent.zig` | userscripts/userstyles injection, GM_* calls |
 | `cefhost/observe.zig` | presenter + observer subscriptions |
 | `cefhost/a11y.zig` | AX tree/location decoding |
+| `cefhost/focus.zig` | a view's keyboard focus, on every page it shows |
 
 The moved `Host` methods are free functions taking `*Host`, and `Host`
 re-exports each one under its old name (`pub const x = host_mod.x;`), so
@@ -669,6 +670,7 @@ put new detail there rather than here.
 - Half of a surrogate pair in a page's strings (capability "lone-surrogates")
 - A document that may run no scripts (capability "scripts-blocked")
 - Pushed per-view stream (0xF8 block, capabilities "web-stream" + "stream-audio")
+- Focus outlives the page (capability "focus-kept")
 - Recorded-motion replay (0xE8 block, capability "motion-replay")
 - The client's share of a windowless page (capabilities "fullscreen", "desktop-scheme", "hover-text", "key-unused", "site-icon")
 - Filling in a login

@@ -427,6 +427,7 @@ pub fn capabilitiesTool(arena: std.mem.Allocator, backend: Backend) ![]const u8 
         try res.fact("web_stream_audio", stream.audio);
         try res.fact("web_stream_encoded", stream.encoded);
         try res.fact("web_stream_popups", stream.popups);
+        try res.fact("web_stream_focus_kept", stream.focus_kept);
         try res.fact("web_software_webgl", @import("mcp_web.zig").webglCapability(.software_webgl));
         try res.fact("web_webgl", if (@import("mcp_web.zig").webglMode()) |m| @tagName(m) else null);
         const scr = @import("mcp_web.zig").screenCapability();
