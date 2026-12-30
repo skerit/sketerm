@@ -195,6 +195,7 @@ ln -s "$root/data" "$fixture/data"
 ln -s "$root/terminfo" "$fixture/terminfo"
 ln -s "$root/LICENSE" "$fixture/LICENSE"
 ln -s "$root/build.zig.zon" "$fixture/build.zig.zon"
+ln -s "$root/build.zig" "$fixture/build.zig"
 [ "$(grep -m1 minimum_zig_version "$root/build.zig.zon")" = \
     '    .minimum_zig_version = "0.16.0",' ] \
     || fail "build.zig.zon does not require Zig 0.16.0"
@@ -206,7 +207,7 @@ mapfile -t foreign_portables < <(
 [ "${#foreign_portables[@]}" -ge 1 ] || fail "stage.sh lists no foreign portable targets"
 for binary in sketerm sketerm-mux sketerm-mux-portable sketerm-webengine \
         "${foreign_portables[@]}"; do
-    cp /bin/true "$fixture/zig-out/bin/$binary"
+    cp "$(type -P true)" "$fixture/zig-out/bin/$binary"
 done
 
 cat > "$fakebin/zig" <<'EOF'
@@ -271,11 +272,11 @@ EOF
 
 cat > "$fakebin/uname" <<'EOF'
 #!/usr/bin/env bash
-if [ "${1:-}" = -m ]; then
-    printf '%s\n' "${INSTALL_TEST_UNAME_M:-x86_64}"
-    exit 0
-fi
-exec /usr/bin/uname "$@"
+case "${1:-}" in
+    -m) printf '%s\n' "${INSTALL_TEST_UNAME_M:-x86_64}" ;;
+    -s) printf '%s\n' "${INSTALL_TEST_UNAME_S:-Linux}" ;;
+    *) exec /usr/bin/uname "$@" ;;
+esac
 EOF
 
 cat > "$fakebin/ldd" <<'EOF'
@@ -760,10 +761,11 @@ if [ -n "${INSTALL_TEST_CP_FAIL_DEST:-}" ] \
     printf 'simulated interrupted plain install\n' >&2
     exit 73
 fi
-exec /usr/bin/cp "$@"
+exec /bin/cp "$@"
 EOF
 chmod +x "$fakebin/cp"
 
+# No sudo is allowed here: every prefix below is the caller's own.
 run_plain_gui_install() {
     local output=$1 install_prefix=$2 with_cef=$3
     local include lib
@@ -779,8 +781,8 @@ run_plain_gui_install() {
         SKETERM_TIC="$fakebin/tic" \
         CEF_INCLUDE="$include" \
         CEF_LIB="$lib" \
-        INSTALL_TEST_ALLOW_SUDO=1 \
         INSTALL_TEST_CP_FAIL_DEST="${INSTALL_TEST_CP_FAIL_DEST:-}" \
+        INSTALL_TEST_FORBIDDEN="$INSTALL_TEST_FORBIDDEN" \
         INSTALL_TEST_ZIG_LOG="$INSTALL_TEST_ZIG_LOG" \
         "$fixture/dist/install.sh" --gui-only --prefix "$install_prefix" \
         > "$output" 2>&1
@@ -893,7 +895,7 @@ grep -Fqx bin/sketerm-webengine "$plain_manifest" \
 # and the old manifest remains available for the next retry.
 cp "$plain_manifest" "$work/plain-manifest-before-interrupt"
 set +e
-INSTALL_TEST_CP_FAIL_DEST="$plain_upgrade_prefix/" \
+INSTALL_TEST_CP_FAIL_DEST="$plain_upgrade_prefix/.sketerm-install/" \
     run_plain_gui_install "$work/plain-upgrade-interrupted.out" \
         "$plain_upgrade_prefix" 0
 status=$?
@@ -914,6 +916,44 @@ run_plain_gui_install "$work/plain-upgrade-retry.out" "$plain_upgrade_prefix" 0
 run_plain_gui_install "$work/plain-upgrade-reenable-again.out" "$plain_upgrade_prefix" 1
 [ -x "$plain_upgrade_prefix/bin/sketerm-webengine" ] \
     || fail "CEF re-enable after an interrupted upgrade omitted the helper"
+
+# An upgrade replaces files, it does not write into them: Linux refuses that
+# for the program of a running daemon. A directory that was there keeps its
+# permissions, and nothing of the copy stays behind. The file is held open
+# rather than linked: cp replaces a file that has a second name.
+exec 9< "$plain_upgrade_prefix/bin/sketerm-mux"
+cp "$plain_upgrade_prefix/bin/sketerm-mux" "$work/running-mux-before"
+cp "$fixture/zig-out/bin/sketerm-mux" "$work/fixture-mux"
+printf 'next version\n' >> "$fixture/zig-out/bin/sketerm-mux"
+chmod 700 "$plain_upgrade_prefix/share"
+run_plain_gui_install "$work/plain-upgrade-running.out" "$plain_upgrade_prefix" 1
+cmp -s "$fixture/zig-out/bin/sketerm-mux" "$plain_upgrade_prefix/bin/sketerm-mux" \
+    || fail "plain upgrade did not install the new daemon"
+cmp -s - "$work/running-mux-before" <&9 \
+    || fail "plain upgrade wrote into the file a running daemon was started from"
+exec 9<&-
+[ -n "$(find "$plain_upgrade_prefix/share" -prune -perm 700)" ] \
+    || fail "plain upgrade changed the permissions of an existing directory"
+[ "$plain_upgrade_prefix/bin/sketerm-web" -ef "$plain_upgrade_prefix/bin/sketerm" ] \
+    || fail "plain install did not keep the identities as hardlinks"
+[ ! -e "$plain_upgrade_prefix/.sketerm-install" ] \
+    || fail "plain install left its copy behind"
+cp "$work/fixture-mux" "$fixture/zig-out/bin/sketerm-mux"
+
+# A prefix that is not the caller's own still goes through sudo.
+if [ "$(id -u)" -ne 0 ]; then
+    mkdir -p "$work/root-owned"
+    chmod 555 "$work/root-owned"
+    : > "$work/root-owned.log"
+    set +e
+    INSTALL_TEST_FORBIDDEN="$work/root-owned.log" \
+        run_plain_gui_install "$work/root-owned.out" "$work/root-owned/usr" 0
+    status=$?
+    set -e
+    [ "$status" -eq 1 ] || fail "an install without the rights for its prefix reported success"
+    grep -q '/sudo ' "$work/root-owned.log" \
+        || fail "an install into a prefix of somebody else did not ask for sudo"
+fi
 
 # An install into a prefix with no manifest owns nothing there yet, so it must
 # not delete anything -- including the optional helper path it would install
@@ -949,7 +989,6 @@ printf 'foreign icon\n' \
 BASH_ENV="$work/no-packager.bash" \
     PATH="$fakebin:$PATH" \
     SKETERM_TIC="$fakebin/tic" \
-    INSTALL_TEST_ALLOW_SUDO=1 \
     INSTALL_TEST_ZIG_LOG="$INSTALL_TEST_ZIG_LOG" \
     "$fixture/dist/install.sh" --mux-only --prefix "$plain_downgrade_prefix" \
     > "$work/plain-downgrade-mux.out" 2>&1
@@ -984,12 +1023,69 @@ cmp -s "$work/plain-blocked-manifest-before" "$blocked_manifest" \
 BASH_ENV="$work/no-packager.bash" \
     PATH="$fakebin:$PATH" \
     SKETERM_TIC="$fakebin/tic" \
-    INSTALL_TEST_ALLOW_SUDO=1 \
     INSTALL_TEST_ZIG_LOG="$INSTALL_TEST_ZIG_LOG" \
     "$fixture/dist/install.sh" --mux-only --prefix "$work/plain-prefix" \
     > "$work/plain-prefix.out" 2>&1
 [ -x "$work/plain-prefix/bin/sketerm-mux" ] \
     || fail "plain --prefix did not receive the installed daemon"
+
+# macOS: Homebrew has no libpulse and no layer-shell, build.zig knows no
+# -Dlayer-shell there, CEF is the cached download, and the helper is a bundle.
+mac_home="$work/mac-home"
+mac_cef="$mac_home/.cache/sketerm/cef/$(sketerm_cef_version "$fixture")"
+[ "$mac_cef" != "$mac_home/.cache/sketerm/cef/" ] \
+    || fail "could not read the CEF version from build.zig"
+mkdir -p "$mac_cef/include/capi" "$mac_cef/Release/Chromium Embedded Framework.framework"
+: > "$mac_cef/include/capi/cef_app_capi.h"
+cat > "$fixture/dist/macos-bundle.sh" <<'EOF'
+#!/usr/bin/env bash
+app="$1/sketerm-webengine.app/Contents"
+mkdir -p "$app/MacOS" "$app/Versions/A"
+cp "$2" "$app/MacOS/sketerm-webengine"
+printf '%s\n' "$3" "$4" > "$app/Versions/A/built from"
+ln -s A "$app/Versions/Current"
+EOF
+chmod +x "$fixture/dist/macos-bundle.sh"
+mac_zig_log="$work/mac-zig.log"
+run_mac_install() {
+    : > "$mac_zig_log"
+    env -u CEF_INCLUDE -u CEF_LIB -u XDG_CACHE_HOME \
+        BASH_ENV="$work/no-packager.bash" \
+        HOME="$mac_home" \
+        PATH="$fakebin:$PATH" \
+        SKETERM_TIC="$fakebin/tic" \
+        INSTALL_TEST_UNAME_S=Darwin \
+        INSTALL_TEST_UNAME_M=arm64 \
+        INSTALL_TEST_PKG_CONFIG_MISSING="libpulse libpulse-mainloop-glib gtk4-layer-shell-0" \
+        INSTALL_TEST_ZIG_LOG="$mac_zig_log" \
+        INSTALL_TEST_FORBIDDEN="$INSTALL_TEST_FORBIDDEN" \
+        "$fixture/dist/install.sh" > "$1" 2>&1 \
+        || fail "macOS install failed: $(<"$1")"
+}
+run_mac_install "$work/mac-first.out"
+run_mac_install "$work/mac-again.out"
+printf '%s\n' \
+    '<call> <build> <-Doptimize=ReleaseFast> <-Dcpu=baseline>' \
+    "<call> <build> <web> <-Doptimize=ReleaseFast> <-Dcpu=baseline> <-Dcef-include=$mac_cef> <-Dcef-lib=$mac_cef/Release>" \
+    '<call> <build> <mux-portable> <-Doptimize=ReleaseFast> <-Dportable-target=x86_64-linux-musl>' \
+    '<call> <build> <mux-portable> <-Doptimize=ReleaseFast> <-Dportable-target=aarch64-macos>' \
+    > "$work/expected-mac-zig.log"
+cmp -s "$work/expected-mac-zig.log" "$mac_zig_log" \
+    || fail "macOS builds did not match: $(<"$mac_zig_log")"
+mac_app="$mac_home/.local/lib/sketerm/sketerm-webengine.app/Contents"
+for path in bin/sketerm bin/sketerm-mux bin/sketerm-web \
+        lib/sketerm/sketerm-webengine.app/Contents/MacOS/sketerm-webengine; do
+    [ -x "$mac_home/.local/$path" ] || fail "macOS install omitted $path"
+done
+[ "$(<"$mac_app/Versions/Current/built from")" = "$mac_cef/Release"$'\n--copy' ] \
+    || fail "macOS browser bundle does not hold a copy of the cached CEF"
+[ "$(readlink "$mac_app/Versions/Current")" = A ] \
+    || fail "a second macOS install did not replace the links in the browser bundle"
+for path in bin/sketerm-webengine share/applications share/dbus-1 \
+        share/xdg-desktop-portal lib/systemd; do
+    [ ! -e "$mac_home/.local/$path" ] || fail "macOS install included $path"
+done
+rm "$fixture/dist/macos-bundle.sh"
 
 (
     export INSTALL_TEST_ZIG_LOG="$work/package-zig.log"

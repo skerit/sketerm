@@ -18,7 +18,8 @@
 #   ./install.sh --mux-only      only sketerm-mux (no GTK needed at all)
 #   ./install.sh --gui-only      fail rather than silently dropping the GUI
 #   ./install.sh --deps          install package-manager build dependencies
-#   ./install.sh --prefix DIR    plain-install prefix (default /usr/local)
+#   ./install.sh --prefix DIR    plain-install prefix (default /usr/local,
+#                                ~/.local on macOS)
 #   ./install.sh --no-install    build the package, but do not install it
 #   ./install.sh -- ARGS...      pass approved build options to makepkg
 #
@@ -39,11 +40,19 @@ ADW_MIN=1.5
 GLIB_MIN=2.80
 ZIG_MIN=0.16.0
 ZIG_MAX=0.18.0
-CEF_INCLUDE=${CEF_INCLUDE:-/usr/include/cef}
-CEF_LIB=${CEF_LIB:-/usr/lib/cef}
+if sketerm_is_macos; then
+    # Nothing packages CEF for a Mac: what `zig build fetch-cef` downloaded.
+    cef_root="${XDG_CACHE_HOME:-$HOME/.cache}/sketerm/cef/$(sketerm_cef_version "$root")"
+    CEF_INCLUDE=${CEF_INCLUDE:-$cef_root}
+    CEF_LIB=${CEF_LIB:-$cef_root/Release}
+    prefix=$HOME/.local
+else
+    CEF_INCLUDE=${CEF_INCLUDE:-/usr/include/cef}
+    CEF_LIB=${CEF_LIB:-/usr/lib/cef}
+    prefix=/usr/local
+fi
 
 mode=auto          # auto | mux | gui
-prefix=/usr/local
 want_prefix=0
 do_install=1
 want_deps=0
@@ -162,9 +171,11 @@ probe_gui() {
     command -v pkg-config >/dev/null 2>&1 || { gui_ok=0; gui_why="pkg-config not installed"; return; }
 
     local mod min have
-    for spec in "gtk4:$GTK_MIN" "libadwaita-1:$ADW_MIN" "glib-2.0:$GLIB_MIN" \
-                "freetype2:0" "harfbuzz:0" "epoxy:0" "fribidi:0" \
-                "fontconfig:0" "vpx:0" "libpulse:0" "libpulse-mainloop-glib:0"; do
+    local specs=("gtk4:$GTK_MIN" "libadwaita-1:$ADW_MIN" "glib-2.0:$GLIB_MIN"
+                 "freetype2:0" "harfbuzz:0" "epoxy:0" "fribidi:0"
+                 "fontconfig:0" "vpx:0")
+    sketerm_is_macos || specs+=("libpulse:0" "libpulse-mainloop-glib:0")
+    for spec in "${specs[@]}"; do
         mod=${spec%:*}; min=${spec##*:}
         if ! have=$(pkg-config --modversion "$mod" 2>/dev/null); then
             gui_ok=0; gui_why="$mod development files missing"; return
@@ -177,6 +188,14 @@ probe_gui() {
 
 probe_web() {
     web_ok=0
+    if sketerm_is_macos; then
+        web_why="no CEF in $CEF_LIB (run 'zig build fetch-cef' first, or set CEF_INCLUDE and CEF_LIB)"
+        [ -f "$CEF_INCLUDE/include/capi/cef_app_capi.h" ] || return 0
+        [ -d "$CEF_LIB/Chromium Embedded Framework.framework" ] || return 0
+        web_ok=1
+        web_why=""
+        return 0
+    fi
     web_why="CEF headers or runtime not found (set CEF_INCLUDE and CEF_LIB for a system CEF install)"
     [ -f "$CEF_INCLUDE/include/capi/cef_app_capi.h" ] || return 0
     [ -f "$CEF_LIB/libcef.so" ] || return 0
@@ -306,7 +325,7 @@ stage() {
         warn "tic not found (install ncurses-bin); skipping terminfo entry"
     fi
     sketerm_stage "$root" "$dest" "$kind" "$web_ok" "$tic_bin" sketerm \
-        "$service_prefix" "$with_portable"
+        "$service_prefix" "$with_portable" "$CEF_LIB"
 }
 
 # ------------------------------------------------------------- debian path
@@ -426,12 +445,30 @@ do_debian() {
 
 PLAIN_MANIFEST_REL=share/sketerm/plain-install-manifest
 
+# Sets plain_root: whether a directory this install writes to is not the
+# caller's own. With sudo, a prefix in a home directory would fill up with
+# files its owner cannot replace.
+plain_probe_root() {
+    local stagedir=$1 manifest=$2 dir
+    plain_root=0
+    while IFS= read -r dir; do
+        dir="$prefix/$dir"
+        while [ ! -e "$dir" ]; do dir=$(dirname "$dir"); done
+        [ -w "$dir" ] || plain_root=1
+    done < <(cd "$stagedir/usr" && find . -type d
+             if [ -r "$manifest" ]; then sed -n 's|/[^/]*$||p' "$manifest"; fi)
+}
+
+in_prefix() {
+    if [ "$plain_root" -eq 1 ]; then as_root "$@"; else "$@"; fi
+}
+
 plain_make_manifest() {
     local stagedir=$1 output=$2
     printf '# sketerm plain-install manifest v1\n' > "$output"
     (
         cd "$stagedir/usr"
-        find . \( -type f -o -type l \) -printf '%P\n'
+        find . \( -type f -o -type l \) | sed 's|^\./||'
         printf '%s\n' "$PLAIN_MANIFEST_REL"
     ) | LC_ALL=C sort -u >> "$output"
 }
@@ -457,7 +494,7 @@ plain_remove_managed_path() {
         || die "unsafe path in plain-install manifest: $path"
     target="$prefix/$path"
     if [ -e "$target" ] || [ -L "$target" ]; then
-        as_root rm -f -- "$target" \
+        in_prefix rm -f -- "$target" \
             || die "could not remove obsolete managed file: $target"
     fi
     # The manifest lists files only, so emptied directories have nothing else
@@ -466,7 +503,7 @@ plain_remove_managed_path() {
     # anything, so pruning upward can only reclaim what this install emptied.
     dir=${path%/*}
     while [ "$dir" != "$path" ] && [ -n "$dir" ]; do
-        as_root rmdir -- "$prefix/$dir" 2>/dev/null || break
+        in_prefix rmdir -- "$prefix/$dir" 2>/dev/null || break
         path=$dir
         dir=${path%/*}
     done
@@ -484,9 +521,39 @@ plain_remove_obsolete() {
     done < "$previous"
 }
 
+# Copy the staged tree beside its destination, then rename each file into
+# place. Copying straight over the prefix fails on Linux while the daemon runs
+# ("Text file busy"), and gives directories that were there already the
+# staged ones' permissions.
+plain_overlay() {
+    local stagedir=$1 incoming="$prefix/.sketerm-install" status=0
+    in_prefix rm -rf -- "$incoming" \
+        && in_prefix mkdir -p "$incoming" \
+        && in_prefix cp -a "$stagedir/usr/." "$incoming/" \
+        && in_prefix bash -c '
+            set -euo pipefail
+            cd "$1"
+            # A copy on macOS turns the hardlinks into files of their own.
+            for i in files viewer editor web; do
+                [ ! -e "bin/sketerm-$i" ] || ln -f bin/sketerm "bin/sketerm-$i"
+            done
+            find . \( -type f -o -type l \) | while IFS= read -r path; do
+                to=$2/${path#./}
+                mkdir -p "${to%/*}"
+                # mv would put the file INTO a directory, or one a link names.
+                if [ -L "$to" ]; then rm -f "$to"; fi
+                if [ -d "$to" ]; then printf "%s is a directory\n" "$to" >&2; exit 1; fi
+                mv -f "$path" "$to"
+            done
+        ' _ "$incoming" "$prefix" || status=1
+    in_prefix rm -rf -- "$incoming" || status=1
+    return "$status"
+}
+
 do_plain() {
     local kind=$1 stagedir new_manifest manifest manifest_tmp
-    stagedir=$(mktemp -d)
+    # Without a template macOS ignores TMPDIR.
+    stagedir=$(mktemp -d "${TMPDIR:-/tmp}/tmp.XXXXXXXXXX")
     trap 'rm -rf "$stagedir"' RETURN
     stage "$stagedir" "$kind" "$prefix"
 
@@ -501,6 +568,7 @@ do_plain() {
     new_manifest="$stagedir/plain-install-manifest"
     plain_make_manifest "$stagedir" "$new_manifest"
     manifest="$prefix/$PLAIN_MANIFEST_REL"
+    plain_probe_root "$stagedir" "$manifest"
 
     if [ -e "$manifest" ] || [ -L "$manifest" ]; then
         [ -f "$manifest" ] && [ ! -L "$manifest" ] && [ -r "$manifest" ] \
@@ -519,16 +587,16 @@ do_plain() {
     fi
 
     say "installing into $prefix (no package manager involvement)"
-    as_root cp -a "$stagedir/usr/." "$prefix/" \
+    plain_overlay "$stagedir" \
         || die "could not copy the staged install into $prefix"
 
     # Publish ownership last. A failed or interrupted copy therefore leaves
     # the previous manifest available for a safe retry.
     manifest_tmp="$manifest.new"
-    as_root install -m644 "$new_manifest" "$manifest_tmp" \
+    in_prefix install -m644 "$new_manifest" "$manifest_tmp" \
         || die "could not stage the plain-install manifest: $manifest_tmp"
-    if ! as_root mv -f -- "$manifest_tmp" "$manifest"; then
-        as_root rm -f -- "$manifest_tmp" || true
+    if ! in_prefix mv -f -- "$manifest_tmp" "$manifest"; then
+        in_prefix rm -f -- "$manifest_tmp" || true
         die "could not publish the plain-install manifest: $manifest"
     fi
 }
@@ -601,7 +669,12 @@ else
     [ "$want_deps" -eq 0 ] \
         || die "--deps requires an Arch-compatible GUI package build or a dpkg-based host"
     warn "no makepkg and no dpkg-deb; falling back to a plain install"
-    package_arch=$(uname -m) || die "could not determine the host architecture"
+    if sketerm_is_macos; then
+        # What a Mac deploys to Linux says nothing of the Mac: the common one.
+        package_arch=x86_64
+    else
+        package_arch=$(uname -m) || die "could not determine the host architecture"
+    fi
     probe_portable "$package_arch"
     select_kind
     if [ "$kind" = gui ]; then

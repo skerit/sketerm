@@ -64,6 +64,18 @@ runs `PKGBUILD.build()`/`package()` against temporary outputs; it never installs
 - On dpkg hosts, `--deps` installs GUI development packages before the eligibility probe for
   GUI/auto mode. Without `--deps`, `--gui-only` fails on missing/old dependencies and auto mode
   degrades to mux-only with a warning.
+- Without makepkg and dpkg it is a plain install into `--prefix`, which owns what its manifest
+  (`share/sketerm/plain-install-manifest`) lists. It takes sudo only where a directory it writes to
+  is not the caller's own. Files are copied to `<prefix>/.sketerm-install` and renamed into place:
+  copied straight over the prefix they failed on Linux while the daemon ran ("Text file busy"), and
+  directories that were there took the staged ones' permissions.
+- **On macOS** that is the path taken, with `~/.local` as the prefix. It asks for no libpulse and
+  no layer-shell, builds the browser helper against what `zig build fetch-cef` downloaded and
+  installs it as the bundle in `lib/sketerm/`, leaves out desktop entries, portal, D-Bus and
+  systemd files, and carries the x86_64 Linux daemon for `sketerm ssh`.
+- `install.sh` and `stage.sh` run on macOS's own tools and its bash 3.2: no `install -D`, no
+  `find -printf`, and `mktemp -d` only with a template (it ignores `TMPDIR` otherwise).
+  `dist/test-install.sh` runs on both systems (bash 4 for the test itself).
 
 ## `stage.sh` is the one recipe
 

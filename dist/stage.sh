@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# The package-independent half of every Linux backend: version derivation,
+# The package-independent half of every backend: version derivation,
 # the build recipe, and the install tree. Sourced by dist/install.sh and by
 # dist/PKGBUILD (which sets $startdir before sourcing), so nothing here may
 # assume install.sh's helpers, options or globals exist.
@@ -19,6 +19,14 @@ sketerm_warn() {
     elif declare -F warning >/dev/null 2>&1; then warning "%s" "$*"
     else printf '==> WARNING: %s\n' "$*" >&2
     fi
+}
+
+sketerm_is_macos() { [ "$(uname -s)" = Darwin ]; }
+
+# `install -D`, which macOS's own install does not have.
+sketerm_install() {
+    local mode=$1 source=$2 output=$3
+    mkdir -p "$(dirname "$output")" && install -m "$mode" "$source" "$output"
 }
 
 # The service file is UTF-8 and both the escaper below and D-Bus's value
@@ -62,7 +70,7 @@ sketerm_install_portal_service() {
 
     # Distro packages install the canonical source file unchanged.
     if [ "$prefix" = /usr ]; then
-        install -Dm644 "$source" "$output"
+        sketerm_install 644 "$source" "$output"
         return
     fi
 
@@ -136,6 +144,11 @@ sketerm_semver() {
     grep -m1 '\.version' "$1/build.zig.zon" | sed -E 's/.*"([^"]+)".*/\1/'
 }
 
+# The CEF release build.zig pins, which names its download directory.
+sketerm_cef_version() {
+    sed -nE 's/^const CEF_VERSION = "([^"]+)";$/\1/p' "$1/build.zig"
+}
+
 # The one derivation of the package version. A non-git tree (release
 # tarball) simply has no .r<n>.g<sha>.
 sketerm_pkgver() {
@@ -157,6 +170,7 @@ sketerm_pkgver() {
 # builds the GUI with -Dlayer-shell=false, which keeps quake mode on the
 # xdg-toplevel fallback everywhere (Ubuntu 24.04 ships no
 # libgtk4-layer-shell-dev; Arch always has it, so PKGBUILD passes 1).
+# build.zig knows that option on Linux only.
 sketerm_build() {
     local root=$1 kind=$2 web_ok=$3 cef_include=$4 cef_lib=$5 web_skip_reason=${6:-}
     local package_arch=$7 layer_shell=${8:-1} portable_target target
@@ -169,7 +183,10 @@ sketerm_build() {
     cd "$root"
 
     if [ "$kind" = gui ]; then
-        if [ "$layer_shell" -eq 0 ]; then
+        if sketerm_is_macos; then
+            # Zig 0.17 looks for sketerm-gui.pc in the caller's environment.
+            export PKG_CONFIG_PATH="$root/vendor/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+        elif [ "$layer_shell" -eq 0 ]; then
             gui_flags+=(-Dlayer-shell=false)
             sketerm_warn "gtk4-layer-shell development files missing; quake_edge and quake_monitor fall back to xdg-toplevel placement (install libgtk4-layer-shell-dev for wlr-layer-shell placement)"
         fi
@@ -216,7 +233,7 @@ sketerm_stage_icon_dir() {
     local source_dir=$1 dest_dir=$2 svg staged=0
     for svg in "$source_dir"/*.svg; do
         [ -f "$svg" ] || continue
-        install -Dm644 "$svg" "$dest_dir/${svg##*/}"
+        sketerm_install 644 "$svg" "$dest_dir/${svg##*/}"
         staged=$((staged + 1))
     done
     if [ "$staged" -eq 0 ]; then
@@ -225,45 +242,58 @@ sketerm_stage_icon_dir() {
     fi
 }
 
-# Stage the package-independent install tree for every Linux backend.
+# Stage the package-independent install tree for every backend. A Mac gets it
+# without what only a Linux desktop reads, and with the browser helper as the
+# bundle it runs from; $9 is the CEF runtime directory that bundle copies.
 sketerm_stage() {
     local root=$1 dest=$2 kind=$3 with_web=$4 tic_bin=$5 license_name=$6
-    local service_prefix=${7:-/usr} with_portable=${8:-1}
+    local service_prefix=${7:-/usr} with_portable=${8:-1} cef_lib=${9:-}
     local i
     cd "$root"
 
-    install -Dm755 zig-out/bin/sketerm-mux "$dest/usr/bin/sketerm-mux"
+    sketerm_install 755 zig-out/bin/sketerm-mux "$dest/usr/bin/sketerm-mux"
     # Told explicitly rather than probed: a zig-out left over from a build on
     # another architecture must not be packaged as this one's artifact.
     # The foreign (macOS) artifacts ride the same gate: a package either can
     # deploy the daemon or says it cannot, never half of it.
     if [ "$with_portable" -eq 1 ]; then
-        install -Dm755 zig-out/bin/sketerm-mux-portable \
+        sketerm_install 755 zig-out/bin/sketerm-mux-portable \
             "$dest/usr/lib/sketerm/sketerm-mux-portable"
         for i in $(sketerm_portable_foreign_targets); do
             i=$(sketerm_portable_artifact_name "$i")
-            install -Dm755 "zig-out/bin/$i" "$dest/usr/lib/sketerm/$i"
+            sketerm_install 755 "zig-out/bin/$i" "$dest/usr/lib/sketerm/$i"
         done
     fi
 
     if [ "$kind" = gui ]; then
-        install -Dm755 zig-out/bin/sketerm "$dest/usr/bin/sketerm"
+        sketerm_install 755 zig-out/bin/sketerm "$dest/usr/bin/sketerm"
         for i in files viewer editor web; do
             ln -f "$dest/usr/bin/sketerm" "$dest/usr/bin/sketerm-$i"
         done
 
-        if [ "$with_web" -eq 1 ]; then
-            install -Dm755 zig-out/bin/sketerm-webengine \
+        if [ "$with_web" -eq 1 ] && sketerm_is_macos; then
+            dist/macos-bundle.sh "$dest/usr/lib/sketerm" \
+                zig-out/bin/sketerm-webengine "$cef_lib" --copy
+        elif [ "$with_web" -eq 1 ]; then
+            sketerm_install 755 zig-out/bin/sketerm-webengine \
                 "$dest/usr/bin/sketerm-webengine"
         fi
 
-        for i in dev.sker.sketerm dev.sker.sketerm.files dev.sker.sketerm.viewer \
-                 dev.sker.sketerm.editor dev.sker.sketerm.web; do
-            install -Dm644 "data/$i.desktop" \
-                "$dest/usr/share/applications/$i.desktop"
-            install -Dm644 data/systemd/10-sketerm-oom.conf \
-                "$dest/usr/lib/systemd/user/app-$i@.service.d/10-sketerm-oom.conf"
-        done
+        if ! sketerm_is_macos; then
+            for i in dev.sker.sketerm dev.sker.sketerm.files dev.sker.sketerm.viewer \
+                     dev.sker.sketerm.editor dev.sker.sketerm.web; do
+                sketerm_install 644 "data/$i.desktop" \
+                    "$dest/usr/share/applications/$i.desktop"
+                sketerm_install 644 data/systemd/10-sketerm-oom.conf \
+                    "$dest/usr/lib/systemd/user/app-$i@.service.d/10-sketerm-oom.conf"
+            done
+            sketerm_install 644 data/sketerm.portal \
+                "$dest/usr/share/xdg-desktop-portal/portals/sketerm.portal"
+            sketerm_install_portal_service \
+                data/org.freedesktop.impl.portal.desktop.sketerm.service \
+                "$dest/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.sketerm.service" \
+                "$service_prefix"
+        fi
         # Icons are staged by glob, never by a hand-written list: a list is how
         # the bookmark button shipped as the text "Bookmark" for two releases.
         # dist/test-install.sh drift-tests the result against src/'s references.
@@ -272,39 +302,33 @@ sketerm_stage() {
                 "$dest/usr/share/icons/hicolor/scalable/$i" || return 1
         done
 
-        install -Dm644 data/sketerm.portal \
-            "$dest/usr/share/xdg-desktop-portal/portals/sketerm.portal"
-        sketerm_install_portal_service \
-            data/org.freedesktop.impl.portal.desktop.sketerm.service \
-            "$dest/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.sketerm.service" \
-            "$service_prefix"
-        install -Dm644 data/sample.layout "$dest/usr/share/sketerm/sample.layout"
+        sketerm_install 644 data/sample.layout "$dest/usr/share/sketerm/sample.layout"
         # opencode plugin that pushes `sketerm mcp` sub-agent events into
         # the orchestrating session (docs/mcp.md, Sub-agents).
-        install -Dm644 data/opencode/sketerm-agents.js \
+        sketerm_install 644 data/opencode/sketerm-agents.js \
             "$dest/usr/share/sketerm/opencode/sketerm-agents.js"
 
         for i in crt crt-lottes crt-easymode zfast-crt; do
-            install -Dm644 "data/shaders/$i.glsl" \
+            sketerm_install 644 "data/shaders/$i.glsl" \
                 "$dest/usr/share/sketerm/shaders/$i.glsl"
         done
-        install -Dm644 data/shaders/README "$dest/usr/share/sketerm/shaders/README"
+        sketerm_install 644 data/shaders/README "$dest/usr/share/sketerm/shaders/README"
     fi
 
-    install -Dm644 LICENSE "$dest/usr/share/licenses/$license_name/LICENSE"
-    install -Dm644 data/sample.conf "$dest/usr/share/sketerm/sample.conf"
+    sketerm_install 644 LICENSE "$dest/usr/share/licenses/$license_name/LICENSE"
+    sketerm_install 644 data/sample.conf "$dest/usr/share/sketerm/sample.conf"
 
-    install -Dm644 data/shell-integration/sketerm.bash \
+    sketerm_install 644 data/shell-integration/sketerm.bash \
         "$dest/usr/share/sketerm/shell-integration/sketerm.bash"
-    install -Dm644 data/shell-integration/sketerm.zsh \
+    sketerm_install 644 data/shell-integration/sketerm.zsh \
         "$dest/usr/share/sketerm/shell-integration/sketerm.zsh"
-    install -Dm644 data/shell-integration/sketerm.fish \
+    sketerm_install 644 data/shell-integration/sketerm.fish \
         "$dest/usr/share/sketerm/shell-integration/sketerm.fish"
-    install -Dm644 data/shell-integration/zsh/.zshenv \
+    sketerm_install 644 data/shell-integration/zsh/.zshenv \
         "$dest/usr/share/sketerm/shell-integration/zsh/.zshenv"
-    install -Dm644 data/shell-integration/bash/sketerm-rc.bash \
+    sketerm_install 644 data/shell-integration/bash/sketerm-rc.bash \
         "$dest/usr/share/sketerm/shell-integration/bash/sketerm-rc.bash"
-    install -Dm644 data/shell-integration/fish-xdg/fish/vendor_conf.d/sketerm.fish \
+    sketerm_install 644 data/shell-integration/fish-xdg/fish/vendor_conf.d/sketerm.fish \
         "$dest/usr/share/sketerm/shell-integration/fish-xdg/fish/vendor_conf.d/sketerm.fish"
 
     if [ -n "$tic_bin" ]; then

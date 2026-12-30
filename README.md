@@ -83,7 +83,7 @@ libadwaita, FreeType, HarfBuzz, Fontconfig, FriBidi, libepoxy and libvpx.
 ```bash
 git clone https://github.com/skerit/sketerm
 cd sketerm/dist
-./install.sh            # Arch: pacman package. Debian/Ubuntu: .deb. Otherwise: /usr/local
+./install.sh            # Arch: pacman package. Debian/Ubuntu: .deb. macOS: ~/.local. Otherwise: /usr/local
 ```
 
 `./install.sh --deps` installs the build dependencies first (except Zig on

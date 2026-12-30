@@ -653,8 +653,9 @@ one on PATH). `/opt/homebrew/bin` must be on PATH (pkg-config lives there).
   preserve the runtime dir (it is `removeTreeBestEffort`'d on exit) so
   `mux.log` survives a failing run. Also worth checking fd exhaustion
   across repeated denied captures.
-- The GUI itself runs from `zig-out/bin` (no `.app` bundle or
-  packaging for it yet). The CEF helper IS assembled as
+- The GUI is a plain program, no `.app` bundle: from `zig-out/bin`, or
+  installed with `dist/install.sh` (`~/.local`, docs/packaging.md; run
+  `zig build fetch-cef` first for the browser). The CEF helper IS assembled as
   `zig-out/sketerm-webengine.app`, because Chromium launches its
   renderer/GPU helpers from a bundle (`docs/cef-macos.md`).
 - Cmd-vs-Ctrl: done in the second wave above (app chords on Command,
