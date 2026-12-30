@@ -25162,3 +25162,17 @@ is `zig fmt`-clean under 0.16.
   asked a web page before its client was set, and every page opened in a window crashed it; only
   the whole round found that. No rig checks the label over a web page yet.
 - Not covered: `ssh` typed in a local terminal, where the computer is not reliably known.
+
+## 2026-12-30: a page keeps the keyboard focus when it goes to another page
+
+- A page shown over `web_stream`, or in a browser pane, painted no text cursor after going to
+  another page, though typing went on. CEF before 156 (the pinned one is 151) tells Chromium that a
+  windowless view never has the focus, so the next page got none; 158, which the Arch package uses,
+  hands it on, but also to a page that was left. The helper now keeps the last word on the focus and
+  gives it to every new page (`cefhost/focus.zig`, fact `web_stream_focus_kept`).
+- The word of the window and that of a guest (a stream, a Watch pane, an assistant) are kept apart.
+  The window's decides; a guest's ends with the guest.
+- An assistant that clicks or types in a page the user has left gets the focus events it always got.
+  The first version refused them, and only a review saw it; `WEB_LEFT` and `WEBSTREAM` check it now.
+- Open: a blur sent to a view that was discarded to save memory is not remembered.
+- `HEADFUL` fails with CEF 158, on the version before this too.
