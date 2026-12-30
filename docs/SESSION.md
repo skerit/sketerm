@@ -25143,3 +25143,22 @@ is `zig fmt`-clean under 0.16.
 - The ledger behind it (`+sent.ledger`) only follows ordinary mail; it never decides whether a
   message is delivered. The first version let it, and lost mail of sessions that moved to another
   computer and back.
+
+## 2026-12-30: a terminal names the computer it is on
+
+- A pane whose session runs on another computer starts its title bar with that computer's name, on
+  a label in the bar's own two colours, swapped, so it reads on any colour the user picks. It has
+  its bar also with `show_titlebar` off. A pane of this computer is as it was. `hosts.zig` decides
+  what a computer is called, for the label and for Computers and Sessions alike.
+- A click on it opens a popover (`hostpop.zig`): system, uptime, address, IP, the three gauges,
+  its files in the folder of the terminal, and Computers and Sessions. It asks only over the
+  connection the terminal has, so looking costs no login; a lost connection leaves the last
+  values, in grey.
+- `machine.ip` in the `.list` reply is new: the address of the interface the default route uses,
+  read from what the kernel keeps. An older daemon has none and the line is left out. The code for
+  macOS compiles but never ran on a Mac.
+- `mux_cli.parseWelcome` strips control characters from what a computer says of itself.
+- A face tells which computer its content is from (`paneface.Slot.computer`). The first version
+  asked a web page before its client was set, and every page opened in a window crashed it; only
+  the whole round found that. No rig checks the label over a web page yet.
+- Not covered: `ssh` typed in a local terminal, where the computer is not reliably known.
