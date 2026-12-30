@@ -1823,6 +1823,10 @@ pub const Machine = struct {
     /// network. `disk_free` is what the user may still write.
     disk_total: ?u64 = null,
     disk_free: ?u64 = null,
+    /// Its address on its own network, of the interface its default route
+    /// uses: IPv4 before IPv6, never a loopback or link-local one. "" = it
+    /// has none, or its daemon is older than this member.
+    ip: []const u8 = "",
 };
 
 /// The coding assistant that runs in a session, as it registered with the

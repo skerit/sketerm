@@ -11,30 +11,35 @@ const clock = @import("../util/clock.zig");
 const env = @import("../util/env.zig");
 const mounts = @import("../util/mounts.zig");
 const platform = @import("../util/platform.zig");
+const publicaddr = @import("../util/publicaddr.zig");
+const publicdial = @import("../util/publicdial.zig");
 const strz = @import("../util/strz.zig");
 const wire = @import("wire.zig");
 
 /// The least time between two samples of the processors.
 const CPU_EVERY_MS: i64 = 1000;
-/// The least time between two looks at the disk, each of which reads the mount table.
-const DISK_EVERY_MS: i64 = 10_000;
+/// The least time between two looks at what seldom changes: the disk, each of which reads the
+/// mount table, and the network.
+const SELDOM_MS: i64 = 10_000;
 
 /// What a broker keeps between two replies.
 pub const Sampler = struct {
     boot_ms: ?i64 = null,
     cpu: Cpu = .{},
     disk: Space = .{},
-    /// Monotonic ms of the last look at the disk; 0 = never.
-    disk_ms: i64 = 0,
+    ip: ?Ip = null,
+    /// Monotonic ms of the last look at `disk` and `ip`; 0 = never.
+    seldom_ms: i64 = 0,
 
     /// The computer now. Its strings live in `arena`.
     /// @param daemon_ms wall ms this broker started, 0 = unknown.
     pub fn read(self: *Sampler, arena: std.mem.Allocator, sock_path: []const u8, daemon_ms: i64) wire.Machine {
         const now = clock.nowMs();
         if (self.boot_ms == null) self.boot_ms = keptBootMs(sock_path);
-        if (self.disk_ms == 0 or now - self.disk_ms >= DISK_EVERY_MS) {
+        if (self.seldom_ms == 0 or now - self.seldom_ms >= SELDOM_MS) {
             self.disk = homeSpace();
-            self.disk_ms = now;
+            self.ip = ownAddress();
+            self.seldom_ms = now;
         }
         const cores = c.sysconf(c._SC_NPROCESSORS_ONLN);
         const mem = memory();
@@ -52,6 +57,7 @@ pub const Sampler = struct {
             .swap_free = mem.swap_free,
             .disk_total = self.disk.total,
             .disk_free = self.disk.free,
+            .ip = if (self.ip) |ip| ipText(arena, ip) else "",
         };
     }
 };
@@ -394,6 +400,150 @@ const Holder = struct {
     }
 };
 
+// ── address ──────────────────────────────────────────────────────
+
+const Ip = publicaddr.Ip;
+
+/// Where others on its network reach this computer: the address of the interface its default route
+/// uses, IPv4 before IPv6; null when it has none. This only reads what the kernel keeps.
+fn ownAddress() ?Ip {
+    if (platform.is_macos) return routedFrom(c.AF_INET) orelse routedFrom(c.AF_INET6);
+    var text: [64 * 1024]u8 = undefined;
+    var name: [64]u8 = undefined;
+    const on = defaultInterface(&text, &name) orelse return null;
+    if (ipv4On(on)) |ip| return .{ .v4 = ip };
+    const list = platform.readFileStart("/proc/net/if_inet6", &text) orelse return null;
+    return .{ .v6 = ipv6On(list, on) orelse return null };
+}
+
+/// The interface of the default route, that of IPv4 first, into `name`; `text` is room to read.
+fn defaultInterface(text: []u8, name: *[64]u8) ?[]const u8 {
+    for ([_]struct { [*:0]const u8, Routes }{ .{ "/proc/net/route", .v4 }, .{ "/proc/net/ipv6_route", .v6 } }) |file| {
+        const on = defaultRoute(platform.readFileStart(file[0], text) orelse continue, file[1]) orelse continue;
+        if (on.len > name.len) continue;
+        @memcpy(name[0..on.len], on);
+        return name[0..on.len];
+    }
+    return null;
+}
+
+/// Where the kernel's two lists of routes have what is asked of a route.
+const Routes = struct {
+    to: usize,
+    /// The mask of `to`, or its length.
+    mask: usize,
+    metric: usize,
+    metric_base: u8,
+    flags: usize,
+    on: usize,
+
+    const v4: Routes = .{ .on = 0, .to = 1, .flags = 3, .metric = 6, .metric_base = 10, .mask = 7 };
+    const v6: Routes = .{ .to = 0, .mask = 1, .metric = 5, .metric_base = 16, .flags = 8, .on = 9 };
+};
+
+/// The interface of the default route in `text`, of several the one with the lowest metric.
+fn defaultRoute(text: []const u8, at: Routes) ?[]const u8 {
+    const UP = 0x1;
+    const REJECT = 0x200;
+    var best: ?struct { on: []const u8, metric: u32 } = null;
+    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        var row: [10][]const u8 = undefined;
+        var words = std.mem.tokenizeAny(u8, line, " \t");
+        var n: usize = 0;
+        while (n < row.len) : (n += 1) row[n] = words.next() orelse break;
+        if (n <= @max(at.on, at.mask)) continue;
+        if (std.mem.indexOfNone(u8, row[at.to], "0") != null or std.mem.indexOfNone(u8, row[at.mask], "0") != null) continue;
+        const flags = std.fmt.parseInt(u32, row[at.flags], 16) catch continue;
+        if (flags & UP == 0 or flags & REJECT != 0) continue;
+        const metric = std.fmt.parseInt(u32, row[at.metric], at.metric_base) catch continue;
+        if (best == null or metric < best.?.metric) best = .{ .on = row[at.on], .metric = metric };
+    }
+    return if (best) |b| b.on else null;
+}
+
+/// The first IPv4 address of an interface.
+fn ipv4On(on: []const u8) ?[4]u8 {
+    var own = publicdial.Own.read();
+    defer own.deinit();
+    var it: ?*c.struct_ifaddrs = @ptrCast(own.list);
+    while (it) |i| : (it = i.ifa_next) {
+        if (!std.mem.eql(u8, std.mem.span(i.ifa_name orelse continue), on)) continue;
+        const ip = publicdial.ipOf(@ptrCast(@alignCast(i.ifa_addr orelse continue))) orelse continue;
+        if (ip == .v4 and reachable(ip)) return ip.v4;
+    }
+    return null;
+}
+
+/// The IPv6 address of an interface that lasts longest, in /proc/net/if_inet6, whose order says
+/// nothing: one it was given before one it made up for a day, one of the internet before one of
+/// this network alone.
+fn ipv6On(text: []const u8, on: []const u8) ?[16]u8 {
+    const TEMPORARY = 0x01;
+    const REFUSED = 0x08;
+    const DEPRECATED = 0x20;
+    const TENTATIVE = 0x40;
+    const Found = struct { rank: u8, ip: [16]u8 };
+    var best: ?Found = null;
+    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        var row: [6][]const u8 = undefined;
+        var words = std.mem.tokenizeScalar(u8, line, ' ');
+        for (&row) |*w| w.* = words.next() orelse break;
+        if (row[5].len == 0 or !std.mem.eql(u8, row[5], on)) continue;
+        var found: Found = .{ .rank = 0, .ip = undefined };
+        if (row[0].len != 32) continue;
+        _ = std.fmt.hexToBytes(&found.ip, row[0]) catch continue;
+        const flags = std.fmt.parseInt(u32, row[4], 16) catch continue;
+        if (!reachable(.{ .v6 = found.ip }) or flags & (REFUSED | TENTATIVE) != 0) continue;
+        if (flags & (TEMPORARY | DEPRECATED) != 0) found.rank += 2;
+        if (found.ip[0] & 0xfe == 0xfc) found.rank += 1;
+        if (best) |b| if (b.rank < found.rank or (b.rank == found.rank and std.mem.order(u8, &b.ip, &found.ip) != .gt)) continue;
+        best = found;
+    }
+    return if (best) |b| b.ip else null;
+}
+
+/// Whether another computer can have a use for `ip`: it is no loopback and no link-local one.
+fn reachable(ip: Ip) bool {
+    return switch (ip) {
+        .v4 => |b| b[0] != 0 and b[0] != 127 and !(b[0] == 169 and b[1] == 254),
+        .v6 => |b| !std.mem.allEqual(u8, b[0..15], 0) and !(b[0] == 0xfe and b[1] & 0xc0 == 0x80),
+    };
+}
+
+/// The address what goes to the internet leaves from. A datagram socket sends nothing when it is
+/// connected; the kernel only looks for the way.
+fn routedFrom(family: c_int) ?Ip {
+    const fd = c.socket(family, c.SOCK_DGRAM, 0);
+    if (fd < 0) return null;
+    defer _ = c.close(fd);
+    var to: extern union { any: c.struct_sockaddr, v4: c.struct_sockaddr_in, v6: c.struct_sockaddr_in6 } = undefined;
+    @memset(std.mem.asBytes(&to), 0);
+    to.any.sa_family = @intCast(family);
+    // Addresses kept for documentation, which nobody has.
+    if (family == c.AF_INET) {
+        to.v4.sin_port = std.mem.nativeToBig(u16, 9);
+        std.mem.asBytes(&to.v4.sin_addr)[0..4].* = .{ 192, 0, 2, 1 };
+    } else {
+        to.v6.sin6_port = std.mem.nativeToBig(u16, 9);
+        std.mem.asBytes(&to.v6.sin6_addr)[0..16].* = publicaddr.ipLiteral("2001:db8::1").?.v6;
+    }
+    var len: c.socklen_t = if (family == c.AF_INET) @sizeOf(c.struct_sockaddr_in) else @sizeOf(c.struct_sockaddr_in6);
+    if (c.connect(fd, &to.any, len) != 0 or c.getsockname(fd, &to.any, &len) != 0) return null;
+    const ip = publicdial.ipOf(@ptrCast(&to.any)) orelse return null;
+    return if (reachable(ip)) ip else null;
+}
+
+fn ipText(arena: std.mem.Allocator, ip: Ip) []const u8 {
+    var buf: [64]u8 = undefined;
+    const text = switch (ip) {
+        .v4 => |*b| c.inet_ntop(c.AF_INET, b, &buf, buf.len),
+        .v6 => |*b| c.inet_ntop(c.AF_INET6, b, &buf, buf.len),
+    } orelse return "";
+    return textOf(arena, std.mem.span(@as([*:0]const u8, @ptrCast(text))));
+}
+
 // ── macOS ────────────────────────────────────────────────────────
 
 /// macOS: the value of a sysctl, into `buf`.
@@ -528,6 +678,64 @@ test "the boot time is asked once for a run of the computer, and again after a r
     try t.expectEqual(@as(?i64, null), bootMsOf("run 12", "run"));
     try t.expectEqual(@as(?i64, null), bootMsOf("run2 12\n", "run"));
     try t.expectEqual(@as(?i64, 12), bootMsOf("run 12\n", "run"));
+}
+
+test "the default route is the one with the lowest metric that leads somewhere" {
+    const real = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n" ++
+        "tun0\t00000000\t00000000\t0001\t0\t0\t900\t00000000\t0\t0\t0\n" ++
+        "wlan0\t00000000\t010200C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n" ++
+        // Down, a refusal, a network, and half of the internet, as a tunnel takes it.
+        "eth1\t00000000\t010200C0\t0002\t0\t0\t1\t00000000\t0\t0\t0\n" ++
+        "*\t00000000\t00000000\t0201\t0\t0\t5\t00000000\t0\t0\t0\n" ++
+        "docker0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n" ++
+        "tun1\t00000000\t010200C0\t0003\t0\t0\t0\t00000080\t0\t0\t0\n";
+    try t.expectEqualStrings("wlan0", defaultRoute(real, .v4).?);
+    try t.expectEqual(@as(?[]const u8, null), defaultRoute("Iface\tDestination\n", .v4));
+    try t.expectEqual(@as(?[]const u8, null), defaultRoute("wlan0\t00000000\t0\t0003\n", .v4));
+
+    const none = &@as([32]u8, @splat('0'));
+    const routes = "2a020578000000000000000000000000 40 " ++ none ++ " 00 " ++ none ++ " 00000100 00000001 00000000 00000001    wlan0\n" ++
+        none ++ " 00 " ++ none ++ " 00 fe800000000000000000000000000001 00000400 00000003 00000000 00000003     eth0\n" ++
+        none ++ " 00 " ++ none ++ " 00 fe800000000000000000000000000002 00000064 00000003 00000000 00000003     eth1\n" ++
+        none ++ " 00 " ++ none ++ " 00 " ++ none ++ " 00000001 00000001 00000000 00200200       lo\n";
+    try t.expectEqualStrings("eth1", defaultRoute(routes, .v6).?);
+}
+
+test "of an interface's IPv6 addresses the one that stays, and never one of the link or this computer only" {
+    const LINK = "fe800000000000000cb03afffe97e53e 02 40 20 80     eth0\n";
+    const NETWORK = "fd7cff7cdf790000a2551678d8a40498 02 40 00 00     eth0\n";
+    const FOR_A_DAY = "20010db8000400070000000000000099 02 40 00 01     eth0\n";
+    const OLD = "20010db8000400070000000000000001 02 40 00 20     eth0\n";
+    const TAKEN = "20010db8000400070000000000000002 02 40 00 c8     eth0\n";
+    const STAYS = "20010db8000400070000000000000014 02 40 00 80     eth0\n";
+    const OTHER = "20010db8000400070000000000000003 03 40 00 80     eth1\n";
+    const ALONE = "00000000000000000000000000000001 01 80 10 80       lo\n";
+    const all = LINK ++ NETWORK ++ FOR_A_DAY ++ OLD ++ TAKEN ++ STAYS ++ OTHER ++ ALONE;
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try t.expectEqualStrings("2001:db8:4:7::14", ipText(arena, .{ .v6 = ipv6On(all, "eth0").? }));
+    try t.expectEqualStrings("fd7c:ff7c:df79:0:a255:1678:d8a4:498", ipText(arena, .{ .v6 = ipv6On(LINK ++ FOR_A_DAY ++ NETWORK, "eth0").? }));
+    try t.expectEqualStrings("2001:db8:4:7::99", ipText(arena, .{ .v6 = ipv6On(LINK ++ FOR_A_DAY, "eth0").? }));
+    try t.expectEqual(@as(?[16]u8, null), ipv6On(LINK ++ TAKEN ++ OTHER, "eth0"));
+    try t.expectEqual(@as(?[16]u8, null), ipv6On(all, "lo"));
+    try t.expectEqual(@as(?[16]u8, null), ipv6On("junk\n\n1 2 3 4 5 eth0\n", "eth0"));
+
+    try t.expect(reachable(.{ .v4 = .{ 192, 0, 2, 14 } }));
+    for ([_][4]u8{ .{ 127, 0, 0, 1 }, .{ 169, 254, 7, 7 }, .{ 0, 0, 0, 0 } }) |ip| try t.expect(!reachable(.{ .v4 = ip }));
+}
+
+test "the address of this computer is one it has, asked for in either way" {
+    for ([_]?Ip{ ownAddress(), routedFrom(c.AF_INET), routedFrom(c.AF_INET6) }) |found| {
+        const ip = found orelse continue;
+        try t.expect(reachable(ip));
+        var own = publicdial.Own.read();
+        defer own.deinit();
+        var it: ?*c.struct_ifaddrs = @ptrCast(own.list);
+        while (it) |i| : (it = i.ifa_next) {
+            if ((publicdial.ipOf(@ptrCast(@alignCast(i.ifa_addr orelse continue))) orelse continue).eql(ip)) break;
+        } else return error.TestUnexpectedResult;
+    }
 }
 
 /// Read `table` instead of the real mount table while `check` runs.

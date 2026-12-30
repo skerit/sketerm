@@ -10,6 +10,8 @@ const muxclient = @import("mux/client.zig");
 const muxrig = @import("smoke/muxrig.zig");
 const pathz = @import("util/pathz.zig");
 const platform = @import("util/platform.zig");
+const publicaddr = @import("util/publicaddr.zig");
+const publicdial = @import("util/publicdial.zig");
 const shellintegration = @import("util/shellintegration.zig");
 const wire = @import("mux/wire.zig");
 
@@ -101,6 +103,19 @@ fn checkMachine(m: mux_cli.Machine) void {
     if ((m.disk_total == null) != (m.disk_free == null)) fail("machine: half of the disk is known");
     if (m.disk_total) |disk| if (disk < m.disk_free.?) fail("machine: more disk free than there is");
     if (m.cpu_pct) |pct| if (pct > 100) fail("machine: more than all processors busy");
+    // A computer without a network has none.
+    if (m.ip.len > 0 and !isOurs(publicaddr.ipLiteral(m.ip) orelse fail("machine: its address is no address"))) fail("machine: its address is not one of this computer");
+}
+
+fn isOurs(ip: publicaddr.Ip) bool {
+    var own = publicdial.Own.read();
+    defer own.deinit();
+    var it: ?*c.struct_ifaddrs = @ptrCast(own.list);
+    while (it) |i| : (it = i.ifa_next) {
+        const at = publicdial.ipOf(@ptrCast(@alignCast(i.ifa_addr orelse continue))) orelse continue;
+        if (at.eql(ip)) return !std.mem.eql(u8, std.mem.span(i.ifa_name), "lo");
+    }
+    return false;
 }
 
 pub fn run(allocator: std.mem.Allocator, sock_path: []const u8) void {
@@ -126,7 +141,7 @@ pub fn run(allocator: std.mem.Allocator, sock_path: []const u8) void {
         if (later.boot_ms.? != m.boot_ms.? or later.daemon_ms.? != m.daemon_ms.?) fail("a start time moved between two lists");
         if (later.cpu_pct == null) fail("no processor share after two samples");
     }
-    std.debug.print("smoke-mux: facts: {s}, {s}, up {d} s, {d} processors ok\n", .{ m.hostname, m.os, @divTrunc(clock.wallMs() - m.boot_ms.?, 1000), m.cores.? });
+    std.debug.print("smoke-mux: facts: {s}, {s}, up {d} s, {d} processors, at {s} ok\n", .{ m.hostname, m.os, @divTrunc(clock.wallMs() - m.boot_ms.?, 1000), m.cores.?, if (m.ip.len > 0) m.ip else "no address" });
 
     // What each session was started with, and when.
     const before = clock.wallMs();

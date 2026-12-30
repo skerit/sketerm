@@ -593,7 +593,8 @@ either side of a version step parses.
 
 **`machine`** (`src/mux/machinefacts.zig`, kept between replies in `Daemon.machine`):
 `hostname`, `os`, `boot_ms`, `daemon_ms`, `cores`, `load_x100` (1, 5 and 15 minutes, times 100),
-`cpu_pct`, `mem_total`/`mem_available`, `swap_total`/`swap_free`, `disk_total`/`disk_free` (bytes).
+`cpu_pct`, `mem_total`/`mem_available`, `swap_total`/`swap_free`, `disk_total`/`disk_free` (bytes),
+`ip`.
 - `boot_ms` identifies a run of the computer: equal means it did not restart. Asked anew it would
   move whenever the wall clock is set, so it is computed once and kept in `<socket>.boot` beside
   the kernel's boot id and the start of process 1; a broker that takes over reads it there. A
@@ -605,6 +606,13 @@ either side of a version step parses.
   at a time and each part is checked against the mount table (`util/mounts.zig`) BEFORE it is
   touched; anything but a `LOCAL_FS` leaves the numbers null. A file system missing from that list
   is a line to add, not a reason to turn the list around.
+- `ip` is the address of the interface the default route uses, IPv4 before IPv6, never a loopback
+  or link-local one, and "" when that leaves none. It is looked at with the disk, from what the
+  kernel keeps: no name is looked up and nothing is sent. Linux reads the main table
+  (`/proc/net/route`, then `ipv6_route`), so under a VPN that has its own table or takes the
+  internet in two halves it stays the address on the network the computer is in. macOS connects a
+  datagram socket and asks which address it got, which is the VPN's there. `ip` has no capability
+  flag: a daemon from before it leaves the member out, which reads as "" and shows nothing.
 - macOS answers through sysctl, `getloadavg` and `host_statistics`; none of it has been read on
   real hardware yet.
 
