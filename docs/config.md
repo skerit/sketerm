@@ -537,7 +537,7 @@ They are still accepted and ignored, so old files do not warn; use
 | `new_tab_after_current` | bool | `false` | Insert new tabs after the focused one instead of appending. In the tab tree a new tab is always at the top level, never a child: with this on it comes right after the whole tree the focused tab is in, otherwise at the end. That holds for the pages of a browser too. What a page opens itself (a link in a new tab, a popup, Duplicate) stays its child. |
 | `new_tab_split` | bool | `false` | A new tab from the "+" buttons or the `new_tab` keybind opens split into two side-by-side panes. Tabs opened by other paths (CLI, layout restore, duplicate, profile picker) are unaffected. |
 | `confirm_close` | enum | `multiple` | `never`, `multiple` (only when more than one pane is being lost), `always` |
-| `show_titlebar` | bool | `false` | Per-pane title bar carrying the OSC 0/1/2 title. A pane on another computer shows it whatever this says: its bar names that computer before the title (`docs/computers.md`). |
+| `show_titlebar` | bool | `false` | Per-pane title bar carrying the OSC 0/1/2 title. A pane on another computer shows it whatever this says: its bar names that computer before the title, and a click on the name tells how it is doing (`docs/computers.md`). |
 | `title_active_fg` | colour | `#ffffff` | |
 | `title_active_bg` | colour | `#c80003` | |
 | `title_inactive_fg` | colour | `#000000` | |

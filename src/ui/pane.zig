@@ -489,7 +489,13 @@ pub const Pane = struct {
         const installDrag = @import("panechrome.zig").installDrag;
         installDrag(tb_label_w);
         c.gtk_widget_set_tooltip_text(tb_label_w, "Drag onto another pane to swap positions");
-        installDrag(tb_host.root);
+        installDrag(tb_host.label);
+        // A press that ends where it began, and is no drag to another pane.
+        const tb_host_click = c.gtk_gesture_click_new();
+        c.gtk_gesture_single_set_button(@ptrCast(tb_host_click), 1);
+        _ = c.g_signal_connect_data(tb_host_click, "released", @ptrCast(&onComputerClicked), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
+        c.gtk_widget_add_controller(tb_host.label, @ptrCast(tb_host_click));
+        c.gtk_widget_set_cursor_from_name(tb_host.label, "pointer");
         c.gtk_widget_set_hexpand(wrap, 1);
         c.gtk_widget_set_vexpand(wrap, 1);
         c.gtk_box_append(@ptrCast(wrap), tb_box);
@@ -1004,6 +1010,14 @@ pub const Pane = struct {
     pub fn focusFace(self: *Pane) void {
         if (self.faces.raised()) |slot| return slot.grabFocus();
         _ = c.gtk_widget_grab_focus(@ptrCast(self.surface.area));
+    }
+
+    /// Its title bar grey and its terminal dimmed as configured: the
+    /// keyboard is somewhere else.
+    pub fn lookInactive(self: *Pane) void {
+        self.setTitlebarActive(false);
+        self.surface.stopBlinkTimer();
+        self.surface.setFocused(false);
     }
 
     /// `focusFace` for a pane that comes to the front, unless the
@@ -2747,14 +2761,29 @@ fn paneMenuPrePopup(ctx: ?*anyopaque, group: *c.GSimpleActionGroup, x: f64, y: f
 /// Click on the per-pane title bar. Focuses the underlying GLArea
 /// so the running shell receives keystrokes — without this, clicking
 /// the bar would just trap focus on the (un-focusable) Box.
-fn onTitlebarClicked(_: *c.GtkGestureClick, n_press: c_int, _: f64, _: f64, user: ?*anyopaque) callconv(.c) void {
+fn onTitlebarClicked(g: *c.GtkGestureClick, n_press: c_int, _: f64, _: f64, user: ?*anyopaque) callconv(.c) void {
     const self = cast.userData(Pane, user);
+    if (!onBar(g)) return;
     self.focusFace();
     // Double-click → dispatch the menu's `set_pane_title` action
     // (same path as the right-click "Set Pane Title…" entry).
     if (n_press == 2) {
         paneMenuSink(@ptrCast(self), .set_pane_title);
     }
+}
+
+/// Whether a press is on the title bar itself. GTK hands one in a popover on
+/// to everything the popover hangs from.
+fn onBar(g: *c.GtkGestureClick) bool {
+    const widget = c.gtk_event_controller_get_widget(@ptrCast(@alignCast(g))) orelse return false;
+    const event = c.gtk_event_controller_get_current_event(@ptrCast(@alignCast(g))) orelse return false;
+    return c.gdk_event_get_surface(event) == c.gtk_native_get_surface(c.gtk_widget_get_native(widget));
+}
+
+fn onComputerClicked(_: *c.GtkGestureClick, _: c_int, x: f64, y: f64, user: ?*anyopaque) callconv(.c) void {
+    const self = cast.userData(Pane, user);
+    const badge = if (self.titlebar.host) |*b| b else return;
+    if (c.gtk_widget_contains(badge.label, x, y) != 0) @import("hostpop.zig").open(self, badge.root, badge.label);
 }
 
 /// Right-click on the per-pane titlebar → the pane's context menu.
@@ -2765,6 +2794,7 @@ fn onTitlebarClicked(_: *c.GtkGestureClick, n_press: c_int, _: f64, _: f64, user
 fn onTitlebarRightClicked(g: *c.GtkGestureClick, _: c_int, x: f64, y: f64, user: ?*anyopaque) callconv(.c) void {
     const self = cast.userData(Pane, user);
     const widget = c.gtk_event_controller_get_widget(@ptrCast(@alignCast(g))) orelse return;
+    if (!onBar(g)) return;
     if (self.nonTerminalFaceVisible()) {
         _ = c.gtk_gesture_set_state(@ptrCast(g), c.GTK_EVENT_SEQUENCE_CLAIMED);
         return @import("panechrome.zig").faceMenu(self, widget, x, y);
@@ -2814,11 +2844,8 @@ fn onFocusLeave(_: *c.GtkEventControllerFocus, user: ?*anyopaque) callconv(.c) v
     self.terminal.screen.cursor_blink_on = true;
     self.terminal.screen.dirty = true;
     c.gtk_gl_area_queue_render(@ptrCast(self.surface.area));
-    // Per-pane titlebar: grey (inactive) when focus leaves.
-    self.setTitlebarActive(false);
-    // Inactive-pane dimming: apply the configured factors.
-    self.surface.stopBlinkTimer();
-    self.surface.setFocused(false);
+    // It still is the pane one is in while its own popover has the keyboard.
+    if (!@import("hostpop.zig").isOpenOn(self.id)) self.lookInactive();
 }
 
 fn onMotion(g: *c.GtkEventControllerMotion, x: f64, y: f64, user: ?*anyopaque) callconv(.c) void {

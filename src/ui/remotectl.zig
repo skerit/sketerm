@@ -825,6 +825,11 @@ pub fn ipcDispatch(self: *Window, req: ipc_protocol.Request, out: *std.ArrayList
         var json: std.Io.Writer.Allocating = .init(arena);
         try @import("../ipc/machines_cli.zig").writeJson(arena, &json.writer, try machinewatch.build(arena));
         try out.print(allocator, "{{\"ok\":true,\"computers\":{s}}}\n", .{json.written()});
+    } else if (eql(u8, req.cmd, "computer-popover")) {
+        // What a click on a pane's computer label shows now; null = nothing.
+        var arena_state: std.heap.ArenaAllocator = .init(allocator);
+        defer arena_state.deinit();
+        try ipc_protocol.writeOk(out, allocator, "popover", try @import("hostpop.zig").shown(arena_state.allocator()));
     } else if (eql(u8, req.cmd, "new-tab")) {
         const target = activeOrSelf(self);
         var title_buf: [256:0]u8 = undefined;

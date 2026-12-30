@@ -641,6 +641,59 @@ fn size(arena: std.mem.Allocator, bytes: u64) error{OutOfMemory}![]const u8 {
     return arena.dupe(u8, format.fmtSize(&buf, bytes));
 }
 
+/// What sketerm knows of a computer from a terminal that runs on it.
+pub const Contact = struct {
+    /// The connection of a session there is up.
+    up: bool,
+    /// That connection can be asked about the whole computer.
+    asks: bool,
+    /// The last question got no answer.
+    failed: bool = false,
+    /// Its last answer is recent enough to be how it is now.
+    fresh: bool = false,
+    /// What it said last, if anything since sketerm was started.
+    facts: ?mux_cli.Machine = null,
+    /// When it last answered; 0 = never.
+    seen_ms: i64 = 0,
+
+    fn link(self: *const Contact) Link {
+        if (self.asks) return if (self.failed) .silent else if (self.fresh) .answers else .asking;
+        return if (self.up or (self.fresh and !self.failed)) .answers else .silent;
+    }
+};
+
+/// One computer in short, for the label of a terminal on it.
+pub const Brief = struct {
+    link: Link,
+    /// `machineText`; "" = nothing to say.
+    line: []const u8 = "",
+    ip: []const u8 = "",
+    meters: []const Meter = &.{},
+    /// `ip` and `meters` are what it said when it was last seen.
+    old: bool = false,
+    /// Its daemon is too old to say how it is doing.
+    mute: bool = false,
+};
+
+/// Everything returned borrows from `of.facts` or lives in the arena.
+pub fn brief(arena: std.mem.Allocator, of: *const Contact, now_ms: i64) error{OutOfMemory}!Brief {
+    const link = of.link();
+    const facts: ?mux_cli.Machine = switch (link) {
+        .answers => if (of.fresh and !of.failed) of.facts else null,
+        .silent => of.facts,
+        .asking => null,
+    };
+    const m: Machine = .{ .host = "", .label = "", .here = false, .link = link, .facts = facts, .seen_ms = of.seen_ms };
+    return .{
+        .link = link,
+        .line = machineText(try arena.alloc(u8, 400), &m, now_ms),
+        .ip = if (facts) |f| f.ip else "",
+        .meters = if (facts) |*f| try meters(arena, f) else &.{},
+        .old = link == .silent,
+        .mute = link == .answers and facts == null,
+    };
+}
+
 /// The words a search finds a session by, its computer's included.
 pub fn haystack(arena: std.mem.Allocator, m: *const Machine, r: *const Row, now_ms: i64) error{OutOfMemory}![]const u8 {
     var buf: [96]u8 = undefined;
@@ -1129,6 +1182,56 @@ test "gauges say what is used, and leave out what is not known" {
     try t.expectEqualStrings("100%", over[0].text);
     try t.expectEqual(Level.high, over[0].level);
     try t.expectEqual(@as(usize, 0), (try meters(arena, &.{})).len);
+}
+
+test "a computer in short: how it is now, how it was, or that it cannot say" {
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const MINUTE = 60_000;
+    const NOW = 100 * DAY;
+    const gb: u64 = 1_000_000_000;
+    const facts: mux_cli.Machine = .{ .os = "Debian GNU/Linux 13 (trixie)", .boot_ms = NOW - 12 * DAY, .cpu_pct = 37, .mem_total = 64 * gb, .mem_available = 40 * gb, .ip = "192.0.2.14" };
+
+    const now = try brief(arena, &.{ .up = true, .asks = true, .fresh = true, .facts = facts, .seen_ms = NOW }, NOW);
+    try t.expectEqual(Link.answers, now.link);
+    try t.expectEqualStrings("Debian GNU/Linux 13 (trixie), up 12 days", now.line);
+    try t.expectEqualStrings("192.0.2.14", now.ip);
+    try t.expectEqual(@as(usize, 2), now.meters.len);
+    try t.expect(!now.old and !now.mute);
+
+    // Lost: what it said last, as such; and nothing where it never said anything.
+    for ([_]bool{ true, false }) |up| {
+        const was = try brief(arena, &.{ .up = up, .asks = up, .failed = up, .facts = facts, .seen_ms = NOW - 4 * MINUTE }, NOW);
+        try t.expectEqual(Link.silent, was.link);
+        try t.expectEqualStrings("not reachable, last seen 4 minutes ago", was.line);
+        try t.expectEqualStrings("192.0.2.14", was.ip);
+        try t.expectEqualStrings("37%", was.meters[0].text);
+        try t.expect(was.old and !was.mute);
+    }
+    const never = try brief(arena, &.{ .up = false, .asks = false }, NOW);
+    try t.expectEqualStrings("not reachable", never.line);
+    try t.expectEqual(@as(usize, 0), never.meters.len + never.ip.len);
+
+    // The first answer is on its way, or the last one is too long ago.
+    const soon = try brief(arena, &.{ .up = true, .asks = true, .facts = facts }, NOW);
+    try t.expectEqual(Link.asking, soon.link);
+    try t.expectEqual(@as(usize, 0), soon.meters.len + soon.ip.len);
+    try t.expect(!soon.old and !soon.mute);
+
+    // An older daemon: nobody can ask it, or its answer says nothing. That
+    // it refused a login of ours does not make it unreachable.
+    for ([_]Contact{ .{ .up = true, .asks = false }, .{ .up = true, .asks = false, .failed = true, .facts = facts }, .{ .up = true, .asks = true, .fresh = true } }) |old| {
+        const b = try brief(arena, &old, NOW);
+        try t.expectEqual(Link.answers, b.link);
+        try t.expect(b.mute and !b.old and b.line.len == 0 and b.meters.len == 0);
+    }
+    // One that has no address yet, or none.
+    var plain = facts;
+    plain.ip = "";
+    const newer = try brief(arena, &.{ .up = true, .asks = true, .fresh = true, .facts = plain }, NOW);
+    try t.expectEqualStrings("", newer.ip);
+    try t.expectEqual(now.meters.len, newer.meters.len);
 }
 
 test "a search finds a session by its folder, its computer and how it is doing" {

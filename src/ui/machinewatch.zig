@@ -38,6 +38,8 @@ const Window = @import("window.zig").Window;
 const LOOK_MS: i64 = 5_000;
 /// How often otherwise, and how often the memory takes in what is open.
 const RECORD_MS: i64 = 60_000;
+/// How often one who looks from a terminal hears what is known by now.
+const GLANCE_MS: i64 = 1_000;
 /// How long an answer over a session's connection is waited for.
 const REPLY_MS: i64 = 6_000;
 /// The longest pause after a session's connection answered for itself only.
@@ -89,6 +91,13 @@ pub const Viewer = struct {
     problem: *const fn (text: []const u8) void,
 };
 
+/// One who looks at the computer of a terminal, for which none is dialled.
+const Glance = struct {
+    spec: []u8,
+    /// `brief` may answer differently now.
+    changed: *const fn () void,
+};
+
 const Watch = struct {
     gpa: std.mem.Allocator,
     app: *c.GtkApplication,
@@ -104,7 +113,8 @@ const Watch = struct {
     peers_heard_ms: i64 = 0,
     source: c.guint = 0,
     viewer: ?Viewer = null,
-    /// Since when it looks.
+    glance: ?Glance = null,
+    /// Since when `viewer` looks.
     looked_ms: i64 = 0,
     record_ms: i64 = 0,
     /// Sessions being ended, as `spec` NUL `name`.
@@ -143,6 +153,7 @@ pub fn stop() void {
         for (wins) |win| windowClosing(win);
     } else |_| {}
     save(w);
+    unglance();
     if (w.source != 0) _ = c.g_source_remove(w.source);
     watch = null;
     for (w.hosts.items) |h| h.deinit(w.gpa);
@@ -168,6 +179,47 @@ pub fn look(gpa: std.mem.Allocator, app: *c.GtkApplication, viewer: Viewer) void
 
 pub fn unlook() void {
     if (watch) |w| w.viewer = null;
+}
+
+/// Somebody looks at the computer at `spec` from a terminal on it: it is
+/// asked every few seconds over the connection of a session there, and never
+/// dialled. One at a time: a second one takes the place of the first.
+pub fn glance(spec: []const u8, changed: *const fn () void) void {
+    unglance();
+    const w = watch orelse return;
+    const own = w.gpa.dupe(u8, hosts_mod.direct(spec)) catch return;
+    w.glance = .{ .spec = own, .changed = changed };
+    arm(w, 0);
+}
+
+pub fn unglance() void {
+    const w = watch orelse return;
+    const g = w.glance orelse return;
+    w.glance = null;
+    w.gpa.free(g.spec);
+}
+
+/// The computer at `spec` in short, all of it in the arena, from what is
+/// known without asking anybody.
+pub fn brief(arena: std.mem.Allocator, spec: []const u8) error{OutOfMemory}!view.Brief {
+    const w = watch orelse return .{ .link = .asking };
+    const now = clock.nowMs();
+    const at = hosts_mod.direct(spec);
+    const up = sessionOn(w, at);
+    // The private daemon of an assistant there, on a computer nobody follows.
+    const h = w.hostFor(at) orelse return if (up) .{ .link = .answers } else view.brief(arena, &.{ .up = false, .asks = false }, clock.wallMs());
+    const age = now - h.heard_ms;
+    const facts = if (h.listing) |*l| l.value.machine else null;
+    return view.owned(arena, try view.brief(arena, &.{
+        .up = up,
+        // One that answered before is no old one, only busy.
+        .asks = (h.relay.attempts == 0 or facts != null) and liveTerminal(w, at) != null,
+        .failed = h.failed,
+        // Without a session there, only for one who has it dialled.
+        .fresh = h.listing != null and (if (up) age <= 2 * RECORD_MS else w.viewer != null and age <= 3 * LOOK_MS),
+        .facts = facts,
+        .seen_ms = if (w.mem.machine(at)) |m| m.seen_ms else 0,
+    }, clock.wallMs()));
 }
 
 /// Whether every computer has answered, or failed to, since somebody began
@@ -404,10 +456,12 @@ fn tick(w: *Watch) void {
     askPeers(w, now);
     if (w.mem.unsaved()) save(w);
     arm(w, untilNext(w, now));
+    if (w.glance) |g| g.changed();
 }
 
 fn untilNext(w: *Watch, now: i64) i64 {
     var wait = w.record_ms - now;
+    if (w.glance != null) wait = @min(wait, GLANCE_MS);
     for (w.hosts.items) |h| {
         // An answer over a session's connection has no signal of its own.
         if (h.asked != null) return 150;
@@ -486,6 +540,20 @@ fn liveTerminal(w: *Watch, spec: []const u8) ?*Terminal {
     return null;
 }
 
+/// Whether a session of ours on that computer has its connection, with
+/// whichever of the daemons there.
+fn sessionOn(w: *Watch, spec: []const u8) bool {
+    var node = c.gtk_application_get_windows(w.app);
+    while (node != null) : (node = node.*.next) {
+        const win = remotectl.windowFromGtk(@ptrCast(@alignCast(node.*.data))) orelse continue;
+        for (win.panes.items) |p| {
+            const remote = p.terminal.remote orelse continue;
+            if (remote.canSend() and hosts_mod.sameComputer(remote.host, spec)) return true;
+        }
+    }
+    return false;
+}
+
 fn carries(term: *Terminal, spec: []const u8) bool {
     const remote = term.remote orelse return false;
     return remote.canSend() and remote.conn.caps.host_list and hosts_mod.same(remote.host orelse "", spec);
@@ -501,7 +569,10 @@ fn dialDue(w: *Watch, h: *const Host) i64 {
 }
 
 fn ask(w: *Watch, h: *Host, now: i64) void {
-    if (h.busy or h.asked != null or now < h.next_ms or !h.retry.due(now)) return;
+    if (h.busy or h.asked != null or !h.retry.due(now)) return;
+    // A glance is no reason to dial one a moment earlier.
+    const glanced = if (w.glance) |g| hosts_mod.same(g.spec, h.spec) and now - h.heard_ms >= LOOK_MS else false;
+    if (now < h.next_ms and !glanced) return;
     if (h.relay.due(now)) if (liveTerminal(w, h.spec)) |term| {
         const seen = term.remote.?.host_list_seq;
         // One that is out already, for whoever asked, answers this too.
@@ -509,7 +580,7 @@ fn ask(w: *Watch, h: *Host, now: i64) void {
         h.asked = .{ .on = term.drain, .seen = seen, .since_ms = now };
         return;
     };
-    if (now < dialDue(w, h)) return;
+    if (now < @max(h.next_ms, dialDue(w, h))) return;
     const op = Op.create(h.spec, null) orelse return;
     h.busy = true;
     h.dialled_ms = now;

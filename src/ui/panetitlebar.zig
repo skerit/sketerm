@@ -16,45 +16,64 @@ const strz = @import("../util/strz.zig");
 
 /// Names the computer of a pane whose session runs on another one: a server
 /// icon and the name, in the bar's own two colours swapped
-/// (`winconfig.refreshTitlebarCss`). Everything it shows is in one box behind
-/// `root`, so that a button can go around that later.
+/// (`winconfig.refreshTitlebarCss`).
 pub const HostBadge = struct {
+    /// Comes and goes with the name. It is around `label` for the popover of
+    /// a click (`hostpop.zig`), which takes over nothing from the label then:
+    /// its font and colours, its clicks and its tooltip.
     root: *c.GtkWidget,
+    label: *c.GtkWidget,
     name: *c.GtkLabel,
-    /// The whole name, as long as it can be.
     whole: [256]u8 = undefined,
     whole_len: usize = 0,
+    at: [512]u8 = undefined,
+    at_len: usize = 0,
 
     /// The longest name shown whole, in characters.
     const NAME_CHARS = 20;
 
     pub fn build() HostBadge {
-        const box = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 0).?;
-        c.gtk_widget_add_css_class(box, "sketerm-titlebar-host");
-        c.gtk_widget_set_valign(box, c.GTK_ALIGN_CENTER);
-        c.gtk_widget_set_visible(box, 0);
-        c.gtk_box_append(@ptrCast(box), c.gtk_image_new_from_icon_name("network-server-symbolic"));
-        const label = c.gtk_label_new("").?;
+        const root = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 0).?;
+        c.gtk_widget_set_valign(root, c.GTK_ALIGN_CENTER);
+        c.gtk_widget_set_visible(root, 0);
+        const label = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 0).?;
+        c.gtk_widget_add_css_class(label, "sketerm-titlebar-host");
+        c.gtk_box_append(@ptrCast(root), label);
+        c.gtk_box_append(@ptrCast(label), c.gtk_image_new_from_icon_name("network-server-symbolic"));
+        const name = c.gtk_label_new("").?;
         // In a pane too narrow for that it loses more of its middle.
-        c.gtk_label_set_ellipsize(@ptrCast(label), c.PANGO_ELLIPSIZE_MIDDLE);
-        c.gtk_box_append(@ptrCast(box), label);
-        return .{ .root = box, .name = @ptrCast(label) };
+        c.gtk_label_set_ellipsize(@ptrCast(name), c.PANGO_ELLIPSIZE_MIDDLE);
+        c.gtk_box_append(@ptrCast(label), name);
+        return .{ .root = root, .label = label, .name = @ptrCast(name) };
     }
 
-    /// @param address where sketerm connected to, for the tooltip.
-    pub fn set(self: *HostBadge, name: []const u8, address: []const u8) void {
+    /// @param at where sketerm connected to.
+    pub fn set(self: *HostBadge, name: []const u8, at: []const u8) void {
         const whole = strz.clipUtf8(name, self.whole.len);
         @memcpy(self.whole[0..whole.len], whole);
         self.whole_len = whole.len;
+        const to = strz.clipUtf8(at, self.at.len);
+        @memcpy(self.at[0..to.len], to);
+        self.at_len = to.len;
+
         var buf: [1024:0]u8 = undefined;
         var short: [4 * NAME_CHARS]u8 = undefined;
         const name_z = std.fmt.bufPrintSentinel(&buf, "{s}", .{hosts.shortName(&short, whole, NAME_CHARS)}, 0) catch return;
         // A label that is set is measured again, whatever it said before.
         if (std.mem.orderZ(u8, c.gtk_label_get_text(self.name), name_z.ptr) != .eq)
             c.gtk_label_set_text(self.name, name_z.ptr);
-        const same = std.mem.eql(u8, name, address);
-        const tip = std.fmt.bufPrintSentinel(&buf, "{s}{s}{s}", .{ name, if (same) "" else "\n", if (same) "" else address }, 0) catch return;
-        c.gtk_widget_set_tooltip_text(self.root, tip.ptr);
+        const same = std.mem.eql(u8, whole, to);
+        const tip = std.fmt.bufPrintSentinel(&buf, "{s}{s}{s}", .{ whole, if (same) "" else "\n", if (same) "" else to }, 0) catch return;
+        c.gtk_widget_set_tooltip_text(self.label, tip.ptr);
+    }
+
+    pub fn wholeName(self: *const HostBadge) []const u8 {
+        return self.whole[0..self.whole_len];
+    }
+
+    /// Where sketerm connected to.
+    pub fn address(self: *const HostBadge) []const u8 {
+        return self.at[0..self.at_len];
     }
 };
 
@@ -111,7 +130,7 @@ pub const Titlebar = struct {
     pub fn shownHost(self: *const Titlebar) []const u8 {
         const badge = if (self.host) |*b| b else return "";
         if (!self.visible or c.gtk_widget_get_visible(badge.root) == 0) return "";
-        return badge.whole[0..badge.whole_len];
+        return badge.wholeName();
     }
 
     /// Toggle the active / inactive CSS class.

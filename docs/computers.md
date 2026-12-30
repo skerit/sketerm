@@ -49,6 +49,13 @@ The label has the two colours of the title bar (`title_active_fg`,
 browser or a web page in front of the terminal takes it away while it shows
 something of another computer than the pane's. A typed `ssh` is not known here.
 
+A click on the label shows how that computer is doing: its system, how long it
+has been up, the address you connected with, its address on its own network and
+the three gauges. All of it comes over the connection the terminal has, so
+looking costs no login. The buttons beside the name and the addresses copy them.
+"Show Its Files" opens the folder the terminal is in. When the connection is
+lost the last values stay, in grey, with when they were seen.
+
 ## After a restart
 
 Sessions on another computer survive a restart of yours: open the window and
@@ -126,6 +133,8 @@ it current without a window.
 | what is shown and in which words, the command that is typed | `src/machines/view.zig` |
 | asking the daemons, saving the memory, the message after a restart | `src/ui/machinewatch.zig` |
 | the window | `src/ui/machineswin.zig` |
+| what a click on the label of a terminal shows | `src/ui/hostpop.zig` |
+| the labels and gauges of both | `src/ui/machineparts.zig` |
 | tabs for sessions: go to, attach, start again | `src/ui/sessionopen.zig` |
 | `mux list --all` | `src/ipc/machines_cli.zig` |
 

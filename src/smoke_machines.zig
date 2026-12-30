@@ -15,7 +15,12 @@
 //! session. This computer's own daemon knows it, over the link between their
 //! assistants.
 //!
-//! State is read back with the `computers` control command. Screenshots land
+//! A click on the label of a terminal on another computer shows how that
+//! computer is doing, without a login: as it is now, as it was when its
+//! connection is gone, and that an older one cannot say.
+//!
+//! State is read back with the `computers` and `computer-popover` control
+//! commands. Screenshots land
 //! in zig-out/smoke-machines-*.png. Everything created here is destroyed by
 //! exact pid / session name.
 
@@ -25,11 +30,12 @@ const bindir = @import("smoke/bindir.zig");
 const c = @import("c.zig").c;
 const clock = @import("util/clock.zig");
 const mux_cli = @import("ipc/mux_cli.zig");
+const leftovers = @import("smoke/leftovers.zig");
 const muxrig = @import("smoke/muxrig.zig");
 const platform = @import("util/platform.zig");
 const smokecli = @import("smoke/displaycli.zig");
 
-const PARTS = rig.Parts("machines", &.{ .{ "RESTART", restartAndCrash }, .{ "NEXT", nextProgram }, .{ "OPEN", openThere } });
+const PARTS = rig.Parts("machines", &.{ .{ "RESTART", restartAndCrash }, .{ "NEXT", nextProgram }, .{ "OPEN", openThere }, .{ "LABEL", labelTells } });
 pub const SUITE = PARTS.suite;
 
 pub fn main(init: std.process.Init.Minimal) !u8 {
@@ -404,8 +410,10 @@ fn setUp() !void {
         \\done
         \\host="$1"; shift
         \\d="{0s}/$host"
+        \\echo "$host" >> "{0s}/logins"
         \\if [ ! -d "$d" ] || [ -e "{0s}/down-$host" ]; then echo "ssh: connect to host $host port 22: No route to host" >&2; exit 255; fi
         \\export XDG_RUNTIME_DIR="$d" XDG_STATE_HOME="$d" XDG_CONFIG_HOME="$d" HOME="$d" PATH="$d/bin:$PATH"
+        \\echo $$ >> "$d/links"
         \\exec /bin/sh -c "$*"
         \\
     , .{rig.dir}));
@@ -417,6 +425,8 @@ fn setUp() !void {
     _ = try rig.file("sketerm/config.conf",
         \\shell = /bin/bash
         \\peer_hub = true
+        \\title_active_fg = #12f3a4
+        \\title_inactive_fg = #12f3a4
         \\[domain.lab]
         \\host = hosta
         \\transport = ssh
@@ -433,6 +443,153 @@ fn setUp() !void {
     try rig.waitFile(lab.path("prompted"), "the session's prompt");
     _ = c.usleep(500_000);
     try mux("typing into the session", &.{ "ssh:hosta", "send", "shop", "--enter", "sleep 4711" });
+}
+
+// ── the label of a terminal ───────────────────────────────────────
+
+const Popover = struct {
+    pane: u32 = 0,
+    name: []const u8 = "",
+    line: []const u8 = "",
+    address: []const u8 = "",
+    ip: []const u8 = "",
+    note: []const u8 = "",
+    gauges: []const []const u8 = &.{},
+    old: bool = false,
+    files: bool = false,
+};
+
+fn popover() ?Popover {
+    return (rig.ask(struct { popover: ?Popover = null }, .{ .cmd = "computer-popover" }) orelse return null).popover;
+}
+
+/// Click the label in the title bar: the first broad stroke in the colour
+/// the config gives it.
+fn clickLabel() !void {
+    var wait = rig.within(10_000);
+    while (wait.more()) {
+        const shot = try rig.app.snapshotRgba(rig.win, null);
+        defer rig.allocator.free(shot.px);
+        const w: usize = @intCast(shot.w);
+        var run: usize = 0;
+        for (0..@intCast(shot.w * shot.h)) |i| {
+            if (i % w == 0) run = 0;
+            run = if (std.mem.eql(u8, shot.px[i * 4 ..][0..3], &.{ 0x12, 0xf3, 0xa4 })) run + 1 else 0;
+            if (run < 16) continue;
+            return rig.app.click(rig.win, @floatFromInt(i % w), @floatFromInt(i / w + 6), 1);
+        }
+    }
+    return rig.fail("no title bar has a label with a computer's name", .{});
+}
+
+/// Wait until the popover shows what `want` wants.
+fn shows(what: []const u8, want: *const fn (*const Popover) bool) !Popover {
+    var wait = rig.within(20_000);
+    while (wait.more()) {
+        const p = popover() orelse continue;
+        if (!want(&p)) continue;
+        rig.say("{s}: \"{s}\", {s}, {d} gauges, {s}{s}", .{ what, p.name, p.address, p.gauges.len, p.line, p.note });
+        return p;
+    }
+    return rig.fail("{s}: the popover is not as it should be: {s}", .{ what, rig.answer });
+}
+
+const popovers = struct {
+    var first: Popover = .{};
+
+    fn well(p: *const Popover) bool {
+        return std.mem.eql(u8, p.name, "lab") and std.mem.eql(u8, p.address, "hosta") and p.line.len > 0 and p.note.len == 0 and p.gauges.len == 3 and !p.old and p.files;
+    }
+    fn moved(p: *const Popover) bool {
+        if (!well(p)) return false;
+        for (p.gauges, first.gauges) |now, then| if (!std.mem.eql(u8, now, then)) return true;
+        return false;
+    }
+    fn gone(p: *const Popover) bool {
+        return std.mem.startsWith(u8, p.line, "not reachable, last seen ") and p.old and !p.files and p.gauges.len == 3 and std.mem.eql(u8, p.ip, first.ip);
+    }
+    fn tooOld(p: *const Popover) bool {
+        return std.mem.eql(u8, p.name, "attic") and std.mem.eql(u8, p.note, "Its sketerm-mux is too old to say more.") and p.line.len == 0 and p.ip.len == 0 and p.gauges.len == 0 and p.files;
+    }
+};
+
+fn logins() usize {
+    return std.mem.count(u8, rig.read(rig.path("logins", .{})) orelse "", "\n");
+}
+
+/// End every connection to `m`, as a network that goes away does. Its
+/// sessions run on.
+fn cutOff(m: *const Computer) !void {
+    var it = std.mem.tokenizeScalar(u8, rig.read(m.path("links")) orelse return rig.fail("nobody has connected to {s}", .{m.name}), '\n');
+    while (it.next()) |text| {
+        const pid = try std.fmt.parseInt(c.pid_t, text, 10);
+        // One that is over may have given its number to a program of the person here.
+        if (leftovers.startedIn(pid, rig.dir)) endTree(pid);
+    }
+}
+
+fn endTree(pid: c.pid_t) void {
+    var kids: [8]c.pid_t = undefined;
+    for (platform.childrenOf(pid, &kids)) |kid| endTree(kid);
+    _ = c.kill(pid, c.SIGKILL);
+}
+
+/// Close the tab of `pane` under the open popover: nothing stays of that.
+fn closesUnderIt(pane: u32, tabs: usize) !void {
+    try rig.tell(.{ .cmd = "action", .data = "close_pane", .pane = pane });
+    _ = try rig.tabsReach(tabs);
+    try rig.noPopup();
+    if (popover() != null) return rig.fail("the popover of a closed pane is still there: {s}", .{rig.answer});
+}
+
+fn labelTells() !void {
+    try begin();
+    rig.stage = "the label of a terminal elsewhere";
+    const pane = try selectedOf(2);
+    const listing = mux_cli.fetchSessions(rig.allocator, "ssh:hosta") orelse return rig.fail("the first computer does not list its sessions", .{});
+    defer listing.deinit();
+    const before = logins();
+    try rig.app.focusWindow(rig.win);
+    try clickLabel();
+    popovers.first = try shows("a click", popovers.well);
+    if (!std.mem.eql(u8, popovers.first.ip, listing.value.machine.?.ip)) return rig.fail("the popover shows the IP \"{s}\" and its daemon says \"{s}\"", .{ popovers.first.ip, listing.value.machine.?.ip });
+    rig.shotOf(try rig.popup("the popover of the label"), "label", .{});
+    // Room taken on its disk is seen while the popover is open.
+    const block = try rig.arena.alloc(u8, 120 << 20);
+    @memset(block, 1);
+    _ = try rig.file("hosta/block", block);
+    const written = clock.nowMs();
+    _ = try shows("a little later", popovers.moved);
+    // Every 5 seconds; a computer nobody looks at is asked every minute.
+    const took = clock.nowMs() - written;
+    if (took > 30_000) return rig.fail("the open popover showed a change only after {d} ms", .{took});
+    if (logins() != before) return rig.fail("the popover made {d} logins", .{logins() - before});
+
+    try rig.app.pressKey(rig.win, "Escape");
+    try rig.noPopup();
+    try rig.app.typeText(rig.win, "back again");
+    try typed(pane, "back again");
+
+    if (attic.daemon.len > 0) {
+        rig.stage = "the label of a terminal on an older computer";
+        try rig.tell(.{ .cmd = "attach-session", .data = "notes", .host = "ssh:hostb" });
+        const old = try selectedOf(3);
+        try rig.app.focusWindow(rig.win);
+        try clickLabel();
+        _ = try shows("an older one", popovers.tooOld);
+        rig.shotOf(try rig.popup("the popover of the label"), "label-older", .{});
+        try closesUnderIt(old, 2);
+    }
+
+    rig.stage = "the label of a terminal whose connection is gone";
+    try clickLabel();
+    _ = try shows("again", popovers.well);
+    _ = try rig.file("down-hosta", "");
+    try cutOff(&lab);
+    _ = try shows("gone", popovers.gone);
+    rig.shotOf(try rig.popup("the popover of the label"), "label-gone", .{});
+    try closesUnderIt(pane, 1);
+    rig.say("PASS: the label of a terminal says how its computer is doing", .{});
 }
 
 const PROGRAM: rig.Start = .{ .args = &.{"--no-save"} };
