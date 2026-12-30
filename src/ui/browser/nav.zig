@@ -1729,7 +1729,8 @@ test "the root capture forwards only tab chords, never browser chords or type-ah
     try std.testing.expectEqual(@as(?input.Action, .tab_tree_next), treeChordAction(&.{}, c.GDK_KEY_Page_Down, tree_mods));
     try std.testing.expectEqual(@as(?input.Action, .next_tab), treeChordAction(&.{}, c.GDK_KEY_Tab, c.GDK_CONTROL_MASK));
     try std.testing.expectEqual(@as(?input.Action, .prev_tab), treeChordAction(&.{}, c.GDK_KEY_ISO_Left_Tab, c.GDK_CONTROL_MASK | c.GDK_SHIFT_MASK));
-    try std.testing.expectEqual(@as(?input.Action, .pane_next), treeChordAction(&.{}, c.GDK_KEY_Right, c.GDK_CONTROL_MASK | c.GDK_SHIFT_MASK));
+    const pane_mods: c_uint = c.GDK_SHIFT_MASK | (if (@import("builtin").os.tag == .macos) c.GDK_META_MASK else c.GDK_CONTROL_MASK);
+    try std.testing.expectEqual(@as(?input.Action, .pane_next), treeChordAction(&.{}, c.GDK_KEY_Right, pane_mods));
     // A pane binding that is not a tree action still bubbles.
     try std.testing.expectEqual(@as(?input.Action, null), treeChordAction(&.{}, c.GDK_KEY_Page_Up, c.GDK_CONTROL_MASK));
     // A tree action rebound onto a browser chord leaves it to the browser.

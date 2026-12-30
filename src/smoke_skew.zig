@@ -614,6 +614,9 @@ fn refusedCut(allocator: std.mem.Allocator, n: usize, short: []const u8, old_bin
     var w: World = .{};
     w.init(n);
     defer w.deinit();
+    // A cut inside one disk is a rename, and has no copy to go on with.
+    if (c.access("/dev/shm", c.W_OK) != 0)
+        return std.debug.print(RIG ++ ": SKIP [{s} refused cut]: there is no second disk here (/dev/shm)\n", .{short});
     step("{s} refused cut: this build copies", .{short});
     var bufs: [2][128:0]u8 = undefined;
     const src = std.fmt.bufPrintSentinel(&bufs[0], "{s}/cut", .{w.dir()}, 0) catch unreachable;
