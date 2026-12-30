@@ -41,6 +41,7 @@ const xdg = @import("../util/xdg.zig");
 const clock = @import("../util/clock.zig");
 const ids = @import("../util/ids.zig");
 const Config = @import("../config.zig").Config;
+const resolveConfigPath = @import("../config.zig").resolveConfigPath;
 const wire = @import("wire.zig");
 const peerwork = @import("peerwork.zig");
 const dmod = @import("daemon.zig");
@@ -58,7 +59,8 @@ pub const SWEEP_EVERY_MS: i64 = 1000;
 /// arrived or the broker started serving.
 pub const State = struct {
     store: ?peermail.Store = null,
-    /// Hub only: the links to the federated domains.
+    /// The links config makes: a hub's to its domains, a call-in member's
+    /// one to its hub.
     links: ?peerlink.Links = null,
     last_sweep_ms: i64 = 0,
     /// Broker: what each worker was last told its session's peer is.
@@ -141,6 +143,68 @@ pub fn sweep(d: *Daemon) void {
     if (now - d.peers.last_sweep_ms < SWEEP_EVERY_MS) return;
     d.peers.last_sweep_ms = now;
     s.sweep(wall);
+}
+
+/// `peer_reload`: a computer was added to this hub, this one joined or left
+/// one. Links that the old and the new settings both have stay up, and so
+/// do the peers here and the mail that waits.
+pub fn handleReload(d: *Daemon, cl: *Client) void {
+    const frame = "peer_reload";
+    const s = storeFor(d, cl, frame) orelse return;
+    const path = resolveConfigPath(d.allocator) catch return cl.queueErrFor("peer_reload: this daemon has no config.conf", frame);
+    defer d.allocator.free(path);
+    // Not `Config.load`: a file nobody could read is no empty one.
+    var cfg = Config.loadFromPath(d.allocator, path) catch |e| {
+        log.warn("peer federation: cannot read {s} ({s}); nothing changed", .{ path, @errorName(e) });
+        return cl.queueErrFor("peer_reload: this daemon cannot read its config.conf", frame);
+    };
+    defer cfg.deinit();
+    takeConfig(d, s, &cfg, clock.wallMs()) catch return cl.queueErrFor("peer_reload: out of memory", frame);
+    cl.queueFrame(.ok, "");
+}
+
+fn takeConfig(d: *Daemon, s: *peermail.Store, cfg: *const Config, wall: i64) error{OutOfMemory}!void {
+    // A hub knows this host by the name it linked under, so that one stays
+    // while there are links.
+    if (if (d.peers.links) |*l| l.items.items.len == 0 else true) {
+        var host_buf: [256]u8 = undefined;
+        _ = try s.rename(peeraddr.selfHost(&host_buf));
+    }
+    const fed = federationRole(cfg, s.host, perUserSocket(d.allocator, d.sock_path));
+    var next = try linksFor(d.allocator, fed, cfg, s.host);
+    defer next.deinit();
+    if (d.peers.links == null) d.peers.links = .{ .allocator = d.allocator, .hub = next.hub };
+    const links = &d.peers.links.?;
+    const hub = fed == .hub;
+    if (!links.follow(&next, s, wall) and s.hub == hub) return;
+    var arena: std.heap.ArenaAllocator = .init(d.allocator);
+    defer arena.deinit();
+    try s.configure(hub, if (hub) try links.domains(arena.allocator()) else &.{}, if (hub) try links.inbound(arena.allocator()) else &.{}, wall);
+    log.info("peer federation: the settings changed", .{});
+    sayRole(fed, cfg, s.host, links.items.items.len);
+}
+
+/// The links `fed` has; none when it is off.
+fn linksFor(allocator: std.mem.Allocator, fed: FederationRole, cfg: *const Config, host: []const u8) error{OutOfMemory}!peerlink.Links {
+    return switch (fed) {
+        .hub => peerlink.Links.init(allocator, cfg, host),
+        .callin => |dom| peerlink.Links.initCallin(allocator, dom),
+        .off => .{ .allocator = allocator, .hub = false },
+    };
+}
+
+fn sayRole(fed: FederationRole, cfg: *const Config, host: []const u8, domains: usize) void {
+    switch (fed) {
+        .hub => log.info("peer federation: hub {s}, {d} domain(s)", .{ host, domains }),
+        .callin => |dom| log.info("peer federation: call-in member {s}, dialing hub domain {s}", .{ host, dom.name }),
+        .off => |why| switch (why) {
+            // Every private broker would say this at every start.
+            .not_configured, .private_daemon => {},
+            .hub_and_callin => log.warn("peer federation: peer_hub and peer_hub_domain are both set; a hub never calls in to another, so federation is off", .{}),
+            .no_such_domain => log.warn("peer federation: peer_hub_domain = {s} names no [domain.<name>] with a host; nothing is dialed", .{cfg.peer_hub_domain}),
+            .bad_host => log.warn("peer federation: this host's name \"{s}\" is not an address host; peer_hub is ignored", .{host}),
+        },
+    }
 }
 
 /// Append the links' pollfds; @return how many (serve them with `servicePoll`).
@@ -314,10 +378,16 @@ pub fn handleMemberHello(d: *Daemon, cl: *Client, payload: []const u8) void {
     var parsed = std.json.parseFromSlice(peermail.MemberHello, d.allocator, payload, .{ .ignore_unknown_fields = true }) catch
         return cl.queueErrFor("bad peer_member_hello request", frame);
     defer parsed.deinit();
-    const l = links.callin(parsed.value.host) catch |e| return cl.queueErrFor(switch (e) {
-        error.UnknownDomain => "peer_member_hello: this hub has no [domain.<host>] peers = true for that host",
-        error.NotInbound => "peer_member_hello: that host's [domain] is peer_link = outbound here; the hub dials it, it never calls in",
-    }, frame);
+    const l = links.callin(parsed.value.host) catch |e| {
+        // The name is the member's word: it says it, so that whoever reads
+        // this sees what the hub's section has to be called.
+        var buf: [512]u8 = undefined;
+        const name = parsed.value.host[0..@min(parsed.value.host.len, 255)];
+        return cl.queueErrFor(switch (e) {
+            error.UnknownDomain => std.fmt.bufPrint(&buf, frame ++ ": this hub has no [domain.{s}] peers = true, which is what that host calls itself", .{name}),
+            error.NotInbound => std.fmt.bufPrint(&buf, frame ++ ": [domain.{s}] is peer_link = outbound here; the hub dials it, it never calls in", .{name}),
+        } catch unreachable, frame);
+    };
     const far = parsed.value.far();
     switch (s.admit(l.domain, far.instance)) {
         .take, .replace => {},
@@ -703,29 +773,11 @@ fn ensure(d: *Daemon) ?*peermail.Store {
     var cfg = Config.load(d.allocator);
     defer cfg.deinit();
     const fed = federationRole(&cfg, host, perUserSocket(d.allocator, d.sock_path));
-    switch (fed) {
-        .hub, .callin => {},
-        .off => |why| switch (why) {
-            // Every private broker would say this at every start.
-            .not_configured, .private_daemon => {},
-            .hub_and_callin => log.warn("peer federation: peer_hub and peer_hub_domain are both set; a hub never calls in to another, so federation is off", .{}),
-            .no_such_domain => log.warn("peer federation: peer_hub_domain = {s} names no [domain.<name>] with a host; nothing is dialed", .{cfg.peer_hub_domain}),
-            .bad_host => log.warn("peer federation: this host's name \"{s}\" is not an address host; peer_hub is ignored", .{host}),
-        },
-    }
     const hub = fed == .hub;
-    const callin: ?*const @import("../config.zig").Domain = if (fed == .callin) fed.callin else null;
-    if (hub) {
-        d.peers.links = peerlink.Links.init(d.allocator, &cfg, host) catch blk: {
-            log.warn("peer federation: out of memory reading the domains", .{});
-            break :blk null;
-        };
-    } else if (callin) |dom| {
-        d.peers.links = peerlink.Links.initCallin(d.allocator, dom) catch blk: {
-            log.warn("peer federation: out of memory reading peer_hub_domain", .{});
-            break :blk null;
-        };
-    }
+    d.peers.links = linksFor(d.allocator, fed, &cfg, host) catch blk: {
+        log.warn("peer federation: out of memory reading the domains", .{});
+        break :blk null;
+    };
     var arena: std.heap.ArenaAllocator = .init(d.allocator);
     defer arena.deinit();
     const links: ?*peerlink.Links = if (hub) (if (d.peers.links) |*l| l else null) else null;
@@ -756,8 +808,7 @@ fn ensure(d: *Daemon) ?*peermail.Store {
     };
     const s = &d.peers.store.?;
     s.load(clock.wallMs());
-    if (hub) log.info("peer federation: hub {s}, {d} domain(s)", .{ host, domains.len });
-    if (callin) |dom| log.info("peer federation: call-in member {s}, dialing hub domain {s}", .{ host, dom.name });
+    sayRole(fed, &cfg, host, domains.len);
     return s;
 }
 

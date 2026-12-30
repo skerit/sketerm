@@ -203,6 +203,34 @@ pub const Links = struct {
         self.items.deinit(self.allocator);
     }
 
+    /// Become `next`, built from the config as it is now. A link both have
+    /// is kept as it is, up or not; what only this one had is closed, and
+    /// `store` told. An emptied `Links` stays, for its connection ids: the
+    /// store tells by them what a link was given already.
+    /// @return whether a link came or went.
+    pub fn follow(self: *Links, next: *Links, store: *peermail.Store, wall: i64) bool {
+        var kept: usize = 0;
+        if (self.hub == next.hub) for (next.items.items) |*new| {
+            for (self.items.items) |*old| {
+                if (!sameLink(old.*, new.*)) continue;
+                std.mem.swap(*Link, old, new);
+                kept += 1;
+                break;
+            }
+        };
+        const same = kept == self.items.items.len and kept == next.items.items.len;
+        for (self.items.items) |l| if (l.conn != null) store.connGone(l.conn_id, wall);
+        next.next_id = self.next_id;
+        self.deinit();
+        self.* = next.*;
+        next.items = .empty;
+        return !same;
+    }
+
+    fn sameLink(a: *const Link, b: *const Link) bool {
+        return a.direction == b.direction and std.mem.eql(u8, a.domain, b.domain) and std.mem.eql(u8, a.spec, b.spec);
+    }
+
     /// The domains, for the store's routes; borrowed from the links.
     pub fn domains(self: *const Links, allocator: std.mem.Allocator) error{OutOfMemory}![]const []const u8 {
         return self.named(allocator, null);
@@ -429,6 +457,13 @@ pub const Links = struct {
                 l.conn.?.caps.peer_slow_mail = res.peer_slow_mail;
                 l.conn.?.caps.peer_link_beat = res.peer_link_beat;
                 l.conn.?.caps.peer_retract = res.peer_retract;
+                // Refused by the name it went by: it may have another by now.
+                // Only then: a laptop can be called something else on every
+                // network, and its hub knows it by the first.
+                if (!self.hub and store.helloRefused()) {
+                    var hb: [256]u8 = undefined;
+                    if (store.rename(peeraddr.selfHost(&hb)) catch false) log.info("peer federation: this host is called {s} now", .{store.host});
+                }
                 const hello = if (self.hub)
                     l.conn.?.queueJson(.peer_hub_hello, peermail.HubHello{ .host = store.host, .as = l.domain, .slow_mail = true, .instance = store.selfInstance(), .beat = true, .retracts = true })
                 else
@@ -678,6 +713,59 @@ test "links come only from federated domains with a usable name" {
     defer arena.deinit();
     try t.expectEqualStrings("box", (try links.domains(arena.allocator()))[0]);
     try t.expectEqualStrings("aeor", (try links.inbound(arena.allocator()))[0]);
+}
+
+test "new settings keep the links that stay, close the ones that go, and never use a connection id twice" {
+    const before = "peer_hub = true\n[domain.box]\nhost = b\npeers = true\n[domain.aeor]\npeers = true\npeer_link = inbound\n[domain.gone]\nhost = g\npeers = true\n";
+    const after = "peer_hub = true\n[domain.aeor]\npeers = true\npeer_link = inbound\n[domain.late]\npeers = true\npeer_link = inbound\n[domain.box]\nhost = b\npeers = true\n";
+    var cfg = try Config.loadFromBytes(t.allocator, before);
+    defer cfg.deinit();
+    var links = try Links.init(t.allocator, &cfg, "hub");
+    defer links.deinit();
+    var rec: struct {
+        fn emit(_: *anyopaque, _: u32, _: peermail.Out) bool {
+            return true;
+        }
+    } = .{};
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var store = try peermail.Store.init(t.allocator, .{ .host = "hub", .hub = true, .domains = try links.domains(arena.allocator()), .inbound = try links.inbound(arena.allocator()), .emit = .{ .ctx = &rec, .func = @TypeOf(rec).emit } });
+    defer store.deinit();
+    links.next_id = 41;
+    const box = links.items.items[0];
+    const aeor = links.items.items[1];
+    links.acceptCallin(aeor, 7, .{}, &store, 100, 0);
+
+    // 1. The same settings are no change.
+    var again = try Links.init(t.allocator, &cfg, "hub");
+    defer again.deinit();
+    try t.expect(!links.follow(&again, &store, 200));
+    // 2. One goes, one comes, in another order: the others are the very same.
+    var cfg2 = try Config.loadFromBytes(t.allocator, after);
+    defer cfg2.deinit();
+    var next = try Links.init(t.allocator, &cfg2, "hub");
+    defer next.deinit();
+    try t.expect(links.follow(&next, &store, 200));
+    try t.expectEqual(@as(usize, 3), links.items.items.len);
+    try t.expectEqual(aeor, links.items.items[0]);
+    try t.expectEqual(Phase.up, aeor.phase);
+    try t.expectEqual(@as(u32, 7), aeor.conn_id);
+    try t.expectEqualStrings("late", links.items.items[1].domain);
+    try t.expectEqual(box, links.items.items[2]);
+    try t.expectEqual(@as(*Link, links.items.items[1]), try links.callin("late"));
+    // 3. Another way to reach it is another link.
+    var cfg3 = try Config.loadFromBytes(t.allocator, "peer_hub = true\n[domain.box]\nhost = elsewhere\npeers = true\n");
+    defer cfg3.deinit();
+    var moved = try Links.init(t.allocator, &cfg3, "hub");
+    defer moved.deinit();
+    try t.expect(links.follow(&moved, &store, 300));
+    try t.expectEqualStrings("elsewhere", links.items.items[0].spec);
+    // 4. None at all, then a member's one: the ids go on.
+    var none: Links = .{ .allocator = t.allocator, .hub = false };
+    defer none.deinit();
+    try t.expect(links.follow(&none, &store, 400));
+    try t.expectEqual(@as(usize, 0), links.items.items.len);
+    try t.expectEqual(@as(u32, 41), links.next_id);
 }
 
 test "the hub takes a call-in only from a configured inbound domain, and a newer one replaces the older" {

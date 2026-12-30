@@ -212,6 +212,10 @@ pub const Flag = enum {
     /// Absent = it is dropped, its sender hears `expired`, and its
     /// recipient reads the id under `expired_while_away`.
     peer_late_mail,
+    /// The broker takes changed peer settings over from config.conf when a
+    /// client says so (`peer_reload`). Absent = it read them when it
+    /// started, and `sketerm peer` says that another daemon has to.
+    peer_reload,
     /// Preview jobs honor `bound` (the longest side the client will
     /// show, `imagepolicy.jobBound`) and the `jpeg` transport codec,
     /// rendering an image preview straight from the source at that size

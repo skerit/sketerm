@@ -352,6 +352,11 @@ pub const FrameType = enum(u8) {
     peer_retract = 50,
     /// The answer to a `peer_recall` (`peermail.Recalled`); no reply.
     peer_recalled = 51,
+    /// The peer settings in config.conf changed (`sketerm peer hub`, `join`,
+    /// `leave`): take them over now. No body; answered by `.ok` once they
+    /// are, or `.err`. Only to daemons advertising `peer_reload`; NOT
+    /// attach-scoped, broker only.
+    peer_reload = 52,
     // daemon → client
     welcome = 64,
     snapshot = 65,
@@ -1303,6 +1308,7 @@ test "wire: append-only frame and event values include panel RPC" {
     try std.testing.expectEqual(@as(u8, 47), @intFromEnum(FrameType.peer_link_beat));
     try std.testing.expectEqual(@as(u8, 50), @intFromEnum(FrameType.peer_retract));
     try std.testing.expectEqual(@as(u8, 51), @intFromEnum(FrameType.peer_recalled));
+    try std.testing.expectEqual(@as(u8, 52), @intFromEnum(FrameType.peer_reload));
     try std.testing.expectEqual(@as(u8, 107), @intFromEnum(FrameType.peer_retract_reply));
     try std.testing.expectEqual(@as(u8, 108), @intFromEnum(FrameType.peer_recall));
     try std.testing.expectEqual(@as(u8, 7), @intFromEnum(ChannelKind.web_helper));

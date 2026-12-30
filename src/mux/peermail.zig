@@ -2646,6 +2646,88 @@ pub const Store = struct {
         return out.items;
     }
 
+    /// This broker's part as config has it now: the hub of `domains`, or no
+    /// hub (and no domains). A route that stays keeps its link, peers and mail. One that goes
+    /// is hung up and leaves its mailbox behind, as a restart would, for the
+    /// day its domain is back. The links that were dialed are closed already
+    /// (`peerlink.Links.follow`).
+    pub fn configure(self: *Store, hub: bool, domains: []const []const u8, inbound: []const []const u8, now: i64) error{OutOfMemory}!void {
+        var i: usize = 0;
+        while (i < self.routes.items.len) {
+            const r = self.routes.items[i];
+            const stays = if (hub) self.hub and named(domains, r.name) else !self.hub;
+            if (stays) {
+                i += 1;
+                continue;
+            }
+            self.hangUp(r, now);
+            _ = self.routes.orderedRemove(i);
+            self.freeRoute(r);
+        }
+        self.hub = hub;
+        for (domains) |name| {
+            const direction: PeerLinkDirection = if (named(inbound, name)) .inbound else .outbound;
+            const old = self.routeNamed(name);
+            const r = old orelse try self.addRoute(name);
+            if (old != null and r.direction == direction) continue;
+            self.hangUp(r, now);
+            r.direction = direction;
+            unexplained(r);
+            if (direction == .inbound) r.why = .awaiting_dial;
+        }
+        if (self.uplink()) |r| if (r.conn == 0) {
+            // What the hub that was left said of others is nobody's word now.
+            _ = r.arena.reset(.free_all);
+            r.peers = &.{};
+            r.hosts = &.{};
+            unexplained(r);
+        };
+        self.presence_dirty = true;
+        self.roster_gen +%= 1;
+    }
+
+    fn named(names: []const []const u8, name: []const u8) bool {
+        for (names) |n| if (std.mem.eql(u8, n, name)) return true;
+        return false;
+    }
+
+    /// Close `r`'s link, if it has one.
+    fn hangUp(self: *Store, r: *Route, now: i64) void {
+        const conn = r.conn;
+        if (conn == 0) return;
+        self.detach(r, now);
+        _ = self.emit.call(conn, .{ .hangup = "config.conf no longer has it" });
+    }
+
+    /// Forget why `r` is down and when it is dialed again.
+    fn unexplained(r: *Route) void {
+        r.why = null;
+        r.retry_at_ms = 0;
+        r.redialing = false;
+    }
+
+    /// Whether a far daemon refused this broker's hello and no link is up.
+    pub fn helloRefused(self: *const Store) bool {
+        var refusal = false;
+        for (self.routes.items) |r| {
+            if (r.conn != 0) return false;
+            if (r.why == .refused) refusal = true;
+        }
+        return refusal;
+    }
+
+    /// Go by `host` from now on, unless a link is up: the far side knows
+    /// this host by the name its hello said.
+    /// @return whether the name changed.
+    pub fn rename(self: *Store, host: []const u8) error{OutOfMemory}!bool {
+        if (std.mem.eql(u8, host, self.host)) return false;
+        for (self.routes.items) |r| if (r.conn != 0) return false;
+        const owned = try self.allocator.dupe(u8, host);
+        self.allocator.free(self.host);
+        self.host = owned;
+        return true;
+    }
+
     /// The route the link to `domain` serves: that domain's on a hub, the
     /// uplink on a member.
     fn linkRoute(self: *Store, domain: []const u8) ?*Route {
@@ -6511,6 +6593,64 @@ fn exchangeOver(link: PeerLinkDirection) !void {
     // 5. The member's own host name in an address is local to it.
     try net.mem.register(2, reg("bob", true), 300);
     try t.expectEqual(PeerOutcome.delivered, (try net.mem.send(1, .{ .to = "box/bob", .text = "local" }, 300, &idb)).outcome);
+}
+
+test "federation: new settings touch only the routes they change, and a domain that is back has its mail" {
+    var net: Net = undefined;
+    try net.init(null);
+    defer net.deinit();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try net.hub.register(1, reg("Zenit", true), 0);
+    try net.mem.register(1, reg("alice", true), 0);
+    try net.connect(100);
+    try net.pump(100);
+    // 1. A domain comes: box's link and peers are as they were.
+    try net.hub.configure(true, &.{ "late", "box" }, &.{"late"}, 200);
+    try net.pump(200);
+    try t.expect(lastOf(&net.hub_rec, net.hub_link, .hangup) == null);
+    try t.expectEqual(@as(?PeerLink, .up), (listed(&net.hub, a, "box/alice") orelse return error.TestUnexpectedResult).link);
+    const hosts = try net.hub.hostList(a, 200);
+    try t.expectEqual(@as(usize, 2), hosts.len);
+    try t.expectEqualStrings("late", hosts[1].host);
+    try t.expectEqual(@as(?PeerLinkDirection, .inbound), hosts[1].direction);
+    try t.expectEqual(@as(?PeerLinkWhy, .awaiting_dial), hosts[1].why);
+    // 2. Mail waits for it; the domain goes and comes back; so does the mail.
+    var idb: [ID_LEN]u8 = undefined;
+    try t.expectEqual(PeerOutcome.queued, (try net.hub.send(1, .{ .to = "late/bob", .text = "wait" }, 300, &idb)).outcome);
+    try net.hub.configure(true, &.{"box"}, &.{}, 400);
+    try t.expectEqual(PeerOutcome.refused, (try net.hub.send(1, .{ .to = "late/bob", .text = "nobody" }, 400, &idb)).outcome);
+    try net.hub.configure(true, &.{ "box", "late" }, &.{"late"}, 500);
+    try t.expectEqual(@as(usize, 1), net.hub.routeNamed("late").?.box.items.items.len);
+    // 3. box goes: its link is hung up and its peers are gone.
+    try net.hub.configure(true, &.{"late"}, &.{"late"}, 600);
+    try t.expect(lastOf(&net.hub_rec, net.hub_link, .hangup) != null);
+    try t.expect(listed(&net.hub, a, "box/alice") == null);
+    // 4. No hub any more: no route is left, the peer here is.
+    try net.hub.configure(false, &.{}, &.{}, 700);
+    try t.expectEqual(PeerFederation.off, net.hub.federation());
+    try t.expect(net.hub.addressOf(1) != null);
+    // 5. A member whose link its config closed forgets what the hub said.
+    net.mem.connGone(net.mem_link, 800);
+    try t.expect(listed(&net.mem, a, "hub/Zenit") != null);
+    try net.mem.configure(false, &.{}, &.{}, 800);
+    try t.expect(listed(&net.mem, a, "hub/Zenit") == null);
+}
+
+test "federation: a host takes another name only while no link knows it by the old one" {
+    var net: Net = undefined;
+    try net.init(null);
+    defer net.deinit();
+    try net.connect(100);
+    try t.expect(!try net.mem.rename("other"));
+    net.cut(200);
+    try t.expect(!net.mem.helloRefused());
+    net.mem.linkWhy("", .refused, "no such domain", 2000, 300);
+    try t.expect(net.mem.helloRefused());
+    try t.expect(try net.mem.rename("other"));
+    try t.expect(!try net.mem.rename("other"));
+    try t.expectEqualStrings("other", net.mem.host);
 }
 
 test "federation: presence facts cross the link, and the far broker judges a dormant recipient" {

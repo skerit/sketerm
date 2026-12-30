@@ -722,7 +722,13 @@ a holder without an instance or beats is replaced as before; liveness is `peer_l
 47, capability `peer_link_beat`, only to a far side that said `beat`) plus `Store.beat`'s
 silence bound, and replacement/silence go out as `Out.hangup` so the owner (a client, or a
 dialed `Links` entry) closes it. Never add a second "newest link wins" path: that rule is what
-made two daemons of one host evict each other every 2 s. **Aliases** (capability `peer_alias`)
+made two daemons of one host evict each other every 2 s. **Peer settings change in a running
+daemon** (`peer_reload`, frame 52, capability `peer_reload`; `daemon_peers.handleReload`): the
+client that wrote config.conf says so, the daemon watches and polls nothing. `Links.follow` keeps
+the very `Link` both settings have and closes the rest, `Store.configure` does the same for the
+routes, whose boxes stay. A link's connection ids are never used twice (`Links.next_id` survives an
+emptied `Links`), since `Stored.delivered_to` tells by them what a link was given. **Aliases**
+(capability `peer_alias`)
 live in `peermail.Store` alone, kept with the address in `<address>.meta.json`: assigned once (a
 requested alias, else the first title `daemon_peers.sessionTitle` offers, never an OSC title or
 a `sessname`-minted name), never moved by a retitle; a LIVE holder forces the next suffix, a

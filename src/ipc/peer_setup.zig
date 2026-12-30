@@ -1,7 +1,8 @@
 //! `sketerm peer hub add|remove`, `join`, `leave` and `status`: peer
 //! federation set up in one command (docs/mcp.md "Federation"). The
 //! commands edit this user's config.conf in place through
-//! `config_edit.zig`; the daemon reads these keys only when it starts.
+//! `config_edit.zig` and tell the daemon that runs (`peer_reload`), so
+//! nothing has to be started again.
 
 const std = @import("std");
 const c = @import("../c.zig").c;
@@ -21,8 +22,38 @@ const peer_cli = @import("peer_cli.zig");
 pub const Verb = enum { hub, join, leave, status };
 pub const HubVerb = enum { add, remove };
 
-/// Printed after a written change.
-pub const RESTART = "restart the sketerm daemon (no sessions attached) for it to take effect\n";
+/// What became of an edit in the daemon that runs.
+const Taken = union(enum) {
+    yes,
+    /// None runs: the next one starts with it.
+    none,
+    /// It predates `peer_reload`; its version, "" = it named none.
+    too_old: []const u8,
+    /// Its words, or the error's name.
+    failed: []const u8,
+
+    fn write(self: Taken, w: *std.Io.Writer) !void {
+        switch (self) {
+            .yes => try w.writeAll("the sketerm daemon has taken it over; `sketerm peer status` shows the links\n"),
+            .none => try w.writeAll("no sketerm daemon runs here; the next one starts with it\n"),
+            .too_old => |v| try w.print("the sketerm daemon that runs here ({s}) is too old to take it over while it runs: `sketerm mux handover` puts this sketerm's in its place and keeps the sessions, or says what is in the way\n", .{if (v.len > 0) v else "no version"}),
+            .failed => |why| try w.print("the sketerm daemon did not take it over: {s}\n", .{why}),
+        }
+    }
+};
+
+/// Have the per-user daemon take the peer settings over; never starts one.
+fn tellDaemon(allocator: std.mem.Allocator, arena: std.mem.Allocator) Taken {
+    var conn = muxclient.Conn.connectLocalExisting(allocator) catch |e| return if (e == error.NoDaemon) .none else .{ .failed = @errorName(e) };
+    defer conn.deinit();
+    if (!conn.caps.peer_reload) return .{ .too_old = arena.dupe(u8, conn.serverVersion()) catch "" };
+    conn.sendFrame(.peer_reload, "") catch |e| return .{ .failed = @errorName(e) };
+    const answer = conn.recvExpectFor(&.{ .ok, .err }, peer_cli.REPLY_MS) catch |e| return .{ .failed = @errorName(e) };
+    defer answer.deinit(allocator);
+    if (answer.ftype == .ok) return .yes;
+    const said = std.json.parseFromSliceLeaky(struct { @"error": []const u8 = "" }, arena, answer.payload, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return .{ .failed = "it refused" };
+    return .{ .failed = said.@"error" };
+}
 
 pub const Cli = struct {
     verb: Verb,
@@ -292,8 +323,9 @@ pub fn cli(allocator: std.mem.Allocator, args: []const []const u8) u8 {
         var real_buf: [4096:0]u8 = undefined;
         const real = pathz.resolveLinks(&real_buf, path) catch |e| return fail(arena, "cannot write {s}: {s}", .{ path, @errorName(e) });
         atomicwrite.writeFile(real, edit.text, 0o600) catch |e| return fail(arena, "cannot write {s}: {s}", .{ path, @errorName(e) });
-        out.writer.writeAll(RESTART) catch return 1;
     }
+    // Also when nothing changed: the file may have been edited by hand.
+    if (!o.dry_run) tellDaemon(allocator, arena).write(&out.writer) catch return 1;
     if (o.verb == .join) {
         var host_buf: [256]u8 = undefined;
         const self_host = peeraddr.selfHost(&host_buf);
@@ -516,6 +548,21 @@ test "join sets the hub domain and its host; leave clears it" {
     const l = try run(a, &.{"leave"}, h.text);
     try t.expectEqualStrings("# laptop\n\n[domain.archdev]\nhost = me@archdev.lan\n", l.text);
     try t.expectEqual(@as(usize, 0), (try run(a, &.{"leave"}, l.text)).changes.len);
+}
+
+test "an edit says what the daemon that runs made of it" {
+    var out: std.Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    for ([_]struct { Taken, []const u8 }{
+        .{ .yes, "has taken it over" },
+        .{ .none, "the next one starts with it" },
+        .{ .{ .too_old = "0.2.6" }, "(0.2.6) is too old to take it over while it runs: `sketerm mux handover`" },
+        .{ .{ .failed = "peer_reload: out of memory" }, "did not take it over: peer_reload: out of memory" },
+    }) |case| {
+        out.clearRetainingCapacity();
+        try case[0].write(&out.writer);
+        try t.expect(std.mem.indexOf(u8, out.written(), case[1]) != null);
+    }
 }
 
 test "status names the configured role and links" {

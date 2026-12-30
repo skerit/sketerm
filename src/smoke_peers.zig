@@ -1276,6 +1276,8 @@ const HELD_RETRY_TEXT = "3000";
 pub const FED_DOMAIN = "fedbox";
 /// The hub's name for the call-in member, which is also its own host name.
 const FED_CALLIN = "cin";
+/// A call-in member that joins while both daemons run.
+const FED_LATE = "late";
 /// A call-in member's config: it dials the hub's host, `fedhub`.
 const CALLIN_CONFIG = "peer_hub_domain = fedhub\n\n[domain.fedhub]\nhost = fedhub\ntransport = ssh\n";
 
@@ -1319,6 +1321,21 @@ pub const FedHost = struct {
     /// (as its child would be: it names no peer, the session titles it).
     fn sessionServer(self: *const FedHost, allocator: std.mem.Allocator, arena: std.mem.Allocator, exe: [*:0]const u8, origin: [:0]const u8) Mcp {
         return Mcp.spawnWith(allocator, exe, .{ .extra = &.{"--no-record"}, .unset_env = &UNSET, .set_env = self.env(arena, .{ "SKETERM_SESSION_ORIGIN_ID", origin.ptr }) });
+    }
+
+    /// `sketerm peer ARGS...` on this host: the daemon that runs has to say
+    /// that it took the change over.
+    fn peerSetup(self: *const FedHost, allocator: std.mem.Allocator, arena: std.mem.Allocator, exe: [*:0]const u8, args: []const [*:0]const u8, comptime what: []const u8) void {
+        const extra = std.mem.concat(arena, [*:0]const u8, &.{ &.{"peer"}, args }) catch fail("oom");
+        var p = Mcp.spawnWith(allocator, exe, .{ .extra = extra, .unset_env = &UNSET, .set_env = self.env(arena, null) });
+        var said: std.ArrayList(u8) = .empty;
+        while (p.recvLineOrNull(10_000)) |line| {
+            said.appendSlice(arena, line) catch fail("oom");
+            said.append(arena, '\n') catch fail("oom");
+            if (std.mem.indexOf(u8, line, "has taken it over") != null) return p.closeStdinWait();
+        }
+        std.debug.print("{s}\n", .{said.items});
+        fail(what ++ ": the daemon that runs did not take the change over");
     }
 
     pub fn sock(self: *const FedHost, arena: std.mem.Allocator) []const u8 {
@@ -1495,6 +1512,15 @@ fn awaitHostWhy(m: *Mcp, arena: std.mem.Allocator, host: []const u8, why: []cons
     std.debug.print("{s}: host {s} never listed with the reason {s}\n", .{ what, host, why });
     printList(m, arena, what);
     fail(what ++ ": the link never said why it is down");
+}
+
+/// Poll `m`'s peer_list until `address` is not in it.
+fn awaitUnlisted(m: *Mcp, arena: std.mem.Allocator, address: []const u8, comptime what: []const u8) void {
+    const deadline = nowMs() + 20_000;
+    while (listed(m, arena, address, what) != null) {
+        if (nowMs() > deadline) fail(what ++ ": still listed");
+        _ = c.usleep(200_000);
+    }
 }
 
 /// Poll `m`'s peer_list until `address` is listed with `link` (null: any).
@@ -1735,6 +1761,43 @@ pub fn runFederation(allocator: std.mem.Allocator, exe: [*:0]const u8, comptime 
             std.debug.print("smoke: peers: f8b. the second daemon got in {d} ms after the first stopped\n", .{nowMs() - stopped_at});
             cib.closeStdinWait();
             std.debug.print("smoke: peers: federation keeps the first call-in daemon's link against a second one of the same host ok ({d} ms)\n", .{nowMs() - t0});
+        }
+
+        // 8c. A computer joins the hub while both daemons run: `sketerm peer` on
+        //     either side is all it takes. It is refused until the hub has it,
+        //     by the name it gave. The link to fedbox stays up throughout, and
+        //     when the new one leaves only its own link ends.
+        {
+            const t0 = nowMs();
+            const late = FedHost.make(arena, root, "fl");
+            const late_ssh = FakeSsh.make(arena, root, "late", &hub, mux_bin);
+            writeFileOrFail(std.fmt.allocPrintSentinel(arena, "{s}/sketerm/config.conf", .{late.cfg}, 0) catch fail("oom"), "[domain.fedhub]\nhost = fedhub\ntransport = ssh\n", 0o600);
+            const late_pid = startFedDaemon(arena, &late, mux_bin, late_ssh.path.ptr, FED_LATE);
+            var lou = late.server(allocator, arena, exe, "lou");
+            lou.initialize();
+            _ = registered(&lou, arena, "f8c. lou");
+            const log_path = std.fmt.allocPrint(arena, "{s}/sketerm/mux.log", .{hub.st}) catch fail("oom");
+            const log_from = if (readfile.capped(arena, log_path, 64 << 20)) |b| b.len else 0;
+
+            late.peerSetup(allocator, arena, exe, &.{ "join", "fedhub" }, "f8c. join");
+            const refused = awaitHostWhy(&lou, arena, "", "refused", 60_000, "f8c. the hub does not have it yet");
+            contains(str(refused, "detail", "f8c. refusal"), "[domain." ++ FED_LATE ++ "]", "f8c. the refusal names the section the hub needs");
+            hub.peerSetup(allocator, arena, exe, &.{ "hub", "add", FED_LATE, "--inbound" }, "f8c. hub add");
+            const lou_on_hub = FED_LATE ++ "/lou";
+            _ = awaitListed(&zed, arena, lou_on_hub, "up", 90_000, "f8c. zed lists lou");
+            _ = awaitListed(&lou, arena, zed_on_mem, "up", 20_000, "f8c. lou lists zed");
+            mailBothWays(&lou, &zed, arena, zed_on_mem, lou_on_hub, "f8c.");
+
+            late.peerSetup(allocator, arena, exe, &.{"leave"}, "f8c. leave");
+            _ = awaitListed(&zed, arena, lou_on_hub, "down", 20_000, "f8c. lou's link ends");
+            hub.peerSetup(allocator, arena, exe, &.{ "hub", "remove", FED_LATE }, "f8c. hub remove");
+            awaitUnlisted(&zed, arena, lou_on_hub, "f8c. the hub drops lou");
+            _ = awaitListed(&zed, arena, mia_on_hub, "up", 5_000, "f8c. fedbox is still linked");
+            const whole = readfile.capped(arena, log_path, 64 << 20) orelse fail("f8c. the hub's log is unreadable");
+            if (std.mem.indexOf(u8, whole[@min(log_from, whole.len)..], "link to " ++ FED_DOMAIN ++ " down") != null) fail("f8c. the link to fedbox went down meanwhile");
+            lou.closeStdinWait();
+            stopFedDaemon(late_pid);
+            std.debug.print("smoke: peers: federation takes a new member while the daemons run, and lets it go ok ({d} ms)\n", .{nowMs() - t0});
         }
 
         // 9. Aliases across the federation, no GUI anywhere: a session named

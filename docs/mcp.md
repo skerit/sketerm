@@ -3950,9 +3950,14 @@ whose config says so; every other daemon is dialed by it, or calls in
   domain's `peers` and `peer_link` and keeps the rest of its section.
   Both edit config.conf in place, every other line and comment kept, print
   what changed (`already set up` when nothing did; `--dry-run` writes
-  nothing), and refuse a config that sets `peer_hub_domain`. The daemon
-  reads these keys only when it starts: restart it with no sessions
-  attached. `sketerm peer status` prints this host's role (hub, member or
+  nothing), and refuse a config that sets `peer_hub_domain`. Then they
+  tell the daemon that runs, which takes it over at once (welcome flag
+  `peer_reload`): links the change does not concern stay up, and mail for
+  a domain that was removed is there again when it is added again. After
+  editing these keys by hand, run the same command again to tell it. A
+  daemon that predates this says so: `sketerm mux handover` replaces it
+  and keeps the sessions. `sketerm peer status` prints this host's role
+  (hub, member or
   off), its federated domains with their `peer_link`, and the daemon's
   live link states (`peer_list` `hosts`).
 - **Addresses**: on the hub a remote peer is `<domain>/<name>`; on a
@@ -4081,7 +4086,10 @@ exactly as on a hub-dialed link.
   this host's name as its daemon announces it (`gethostname`, or
   `SKETERM_MUX_PEER_HOST`). `sketerm peer leave` clears
   `peer_hub_domain`. `join` refuses a config with `peer_hub = true`, and
-  `hub add` one with `peer_hub_domain`. Restart each daemon afterwards.
+  `hub add` one with `peer_hub_domain`. Nothing has to be started again:
+  a hub that does not have the member yet refuses it, naming the section
+  it needs (`sketerm peer status` on the member shows it), and takes it at
+  the next dial once it has.
 
 - **Handshake**: the member sends `peer_member_hello` with its own host
   name; the hub accepts it only from a `[domain.<that host>] peers =

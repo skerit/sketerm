@@ -392,6 +392,7 @@ pub fn handleFrame(self: *Daemon, cl: *Client, frame: wire.Frame) void {
         .peer_retract => daemon_peers.handleRetract(self, cl, frame.payload),
         .peer_recalled => daemon_peers.handleRecalled(self, cl, frame.payload),
         .peer_hook_presence => daemon_peers.handleHookPresence(self, cl, frame.payload),
+        .peer_reload => daemon_peers.handleReload(self, cl),
         // Federation: a hub's link (the broker keeps the routes).
         .peer_hub_hello => daemon_peers.handleHubHello(self, cl, frame.payload),
         // A call-in member's link (on a hub).
