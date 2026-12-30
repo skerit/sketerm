@@ -557,6 +557,38 @@ test "a broker adopts an orphaned worker over a fresh control channel" {
     try t.expectEqual(@as(c_int, -1), worker.control_fd);
 }
 
+test "a session of the per-user daemon on macOS, whose temporary folder has a long name, is adoptable" {
+    if (!platform.is_macos) return error.SkipZigTest;
+    const dir = pathz.TempDir.make("adopt-long") orelse return error.SkipZigTest;
+    defer dir.remove();
+    var real_buf: [4096]u8 = undefined;
+    var z: [4096]u8 = undefined;
+    const real = std.mem.span(c.realpath(try pathz.pathZ(&z, dir.path()), &real_buf) orelse return error.SkipZigTest);
+    // As long as "/private/var/folders/<2>/<30>/T/sketerm/mux.sock" is.
+    const want = 73;
+    const leaf = "/mux.sock";
+    try t.expect(real.len + 1 + leaf.len < want);
+    var sock_buf: [want]u8 = @splat('s');
+    @memcpy(sock_buf[0..real.len], real);
+    sock_buf[real.len] = '/';
+    @memcpy(sock_buf[want - leaf.len ..], leaf);
+    try pathz.makeDirs(sock_buf[0 .. want - leaf.len], 0o700);
+
+    const worker = try testdaemon.bare(.worker);
+    defer worker.deinit();
+    worker.broker_sock = try t.allocator.dupe(u8, &sock_buf);
+    workerListen(worker, "0123456789abcdef0123456789abcdef");
+    try t.expect(worker.adopt_fd >= 0);
+    try t.expectEqual(@as(usize, 108), worker.adopt_path.?.len);
+    // The next broker finds it by the long name and gets through to it.
+    const broker = try testdaemon.bare(.broker);
+    defer broker.deinit();
+    broker.sock_path = try t.allocator.dupe(u8, &sock_buf);
+    brokerScan(broker);
+    try t.expectEqual(@as(usize, 1), broker.workers.items.len);
+    workerOnAdopt(worker);
+}
+
 test "what a session was started with, and when, survives a change of broker" {
     var pair: [2]c_int = undefined;
     try t.expectEqual(@as(c_int, 0), platform.controlSocketpair(&pair, daemon_control.WORKER_META_BUF));

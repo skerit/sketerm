@@ -71,7 +71,10 @@ next broker on the same socket adopts the running workers
   broker-routed operations (a rename from an attached client) fail
   until a broker adopts it. A worker whose listener could not be
   created (a socket path over the `sockaddr_un` limit) keeps the old
-  behaviour and exits with its broker.
+  behaviour and exits with its broker. On macOS that was every session
+  of the per-user daemon until 30 December 2026: under the temporary folder
+  the path has 108 bytes and 103 fit. `sockpath.fillSockaddrUn` leaves out
+  the `/private` such a path begins with, which is the same file.
 - **Adoption.** A broker scans that directory at startup, and waits up
   to 1.5 s for the answers before serving anyone, so the first `list`
   after a restart shows every session. It rescans every 2 s after that.

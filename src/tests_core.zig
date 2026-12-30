@@ -322,6 +322,7 @@ comptime {
     _ = @import("procinv.zig");
     _ = @import("mux/shell.zig");
     _ = @import("mux/snapshot.zig");
+    _ = @import("mux/sockpath.zig");
     _ = @import("mux/stop_order_test.zig");
     _ = @import("mux/wavcap.zig");
     _ = @import("mux/wire.zig");

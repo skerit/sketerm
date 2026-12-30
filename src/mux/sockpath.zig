@@ -10,8 +10,35 @@ const platform = @import("../util/platform.zig");
 pub fn fillSockaddrUn(addr: *c.struct_sockaddr_un, path: []const u8) error{BadPath}!void {
     addr.* = std.mem.zeroes(c.struct_sockaddr_un);
     addr.sun_family = c.AF_UNIX;
-    if (path.len >= addr.sun_path.len) return error.BadPath;
-    @memcpy(addr.sun_path[0..path.len], path);
+    const fits = if (path.len < addr.sun_path.len) path else shorterSpelling(path);
+    if (fits.len >= addr.sun_path.len) return error.BadPath;
+    @memcpy(addr.sun_path[0..fits.len], fits);
+}
+
+/// macOS: `/var` and `/tmp` are links into `/private`, so what `realpath`
+/// says is 8 bytes longer than it has to be. The user's temporary folder is
+/// so long that a session's own socket in it passed the limit by 5.
+fn shorterSpelling(path: []const u8) []const u8 {
+    if (platform.is_macos) inline for (.{ "/private/var/", "/private/tmp/" }) |real| {
+        if (std.mem.startsWith(u8, path, real)) return path["/private".len..];
+    };
+    return path;
+}
+
+test "a socket path over the limit is taken by its shorter name where it has one" {
+    const t = std.testing;
+    var addr: c.struct_sockaddr_un = undefined;
+    const session = "/private/var/folders/ll/z5s8dzys60zg3p6y7l795c800000gn/T/sketerm/mux.sock.w/0123456789abcdef0123456789abcdef";
+    try t.expectEqual(@as(usize, 108), session.len);
+    if (platform.is_macos) {
+        try fillSockaddrUn(&addr, session);
+        try t.expectEqualStrings(session["/private".len..], std.mem.sliceTo(&addr.sun_path, 0));
+    } else try t.expectError(error.BadPath, fillSockaddrUn(&addr, session));
+    // One that fits is left as it is; one too long under any name is refused.
+    try fillSockaddrUn(&addr, "/private/var/run/x.sock");
+    try t.expectEqualStrings("/private/var/run/x.sock", std.mem.sliceTo(&addr.sun_path, 0));
+    try t.expectError(error.BadPath, fillSockaddrUn(&addr, "/private/var/" ++ &@as([120:0]u8, @splat('x'))));
+    try t.expectError(error.BadPath, fillSockaddrUn(&addr, "/private/etc/" ++ &@as([95:0]u8, @splat('x'))));
 }
 
 /// The per-user daemon's default socket path.
