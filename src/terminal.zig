@@ -203,6 +203,9 @@ pub const Terminal = struct {
     /// Fired when the mux daemon confirmed a session rename. The new
     /// name is already committed to `remote.session`.
     on_session_renamed: ?*const fn (ctx: ?*anyopaque, name: []const u8) void = null,
+    /// The daemon did not rename this session, and `why`: another one has
+    /// the name.
+    on_rename_refused: ?*const fn (ctx: ?*anyopaque, why: []const u8) void = null,
     /// Fired when the daemon said which peer runs in this session's
     /// process tree, or its subject changed (`sessionPeer`, `peerSubject`).
     on_session_peer: ?*const fn (ctx: ?*anyopaque) void = null,
@@ -1797,6 +1800,7 @@ pub const Terminal = struct {
                     diag.print("sketerm: mux rename of '{s}' rejected: {s}\n", .{ remote.session, info.message });
                     self.allocator.free(pending);
                     remote.pending_rename = null;
+                    if (self.on_rename_refused) |f| f(self.user_ctx, info.message);
                 }
             },
             .file_reply => self.handleFileReply(frame.payload),
@@ -2103,18 +2107,20 @@ pub const Terminal = struct {
 
     /// Ask the daemon to rename this remote session. The new name is
     /// committed (and `on_session_renamed` fired) only when the OK
-    /// frame comes back.
-    pub fn renameSession(self: *Terminal, new_name: []const u8) void {
-        const remote = self.remote orelse return;
-        if (!remote.canSend()) return;
+    /// frame comes back; `on_rename_refused` says why it does not.
+    /// @return whether the daemon was asked.
+    pub fn renameSession(self: *Terminal, new_name: []const u8) bool {
+        const remote = self.remote orelse return false;
+        if (!remote.canSend()) return false;
         self.cancelTransportUpgrade();
-        if (remote.pending_rename != null or remote.pending_record != 0) return;
-        if (new_name.len == 0 or new_name.len > 64) return;
-        if (std.mem.eql(u8, new_name, remote.session)) return;
-        const pending = self.allocator.dupe(u8, new_name) catch return;
+        if (remote.pending_rename != null or remote.pending_record != 0) return false;
+        if (new_name.len == 0 or new_name.len > 64) return false;
+        if (std.mem.eql(u8, new_name, remote.session)) return false;
+        const pending = self.allocator.dupe(u8, new_name) catch return false;
         if (remote.pending_rename) |old| self.allocator.free(old);
         remote.pending_rename = pending;
         self.sendPendingRename();
+        return true;
     }
 
     fn sendPendingRename(self: *Terminal) void {
@@ -3561,6 +3567,7 @@ pub const Terminal = struct {
         self.on_pointer_shape = null;
         self.on_set_profile = null;
         self.on_session_renamed = null;
+        self.on_rename_refused = null;
         self.on_recording_changed = null;
         self.on_transfer = null;
         self.on_listing = null;
@@ -5048,7 +5055,7 @@ test "a tagged mux error is never charged to an unrelated pending request" {
     try std.testing.expectEqualStrings("not json at all", junk.message);
 }
 
-test "a rejected resize is reported and leaves a pending rename alone" {
+test "a rejected resize is reported and leaves a pending rename alone; a rejected rename says why" {
     const a = std.testing.allocator;
     var remote = Terminal.Remote{
         .conn = .{ .allocator = a, .fd = -1 },
@@ -5061,6 +5068,12 @@ test "a rejected resize is reported and leaves a pending rename alone" {
     defer if (remote.pending_rename) |p| a.free(p);
 
     const Capture = struct {
+        fn refused(_: ?*anyopaque, why: []const u8) void {
+            refusals += 1;
+            len = @min(why.len, body.len);
+            @memcpy(body[0..len], why[0..len]);
+        }
+        var refusals: u32 = 0;
         var body: [256]u8 = undefined;
         var len: usize = 0;
         var calls: u32 = 0;
@@ -5071,12 +5084,14 @@ test "a rejected resize is reported and leaves a pending rename alone" {
         }
     };
     Capture.calls = 0;
+    Capture.refusals = 0;
 
     var term: Terminal = undefined;
     term.allocator = a;
     term.remote = &remote;
     term.user_ctx = null;
     term.on_notification = Capture.notify;
+    term.on_rename_refused = Capture.refused;
 
     term.handleRemoteFrame(.{
         .ftype = .err,
@@ -5087,6 +5102,14 @@ test "a rejected resize is reported and leaves a pending rename alone" {
     try std.testing.expectEqual(@as(u32, 1), Capture.calls);
     try std.testing.expectEqualStrings(mux_wire.TERMINAL_SIZE_PROTOCOL_ERROR, Capture.body[0..Capture.len]);
     try std.testing.expect(remote.pending_rename != null);
+    try std.testing.expectEqual(@as(u32, 0), Capture.refusals);
+
+    // What names no request is the answer to the rename: whoever asked hears why.
+    term.handleRemoteFrame(.{ .ftype = .err, .payload = "{\"error\":\"session name already exists\"}" });
+    try std.testing.expectEqual(@as(u32, 1), Capture.refusals);
+    try std.testing.expectEqualStrings("session name already exists", Capture.body[0..Capture.len]);
+    try std.testing.expect(remote.pending_rename == null);
+    try std.testing.expectEqualStrings("work", remote.session);
 }
 
 /// A Terminal over no transport, for frames handed to it directly.

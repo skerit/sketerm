@@ -3886,7 +3886,8 @@ characters (no newlines or tabs); anything else is refused.
   "..."`, for a `read --follow` program or a session reached from
   elsewhere. `SKETERM_PEER_NAME` never redirects a subject; only `--name`
   does.
-- From the sketerm GUI: the pane menu's Pane > Set Subject… names the peer
+- From the sketerm GUI: the pane menu's Pane > Set Subject…, or the card
+  behind Names and Subject…, names the peer
   whose process runs in that pane's process tree (insensitive when none
   does). Empty clears it.
 - Nothing else sets it: no title and no session name becomes a subject. (Until

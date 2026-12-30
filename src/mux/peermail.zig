@@ -405,6 +405,7 @@ pub const Present = struct {
     alias: []const u8,
     subject: []const u8,
     note: []const u8 = "",
+    note_age_ms: ?i64 = null,
     model: []const u8 = "",
     /// "" = not known.
     conversation: []const u8 = "",
@@ -2152,13 +2153,15 @@ pub const Store = struct {
         var out: std.ArrayList(Present) = .empty;
         for (self.peers.items) |p| {
             const box = self.boxOf(p.address);
+            const note = if (box) |b| freshNote(b.note, b.note_ms, now) else "";
             try out.append(arena, .{
                 .address = p.address,
                 .live = true,
                 .state = p.state,
                 .alias = if (box) |b| b.alias else "",
                 .subject = if (box) |b| b.subject else "",
-                .note = if (box) |b| freshNote(b.note, b.note_ms, now) else "",
+                .note = note,
+                .note_age_ms = if (note.len > 0) now - box.?.note_ms else null,
                 .model = p.model,
                 .conversation = p.conversation,
                 .context_pct = p.context_pct,
@@ -6052,9 +6055,12 @@ test "aliases: a renamed session takes its new name's alias; the old one reaches
         try s.offerNames(k, .{ .name = "Zenit" }, 2);
         try t.expectEqualStrings("zenit-1", s.aliasOf(k));
         try t.expect(rec.count(1, .self_changed) > before);
-        // The suffix is not its name: offered again it stays.
+        // The suffix is not its name: offered again it stays, also once the
+        // one it made way for is gone, whose mail is not its own.
+        s.deregister(2, 3);
         try s.offerNames(k, .{ .name = "Zenit" }, 3);
         try t.expectEqualStrings("zenit-1", s.aliasOf(k));
+        try t.expect(s.knows("p-00000002"));
         // 4. What it was called reaches it, in a title's spelling too.
         for ([_][]const u8{ "kozze", "Kozze", "zenit-1" }) |to| {
             try t.expectEqual(PeerOutcome.delivered, (try sendText(&s, 9, to, to, 4, &idb)).outcome);
@@ -6090,7 +6096,8 @@ test "aliases: a renamed session takes its new name's alias; the old one reaches
     s.deregister(1, 30);
     try s.register(4, regPane("00000004"), 31);
     try s.offerNames("p-00000004", .{ .name = "Zenit 1" }, 31);
-    _ = try sendText(&s, 9, "qq-2", "an older name", 32, &idb);
+    try t.expectEqual(PeerOutcome.delivered, (try sendText(&s, 9, "qq-2", "an older name", 32, &idb)).outcome);
+    try t.expectEqualStrings("an older name", rec.last().text);
     try t.expectEqualStrings("p-00000004", rec.last().to);
 }
 

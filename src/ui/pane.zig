@@ -22,6 +22,7 @@ const logins = @import("../mux/logins.zig");
 const pathz = @import("../util/pathz.zig");
 const hosts = @import("../machines/hosts.zig");
 const sessname = @import("../mux/sessname.zig");
+const namescard = @import("namescard.zig");
 const input = @import("input.zig");
 const a11y = @import("../a11y/atspi.zig");
 const platform = @import("../util/platform.zig");
@@ -544,6 +545,7 @@ pub const Pane = struct {
         terminal.on_pointer_shape = onPointerShapeEvent;
         terminal.on_set_profile = onSetProfileEvent;
         terminal.on_session_renamed = onSessionRenamedEvent;
+        terminal.on_rename_refused = onRenameRefusedEvent;
         terminal.on_session_peer = onSessionPeerEvent;
         terminal.on_peers = onPeersChanged;
         terminal.on_app_view = onAppViewEvent;
@@ -677,6 +679,7 @@ pub const Pane = struct {
             .mux_detach, .mux_rename, .mux_kill => if (remote) |r| !r.ephemeral else false,
             .upload_file, .download_file => if (remote) |r| r.host != null else false,
             .set_peer_subject => self.terminal.sessionPeer() != null,
+            .session_names => remote != null,
             .record_session => !self.terminal.recording,
             .record_session_stop => self.terminal.recording,
             .toggle_browser_face => self.hasBrowserFace(),
@@ -1633,6 +1636,8 @@ pub const Pane = struct {
 
     fn refreshTitlebarLabel(self: *Pane) void {
         if (self.widgets_dead) return;
+        // It runs whenever one of the names moved.
+        defer namescard.changed(self.id);
         const lbl = self.titlebar.label orelse return;
         const text = self.displayTitle() orelse "Terminal";
         const z = self.allocator.allocSentinel(u8, text.len, 0) catch return;
@@ -2112,6 +2117,14 @@ fn onSessionRenamedEvent(ctx: ?*anyopaque, name: []const u8) void {
     const self = cast.userData(Pane, ctx);
     self.refreshTitlebarLabel();
     if (self.sinks.on_session_renamed) |f| f(self.sinks.ctx, self, name);
+}
+
+fn onRenameRefusedEvent(ctx: ?*anyopaque, why: []const u8) void {
+    const self = cast.userData(Pane, ctx);
+    if (namescard.refused(self.id, why)) return;
+    var buf: [256]u8 = undefined;
+    const text = std.fmt.bufPrint(&buf, "The session was not renamed. {s}", .{namescard.inWords(why)}) catch return;
+    if (self.sinks.on_notice) |f| f(self.sinks.ctx, text);
 }
 
 /// The daemon said which peer runs in this session, or its subject

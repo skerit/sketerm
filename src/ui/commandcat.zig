@@ -297,6 +297,7 @@ pub const curated = [_]Row{
     .{ .group = .sessions, .icon = "media-playback-stop-symbolic", .title = "Stop Session Recording", .desc = "Stop recording this terminal and keep the file.", .action = .record_session_stop, .on = terminal_front },
     .{ .group = .sessions, .icon = "network-offline-symbolic", .title = "Detach Session", .desc = "Let this session go on without this pane, which gets a new shell.", .action = .mux_detach, .on = terminal_front, .in = terminal_app },
     .{ .group = .sessions, .icon = "document-edit-symbolic", .title = "Rename Session…", .desc = "Give this session another name.", .action = .mux_rename, .on = terminal_front, .in = terminal_app },
+    .{ .group = .sessions, .icon = "document-properties-symbolic", .title = "Names and Subject…", .desc = "See and change what this session is called, its pane's title and what its assistant works on.", .also = "alias, note, rename, title", .action = .session_names, .on = terminal_front, .in = terminal_app },
     .{ .group = .sessions, .icon = "process-stop-symbolic", .title = "Kill Session", .desc = "End this session and everything that runs in it.", .action = .mux_kill, .on = terminal_front, .in = terminal_app },
 
     // Web. In a browser window New Tab opens a page already.

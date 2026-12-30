@@ -19,8 +19,11 @@
 //! computer is doing, without a login: as it is now, as it was when its
 //! connection is gone, and that an older one cannot say.
 //!
-//! State is read back with the `computers` and `computer-popover` control
-//! commands. Screenshots land
+//! What a session is called is read and changed on one card, below that label
+//! and over a terminal of this computer.
+//!
+//! State is read back with the `computers`, `computer-popover` and
+//! `names-card` control commands. Screenshots land
 //! in zig-out/smoke-machines-*.png. Everything created here is destroyed by
 //! exact pid / session name.
 
@@ -35,7 +38,7 @@ const muxrig = @import("smoke/muxrig.zig");
 const platform = @import("util/platform.zig");
 const smokecli = @import("smoke/displaycli.zig");
 
-const PARTS = rig.Parts("machines", &.{ .{ "RESTART", restartAndCrash }, .{ "NEXT", nextProgram }, .{ "OPEN", openThere }, .{ "LABEL", labelTells } });
+const PARTS = rig.Parts("machines", &.{ .{ "RESTART", restartAndCrash }, .{ "NEXT", nextProgram }, .{ "OPEN", openThere }, .{ "LABEL", labelTells }, .{ "NAMES", namesCard } });
 pub const SUITE = PARTS.suite;
 
 pub fn main(init: std.process.Init.Minimal) !u8 {
@@ -628,6 +631,103 @@ fn labelTells() !void {
     if (popovers.gone_since) return rig.fail("a terminal works and its popover says that its computer is gone", .{});
     if (loginsTo("hosta") != attached) return rig.fail("the popover made {d} logins", .{loginsTo("hosta") - attached});
     rig.say("PASS: the label of a terminal says how its computer is doing", .{});
+}
+
+/// What the card with a session's names shows.
+const Card = struct {
+    pane: u32 = 0,
+    name: []const u8 = "",
+    renames: bool = false,
+    title: []const u8 = "",
+    subject: ?[]const u8 = null,
+    alias: []const u8 = "",
+    program: []const u8 = "",
+    state: []const u8 = "",
+    note: []const u8 = "",
+    wrong: []const u8 = "",
+};
+
+fn reads(what: []const u8, want: Card) !void {
+    var wait = rig.within(10_000);
+    while (wait.more()) {
+        const card = (rig.ask(struct { card: ?Card = null }, .{ .cmd = "names-card" }) orelse continue).card orelse continue;
+        if (card.pane != want.pane or card.renames != want.renames or card.subject != null) continue;
+        if (std.mem.eql(u8, card.name, want.name) and std.mem.eql(u8, card.title, want.title) and std.mem.eql(u8, card.wrong, want.wrong))
+            return rig.say("{s}: \"{s}\", title \"{s}\", program \"{s}\" {s}", .{ what, card.name, card.title, card.program, card.wrong });
+    }
+    return rig.fail("{s}: the card is not as it should be: {s}", .{ what, rig.answer });
+}
+
+/// Replace the text of the field that has the keyboard, and Enter.
+fn enters(card: u32, text: []const u8) !void {
+    try rig.app.pressKey(card, "ctrl+a");
+    if (text.len > 0) try rig.app.typeText(card, text) else try rig.app.pressKey(card, "BackSpace");
+    rig.settle();
+    try rig.app.pressKey(card, "Return");
+}
+
+fn tabReads(pane: u32, title: []const u8) !void {
+    var wait = rig.within(10_000);
+    while (wait.more()) for (try rig.tabs()) |tab| {
+        if (tab.panes.len > 0 and tab.panes[0].id == pane and std.mem.endsWith(u8, tab.title, title)) return;
+    };
+    return rig.fail("the tab is not called \"{s}\": {s}", .{ title, rig.answer });
+}
+
+/// Everything a session is called is on one card, below the label of a
+/// terminal elsewhere and over one of this computer, and is changed there.
+fn namesCard() !void {
+    try begin();
+    rig.stage = "the names of a session elsewhere";
+    const pane = try selectedOf(2);
+    try mux("spawning another session on the first computer", &.{ "ssh:hosta", "spawn", "till" });
+    const before = logins();
+    try rig.app.focusWindow(rig.win);
+    try clickLabel();
+    try reads("below the label", .{ .pane = pane, .name = "shop", .renames = true });
+    try rig.app.pressKey(rig.win, "Escape");
+    try rig.noPopup();
+
+    try rig.tell(.{ .cmd = "action", .data = "session_names", .pane = pane });
+    var card = try rig.popup("Names and Subject…");
+    try enters(card, "till");
+    try reads("a name another one has", .{ .pane = pane, .name = "till", .renames = true, .wrong = "Another session on that computer has this name." });
+    rig.settle();
+    rig.shotOf(card, "names-refused", .{});
+    try enters(card, "counter");
+    try tabReads(pane, "counter @ lab");
+    try reads("a name of its own", .{ .pane = pane, .name = "counter", .renames = true });
+    try rig.app.pressKey(card, "Tab");
+    try enters(card, "Front desk");
+    try tabReads(pane, "Front desk");
+    try reads("a title", .{ .pane = pane, .name = "counter", .renames = true, .title = "Front desk" });
+    rig.settle();
+    rig.shotOf(card, "names", .{});
+    if (logins() != before) return rig.fail("the card made {d} logins", .{logins() - before});
+    const listing = mux_cli.fetchSessions(rig.allocator, "ssh:hosta") orelse return rig.fail("the first computer does not list its sessions", .{});
+    defer listing.deinit();
+    for (listing.value.sessions) |*s| {
+        if (std.mem.eql(u8, s.name, "counter")) break;
+    } else return rig.fail("the session was not renamed on its computer", .{});
+    // Without a title it goes by its name again.
+    try enters(card, "");
+    try tabReads(pane, "counter @ lab");
+    try rig.app.pressKey(card, "Escape");
+    try rig.noPopup();
+
+    rig.stage = "the names of a session here";
+    try rig.tell(.{ .cmd = "action", .data = "goto_tab_1" });
+    const here = try selectedOf(2);
+    if (here == pane) return rig.fail("the first tab did not come to the front", .{});
+    try rig.tell(.{ .cmd = "action", .data = "session_names", .pane = here });
+    card = try rig.popup("Names and Subject…");
+    try enters(card, "Here");
+    try tabReads(here, "Here");
+    rig.settle();
+    rig.shotOf(card, "names-here", .{});
+    try rig.app.pressKey(card, "Escape");
+    try rig.noPopup();
+    rig.say("PASS: a session's names are read and changed on one card", .{});
 }
 
 const PROGRAM: rig.Start = .{ .args = &.{"--no-save"} };

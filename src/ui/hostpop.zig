@@ -1,6 +1,7 @@
 //! What a click on a pane's computer label shows: how that computer is
-//! doing, where it is reached, and the ways on to its files and to
-//! "Computers and Sessions".
+//! doing, where it is reached, what the session there is called
+//! (`namescard.zig`), and the ways on to its files and to "Computers and
+//! Sessions".
 //!
 //! It opens with what `machinewatch.zig` knows already and follows it while
 //! it is open (`machinewatch.glance`), which dials nobody. What it says is
@@ -20,6 +21,7 @@ const iconload = @import("iconload.zig");
 const machineparts = @import("machineparts.zig");
 const machineswin = @import("machineswin.zig");
 const machinewatch = @import("machinewatch.zig");
+const namescard = @import("namescard.zig");
 const remotectl = @import("remotectl.zig");
 const files_entry = @import("../filebrowser/entry.zig");
 const paths = @import("../filebrowser/paths.zig");
@@ -27,9 +29,12 @@ const view = @import("../machines/view.zig");
 const Pane = @import("pane.zig").Pane;
 const newLabel = machineparts.newLabel;
 const setText = machineparts.setText;
+const wrapped = machineparts.wrapped;
+const narrow = machineparts.narrow;
+const factName = machineparts.factName;
 
 /// Its width without the frame a theme puts around it.
-const WIDTH = 316;
+pub const WIDTH = 316;
 /// How long a copy button shows that it copied.
 const COPIED_MS = 2_000;
 
@@ -54,6 +59,8 @@ const Card = struct {
     was: *c.GtkWidget,
     gauges: [machineparts.GAUGES]machineparts.Gauge,
     files: *c.GtkWidget,
+    /// Owned by its widgets, which are in here; null without memory for it.
+    names: ?*namescard.Section,
     /// The image of a copy button that says it copied, until `timer`.
     copied: ?*c.GtkWidget = null,
     timer: c.guint = 0,
@@ -83,6 +90,7 @@ const Card = struct {
         show(self.was, now.old);
         for (&self.gauges, 0..) |*g, i| g.update(if (i < now.meters.len) &now.meters[i] else null, now.old);
         c.gtk_widget_set_sensitive(self.files, @intFromBool(now.link != .silent));
+        if (self.names) |names| names.sync();
     }
 };
 
@@ -178,6 +186,12 @@ fn build(pane: *Pane, root: *c.GtkWidget) ?*c.GtkWidget {
     setText(was, "When it was last seen:");
     c.gtk_box_append(@ptrCast(gauges_box), was);
 
+    const names = namescard.Section.build(pane, whats);
+    if (names) |section| {
+        c.gtk_box_append(@ptrCast(said), c.gtk_separator_new(c.GTK_ORIENTATION_HORIZONTAL));
+        c.gtk_box_append(@ptrCast(said), section.root);
+    }
+
     const between = c.gtk_separator_new(c.GTK_ORIENTATION_HORIZONTAL).?;
     c.gtk_widget_set_margin_top(between, 6);
     c.gtk_widget_set_margin_bottom(between, 6);
@@ -198,6 +212,7 @@ fn build(pane: *Pane, root: *c.GtkWidget) ?*c.GtkWidget {
         .was = was,
         .gauges = undefined,
         .files = files,
+        .names = names,
     };
     for (&card.gauges) |*g| {
         g.build(gauges_box);
@@ -225,31 +240,6 @@ fn connect(obj: *c.GtkWidget, signal: [*:0]const u8, handler: anytype, user: any
 
 fn show(widget: ?*c.GtkWidget, on: bool) void {
     c.gtk_widget_set_visible(widget, @intFromBool(on));
-}
-
-/// A line of pale text that goes on below when it is long.
-fn wrapped() *c.GtkWidget {
-    const label = newLabel("dim-label");
-    c.gtk_label_set_ellipsize(@ptrCast(label), c.PANGO_ELLIPSIZE_NONE);
-    c.gtk_label_set_wrap(@ptrCast(label), 1);
-    c.gtk_label_set_wrap_mode(@ptrCast(label), c.PANGO_WRAP_WORD_CHAR);
-    narrow(label);
-    return label;
-}
-
-/// `label` takes the room there is and asks for none.
-fn narrow(label: *c.GtkWidget) void {
-    c.gtk_widget_set_hexpand(label, 1);
-    c.gtk_label_set_width_chars(@ptrCast(label), 1);
-    c.gtk_label_set_max_width_chars(@ptrCast(label), 1);
-}
-
-fn factName(text: [*:0]const u8, column: ?*c.GtkSizeGroup) *c.GtkWidget {
-    const label = newLabel("dim-label");
-    c.gtk_label_set_text(@ptrCast(label), text);
-    c.gtk_widget_set_margin_end(label, 8);
-    c.gtk_size_group_add_widget(column, label);
-    return label;
 }
 
 /// `value` with what it is in front of it, and a button that copies all of it.
@@ -372,11 +362,8 @@ fn showFiles(ref: remotectl.PaneRef) !void {
 /// What its computer says of a terminal that does not tell its folder; else
 /// the home folder there, "" when that is not known either.
 fn folderThere(arena: std.mem.Allocator, pane: *Pane) error{OutOfMemory}![]const u8 {
-    for (try machinewatch.build(arena)) |*m| for (m.rows) |*r| {
-        const place = r.open orelse continue;
-        if (place.token == pane.id) return if (r.cwd.len > 0) r.cwd else view.homeOn(m);
-    };
-    return "";
+    const found = try machinewatch.rowOf(arena, pane.id) orelse return "";
+    return if (found.row.cwd.len > 0) found.row.cwd else view.homeOn(found.machine);
 }
 
 fn onAll(_: *c.GtkButton, _: ?*anyopaque) callconv(.c) void {

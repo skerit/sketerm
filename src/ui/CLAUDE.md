@@ -172,7 +172,12 @@ flock; text of any other window goes to the owner or waits for it.
 `docs/computers.md`. `src/machines/` is the GTK-free model (which computers, the memory in
 `machines.json`, the words), `machinewatch.zig` asks and remembers for the whole process,
 `machineswin.zig` shows it, `sessionopen.zig` opens or starts sessions, `hostpop.zig` is what a
-click on the computer in a pane's title bar shows.
+click on the computer in a pane's title bar shows, and `namescard.zig` the card with a session's
+names, in there and as a popover of its own.
+
+- **What a session is called has one order**, `sessname.called` (title, name, subject, program
+  title): the tab, the title bar, the window and the list all ask it. A face in front of the
+  terminal comes before it.
 
 - **Looking must never cost a login**: a computer with an open session is asked over that
   session's connection (`Terminal.requestHostList`).

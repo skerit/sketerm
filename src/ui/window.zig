@@ -3796,6 +3796,7 @@ fn onShortcut(ctx: ?*anyopaque, action: @import("input.zig").Action) void {
         .shader_clear => self.clearPaneShader(),
         .set_pane_title => self.setFocusedPaneTitle(),
         .set_peer_subject => self.setFocusedPeerSubject(),
+        .session_names => if (self.focusedPane()) |pane| @import("namescard.zig").open(self, pane),
         .screenshot_pane => screenshotFocusedPane(self),
         .record_session => recordFocusedSession(self),
         .record_session_stop => if (self.focusedPane()) |p| p.terminal.requestRecordStop(),
@@ -3930,7 +3931,7 @@ fn onMuxRenameActivate(entry: *c.GtkEntry, user: ?*anyopaque) callconv(.c) void 
         const text_c = c.gtk_editable_get_text(@ptrCast(entry));
         if (text_c != null) {
             const text = std.mem.span(@as([*:0]const u8, @ptrCast(text_c)));
-            if (text.len > 0) ref.pane.terminal.renameSession(text);
+            if (text.len > 0) _ = ref.pane.terminal.renameSession(text);
         }
     }
     c.gtk_popover_popdown(@ptrCast(ctx.popover));

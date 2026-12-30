@@ -1848,6 +1848,9 @@ pub const SessionAssistant = struct {
     subject: []const u8 = "",
     /// What it says itself that it is doing now.
     note: []const u8 = "",
+    /// How long ago it said so (a clock elsewhere tells another time); null
+    /// without a note, or from an older daemon.
+    note_age_ms: ?i64 = null,
     model: []const u8 = "",
     /// What its conversation is resumed by; "" = not known.
     conversation: []const u8 = "",

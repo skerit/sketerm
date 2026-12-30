@@ -673,6 +673,8 @@ either side of a version step parses.
   known, another client starts unknown. Only a `vocab.validConversationId` is taken, since it ends
   up on a command line. opencode's is not known: its plugin sees the session of a tool call, which
   may be a subagent's.
+- `assistant.note_age_ms` is how old its note is by its own computer's clock; null without a note,
+  and from a daemon that does not tell.
 - An older worker sends none of these after it is adopted: the defaults. `command` lives in the
   worker and rides `'M'`, so it outlives its broker.
 

@@ -266,6 +266,7 @@ comptime {
     _ = @import("ui/app_launcher.zig");
     _ = @import("ui/machineswin.zig");
     _ = @import("ui/machinewatch.zig");
+    _ = @import("ui/namescard.zig");
     _ = @import("ui/sessionopen.zig");
     _ = @import("ui/editorlsp.zig");
     _ = @import("ui/editorproj.zig");

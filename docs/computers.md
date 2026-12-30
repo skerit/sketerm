@@ -54,6 +54,16 @@ the subject, else the program's title. A file, a folder or a web page in front
 of a terminal shows its own title while it is there, and the title of a tab is
 not repeated in the bars of its panes.
 
+**Names and Subject…** in the menu of a terminal and in the command palette (the
+action `session_names`) shows all of it on one card. The name of the session,
+the title of its pane and the subject can be changed right there: Enter saves,
+and a name that another session on that computer has is refused at the field.
+Below them are the alias, what the program and the assistant say of themselves,
+and what that one is at. For a session on another computer the card is a part
+of what a click on the computer's name shows (next section). A session that
+ends with its tab, which is every plain tab of this computer, keeps the name
+sketerm gave it: give its pane a title.
+
 Rename a session and its alias goes along; what it was called before still
 reaches the assistant, until another session is called that. An alias you set
 yourself stays. A title or a subject changes neither name.
@@ -75,6 +85,7 @@ A click on the label shows how that computer is doing: its system, how long it
 has been up, the address you connected with, its address on its own network and
 the three gauges. All of it comes over the connection the terminal has, so
 looking costs no login. The buttons beside the name and the addresses copy them.
+Below that is the card with the names of the session.
 "Show Its Files" opens the folder the terminal is in. When the connection is
 lost the last values stay, in grey, with when they were seen.
 
@@ -160,6 +171,7 @@ it current without a window.
 | asking the daemons, saving the memory, the message after a restart | `src/ui/machinewatch.zig` |
 | the window | `src/ui/machineswin.zig` |
 | what a click on the label of a terminal shows | `src/ui/hostpop.zig` |
+| the card with the names of a session | `src/ui/namescard.zig` |
 | the labels and gauges of both | `src/ui/machineparts.zig` |
 | tabs for sessions: go to, attach, start again | `src/ui/sessionopen.zig` |
 | `mux list --all` | `src/ipc/machines_cli.zig` |

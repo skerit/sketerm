@@ -830,6 +830,11 @@ pub fn ipcDispatch(self: *Window, req: ipc_protocol.Request, out: *std.ArrayList
         var arena_state: std.heap.ArenaAllocator = .init(allocator);
         defer arena_state.deinit();
         try ipc_protocol.writeOk(out, allocator, "popover", try @import("hostpop.zig").shown(arena_state.allocator()));
+    } else if (eql(u8, req.cmd, "names-card")) {
+        // What the card with a session's names shows now; null = none is open.
+        var arena_state: std.heap.ArenaAllocator = .init(allocator);
+        defer arena_state.deinit();
+        try ipc_protocol.writeOk(out, allocator, "card", try @import("namescard.zig").shown(arena_state.allocator()));
     } else if (eql(u8, req.cmd, "new-tab")) {
         const target = activeOrSelf(self);
         var title_buf: [256:0]u8 = undefined;
@@ -1429,6 +1434,7 @@ fn paneRoute(action: input.Action) PaneRoute {
         .shader_clear,
         .set_pane_title,
         .set_peer_subject,
+        .session_names,
         .screenshot_pane,
         .record_session,
         .record_session_stop,

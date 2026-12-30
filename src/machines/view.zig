@@ -82,6 +82,12 @@ pub const Row = struct {
     doing: []const u8 = "",
     /// What its assistant is called among the others.
     alias: []const u8 = "",
+    /// What that one says itself it is doing, which `about` may be, and how
+    /// long ago it said so.
+    note: []const u8 = "",
+    note_age_ms: ?i64 = null,
+    /// What it is at, in words (`moodOf`); "" = none in it, or not known.
+    mood: []const u8 = "",
     /// The program or assistant in it; "" = only its shell, or not known.
     program: []const u8 = "",
     /// Its folder, with ~ for the home it is in.
@@ -343,6 +349,9 @@ fn liveRow(arena: std.mem.Allocator, s: *const mux_cli.SessionInfo, names: *cons
         .about = text.about,
         .doing = text.doing,
         .alias = if (s.assistant) |*x| x.alias else if (last) |b| b.alias else "",
+        .note = if (s.assistant) |*x| x.note else "",
+        .note_age_ms = if (s.assistant) |*x| x.note_age_ms else null,
+        .mood = if (s.assistant) |*x| moodOf(x.state) else "",
         .program = program,
         .folder = try folderOf(arena, s.cwd),
         .state = state,
@@ -369,6 +378,18 @@ pub fn nameHere(arena: std.mem.Allocator, listing: *const mux_cli.Welcome, known
     if (s.app) return appName(s);
     const names: Names = .{ .label = "", .host = "", .hostname = if (listing.machine) |f| f.hostname else "" };
     return (try liveRow(arena, s, &names, true, known, listing.machine != null)).name;
+}
+
+/// The state of an assistant for a person; "" for one that says nothing, and
+/// for a word a later daemon has.
+fn moodOf(state: []const u8) []const u8 {
+    return switch (std.meta.stringToEnum(vocab.PeerState, state) orelse return "") {
+        .starting => "Starting",
+        .working => "Working",
+        .idle => "Idle",
+        .waiting_user => "Waits for you",
+        .unknown, .gone => "",
+    };
 }
 
 fn rememberedRow(arena: std.mem.Allocator, s: *const memory.Session, names: *const Names) error{OutOfMemory}!Row {

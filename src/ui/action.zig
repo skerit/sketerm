@@ -130,6 +130,9 @@ pub const Action = enum {
     /// Set (or clear) the subject of the peer running in the focused
     /// pane's session: what it works on, for peer_list and the tab title.
     set_peer_subject,
+    /// Everything the focused pane's session is called, and what it is
+    /// about, on one card, to be changed there.
+    session_names,
     /// Save the focused pane as a PNG through a save dialog.
     screenshot_pane,
     /// Start an asciicast recording of the focused session; the file is

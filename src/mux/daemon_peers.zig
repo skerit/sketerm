@@ -724,6 +724,7 @@ pub fn sessionAssistants(d: *Daemon, arena: std.mem.Allocator) error{OutOfMemory
             .alias = p.alias,
             .subject = p.subject,
             .note = p.note,
+            .note_age_ms = p.note_age_ms,
             .model = p.model,
             .conversation = p.conversation,
             .context_pct = p.context_pct,

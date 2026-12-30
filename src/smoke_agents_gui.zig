@@ -16,7 +16,8 @@
 //!      pane's shell, and `sketerm peer list` shows it at the address
 //!      `p-<the session's origin id>` with an alias made of the pane's
 //!      title and no subject; the subject the user sets is left alone when
-//!      the pane is titled anew, and so is the alias.
+//!      the pane is titled anew, and so is the alias; and the card behind
+//!      "Names and Subject…" tells all of that and the assistant's note.
 //!
 //! The chip's and the popover's text must also READ: each word's glyphs
 //! against the background behind them, at WCAG AA. There is one part
@@ -424,5 +425,36 @@ fn peerInPane(session: Session) !void {
     try setPaneTitle(session.name, PEER_RETITLE);
     try stays(address, PEER_ALIAS, "template links", "re-titling the pane");
     rig.say("PASS 5b: re-titled to '{s}', the alias and the subject stayed", .{PEER_RETITLE});
+
+    // 5c. the card with the session's names tells all of it, the note too.
+    _ = try sketerm("peer note --name {s} 'landing M015'", .{address});
+    try rig.noPopup();
+    try rig.tell(.{ .cmd = "action", .data = "session_names", .session = session.name });
+    const card = try rig.popup("Names and Subject…");
+    try cardReads("template links");
+    rig.settle();
+    rig.shotOf(card, "names", .{});
+    // Its title has the keyboard, and the subject comes after it.
+    try rig.app.pressKey(card, "Tab");
+    try rig.app.pressKey(card, "ctrl+a");
+    try rig.app.typeText(card, "the shop front");
+    rig.settle();
+    try rig.app.pressKey(card, "Return");
+    try cardReads("the shop front");
+    try becomes(address, PEER_ALIAS, "the shop front");
+    try rig.app.pressKey(card, "Escape");
+    try rig.noPopup();
+    rig.say("PASS 5c: the card tells alias, subject and note, and the subject was changed there", .{});
     try rig.tell(.{ .cmd = "send-keys", .data = "ctrl+c" });
+}
+
+fn cardReads(subject: []const u8) !void {
+    const Card = struct { title: []const u8 = "", subject: ?[]const u8 = null, alias: []const u8 = "", note: []const u8 = "" };
+    var wait = rig.within(15_000);
+    while (wait.more()) {
+        const now = (rig.ask(struct { card: ?Card = null }, .{ .cmd = "names-card" }) orelse continue).card orelse continue;
+        if (std.mem.eql(u8, now.title, PEER_RETITLE) and std.mem.eql(u8, now.alias, PEER_ALIAS) and std.mem.eql(u8, now.subject orelse "", subject) and
+            std.mem.startsWith(u8, now.note, "landing M015 (")) return;
+    }
+    return rig.fail("the card is not as it should be: {s}", .{rig.answer});
 }

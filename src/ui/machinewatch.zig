@@ -231,6 +231,18 @@ pub fn brief(arena: std.mem.Allocator, spec: []const u8) error{OutOfMemory}!view
     }, clock.wallMs()));
 }
 
+pub const Found = struct { machine: *const view.Machine, row: *const view.Row };
+
+/// What is known of the session in `pane`, from its computer's last answer;
+/// null while there is none.
+pub fn rowOf(arena: std.mem.Allocator, pane: u32) error{OutOfMemory}!?Found {
+    for (try build(arena)) |*m| for (m.rows) |*r| {
+        const place = r.open orelse continue;
+        if (place.token == pane) return .{ .machine = m, .row = r };
+    };
+    return null;
+}
+
 /// Whether every computer has answered, or failed to, since somebody began
 /// to look.
 pub fn settled() bool {

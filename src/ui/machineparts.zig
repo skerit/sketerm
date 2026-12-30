@@ -34,6 +34,31 @@ pub fn newLabel(class: ?[*:0]const u8) *c.GtkWidget {
     return label;
 }
 
+/// A line of pale text that goes on below when it is long.
+pub fn wrapped() *c.GtkWidget {
+    const label = newLabel("dim-label");
+    c.gtk_label_set_ellipsize(@ptrCast(label), c.PANGO_ELLIPSIZE_NONE);
+    c.gtk_label_set_wrap(@ptrCast(label), 1);
+    c.gtk_label_set_wrap_mode(@ptrCast(label), c.PANGO_WRAP_WORD_CHAR);
+    narrow(label);
+    return label;
+}
+
+/// `label` takes the room there is and asks for none.
+pub fn narrow(label: *c.GtkWidget) void {
+    c.gtk_widget_set_hexpand(label, 1);
+    c.gtk_label_set_width_chars(@ptrCast(label), 1);
+    c.gtk_label_set_max_width_chars(@ptrCast(label), 1);
+}
+
+pub fn factName(text: [*:0]const u8, column: ?*c.GtkSizeGroup) *c.GtkWidget {
+    const label = newLabel("dim-label");
+    c.gtk_label_set_text(@ptrCast(label), text);
+    c.gtk_widget_set_margin_end(label, 8);
+    c.gtk_size_group_add_widget(column, label);
+    return label;
+}
+
 pub fn setText(label: *c.GtkWidget, text: []const u8) void {
     var buf: [600:0]u8 = undefined;
     const z = strz.copyZ(&buf, strz.clipUtf8(text, buf.len - 1));
