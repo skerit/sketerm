@@ -14,6 +14,7 @@ const atomicwrite = @import("../util/atomicwrite.zig");
 const hosts = @import("hosts.zig");
 const readfile = @import("../util/readfile.zig");
 const sessname = @import("../mux/sessname.zig");
+const strz = @import("../util/strz.zig");
 const xdg = @import("../util/xdg.zig");
 const mux_cli = @import("../ipc/mux_cli.zig");
 
@@ -573,8 +574,9 @@ fn change(x: *const Machine, y: *const Machine) Change {
 fn copied(a: std.mem.Allocator, m: *const Machine) error{OutOfMemory}!Machine {
     var out = m.*;
     out.host = try a.dupe(u8, m.host);
-    out.hostname = try a.dupe(u8, m.hostname);
-    out.os = try a.dupe(u8, m.os);
+    // A file from before the answers were cleaned (`mux_cli.parseWelcome`).
+    out.hostname = strz.withoutControls(try a.alloc(u8, m.hostname.len), m.hostname);
+    out.os = strz.withoutControls(try a.alloc(u8, m.os.len), m.os);
     const sessions = try a.alloc(Session, m.sessions.len);
     for (sessions, m.sessions) |*to, *from| to.* = try copiedSession(a, from);
     out.sessions = sessions;
@@ -969,6 +971,12 @@ test "the file survives another program, a forgotten computer and nonsense" {
     try four.save(path);
     try four.load(path);
     try t.expect(four.machine("box") != null);
+
+    try atomicwrite.writeFileExact(path, "{\"machines\":[{\"host\":\"192.0.2.7\",\"hostname\":\"den\\nreboot\",\"changed_ms\":1}]}", 0o600);
+    var five: Memory = .init(t.allocator);
+    defer five.deinit();
+    try five.load(path);
+    try t.expectEqualStrings("denreboot", five.machine("192.0.2.7").?.hostname);
 }
 
 test "forgetting one lost session keeps the others" {

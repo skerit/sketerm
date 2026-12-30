@@ -35,7 +35,7 @@ const Ask = struct {
         conn.sendFrame(.list, "") catch return;
         const f = conn.recvExpectFor(&.{.welcome}, ANSWER_MS) catch return;
         defer f.deinit(gpa);
-        self.listing = std.json.parseFromSlice(mux_cli.Welcome, gpa, f.payload, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch null;
+        self.listing = mux_cli.parseWelcome(gpa, f.payload);
         if (self.host.spec.len > 0) return;
         var peer: peerclient.Peer = .init(&conn);
         defer peer.deinit();

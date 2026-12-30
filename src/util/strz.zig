@@ -67,6 +67,30 @@ test "displayText keeps text and marks the bytes that are none" {
     try t.expectEqualStrings("a??", displayText(buf[0..3], "a\u{20ac}"));
 }
 
+/// The UTF-8 text `s` without its control characters, in `buf`, which is at
+/// least as long: one line that does nothing where it is pasted.
+pub fn withoutControls(buf: []u8, s: []const u8) []const u8 {
+    var len: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        const n = @min(std.unicode.utf8ByteSequenceLength(s[i]) catch 1, s.len - i);
+        const c1 = n == 2 and s[i] == 0xc2 and s[i + 1] < 0xa0;
+        if (!std.ascii.isControl(s[i]) and !c1) {
+            @memcpy(buf[len..][0..n], s[i..][0..n]);
+            len += n;
+        }
+        i += n;
+    }
+    return buf[0..len];
+}
+
+test "withoutControls leaves one line of text" {
+    var buf: [32]u8 = undefined;
+    try t.expectEqualStrings("caf\u{e9} \u{a0}\u{20ac}", withoutControls(&buf, "caf\u{e9} \u{a0}\u{20ac}"));
+    try t.expectEqualStrings("boxid[2J", withoutControls(&buf, "box\nid\r\t\x1b[2J\x7f\u{85}\u{9b}"));
+    try t.expectEqualStrings("", withoutControls(&buf, ""));
+}
+
 /// Membership of `needle` in an unsorted list of strings.
 pub fn contains(list: []const []const u8, needle: []const u8) bool {
     for (list) |s| {

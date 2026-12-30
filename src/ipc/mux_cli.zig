@@ -27,6 +27,8 @@ const pulse = @import("../mux/pulse.zig");
 const ipc_client = @import("client.zig");
 const mux_tty = @import("mux_tty.zig");
 const mcp_registry = @import("mcp_registry.zig");
+const publicaddr = @import("../util/publicaddr.zig");
+const strz = @import("../util/strz.zig");
 
 const MUX_HELP =
     \\Usage: sketerm mux [host] [--alternate] [command]
@@ -270,6 +272,49 @@ pub const Welcome = struct {
     engine_label: []const u8 = "",
     engine_domain: []const u8 = "",
 };
+
+/// The reply to a `.list` request. What a daemon says of its computer is
+/// shown and copied as it stands, so its texts are one line each and `ip` is
+/// an address or "".
+pub fn parseWelcome(gpa: std.mem.Allocator, payload: []const u8) ?std.json.Parsed(Welcome) {
+    var parsed = std.json.parseFromSlice(Welcome, gpa, payload, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return null;
+    const m = if (parsed.value.machine) |*m| m else return parsed;
+    const arena = parsed.arena.allocator();
+    inline for (.{ "hostname", "os" }) |field| {
+        const text = @field(m, field);
+        const buf = arena.alloc(u8, text.len) catch {
+            parsed.deinit();
+            return null;
+        };
+        @field(m, field) = strz.withoutControls(buf, text);
+    }
+    if (publicaddr.ipLiteral(m.ip) == null) m.ip = "";
+    return parsed;
+}
+
+test "what another computer says of itself is one line of text, and its address is one" {
+    const t = std.testing;
+    const bad = parseWelcome(t.allocator,
+        \\{"machine":{"hostname":"box\nreboot\n","os":"Arch\u001b[2J Linux","ip":"192.0.2.14\nreboot\n","cores":4}}
+    ).?;
+    defer bad.deinit();
+    const m = bad.value.machine.?;
+    try t.expectEqualStrings("boxreboot", m.hostname);
+    try t.expectEqualStrings("Arch[2J Linux", m.os);
+    try t.expectEqualStrings("", m.ip);
+    try t.expectEqual(@as(?u32, 4), m.cores);
+    for ([_][]const u8{ "192.0.2.14", "2001:db8:40:7::2:14" }) |ip| {
+        const json = try std.fmt.allocPrint(t.allocator, "{{\"machine\":{{\"ip\":\"{s}\"}}}}", .{ip});
+        defer t.allocator.free(json);
+        const good = parseWelcome(t.allocator, json).?;
+        defer good.deinit();
+        try t.expectEqualStrings(ip, good.value.machine.?.ip);
+    }
+    const older = parseWelcome(t.allocator, "{\"sessions\":[]}").?;
+    defer older.deinit();
+    try t.expect(older.value.machine == null);
+    try t.expect(parseWelcome(t.allocator, "{") == null);
+}
 
 fn isSubcommand(s2: []const u8) bool {
     const known = [_][]const u8{ "list", "attach", "attach-all", "watch-web", "new", "kill", "rename", "spawn", "send", "get-text", "search", "forward", "handover" };
@@ -1292,10 +1337,7 @@ pub fn fetchSessions(allocator: std.mem.Allocator, host: ?[]const u8) ?std.json.
     conn.sendFrame(.list, "") catch return null;
     const f = conn.recvExpectFor(&.{.welcome}, 10_000) catch return null;
     defer f.deinit(allocator);
-    return std.json.parseFromSlice(Welcome, allocator, f.payload, .{
-        .ignore_unknown_fields = true,
-        .allocate = .alloc_always,
-    }) catch null;
+    return parseWelcome(allocator, f.payload);
 }
 
 /// Send one command to the running GUI over its IPC socket

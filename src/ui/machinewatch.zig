@@ -652,7 +652,7 @@ fn collect(w: *Watch, h: *Host, now: i64) void {
         return silent(w, h, now);
     };
     h.asked = null;
-    const listing = parse(w.gpa, reply.payload) orelse {
+    const listing = mux_cli.parseWelcome(w.gpa, reply.payload) orelse {
         h.unanswered_ms = now;
         return silent(w, h, now);
     };
@@ -665,10 +665,6 @@ fn collect(w: *Watch, h: *Host, now: i64) void {
         listing.deinit();
         _ = h.relay.fail(now);
     }
-}
-
-fn parse(gpa: std.mem.Allocator, payload: []const u8) ?Listing {
-    return std.json.parseFromSlice(mux_cli.Welcome, gpa, payload, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch null;
 }
 
 fn silent(w: *Watch, h: *Host, now: i64) void {
@@ -915,7 +911,7 @@ const Op = struct {
         conn.sendFrame(.list, "") catch return false;
         const f = conn.recvExpectFor(&.{.welcome}, OP_MS) catch return false;
         defer f.deinit(gpa);
-        op.listing = parse(gpa, f.payload);
+        op.listing = mux_cli.parseWelcome(gpa, f.payload);
         return op.listing != null;
     }
 
