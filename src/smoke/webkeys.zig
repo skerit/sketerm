@@ -23,10 +23,10 @@ const rigwin = @import("rigwin.zig");
 /// pixels: zooming in makes that fewer. Its lower half is two links, the right one for a new tab, and a
 /// click above them puts it on full screen. "dark" comes first on a dark
 /// desktop, and the last key the page heard of follows the word "keys"; it
-/// keeps Ctrl+H for itself. The first link has three words to look for, in
+/// keeps Ctrl+H for itself. "away" says that it has not the keyboard. The first link has three words to look for, in
 /// the colour of the page.
 pub const PAGE = "<html><head><title>-</title></head><body onclick=\"event.target==document.body&&document.body.requestFullscreen()\" style=\"margin:0;background:#20c020\"><script>" ++
-    "let k='';function say(){document.title=(matchMedia('(prefers-color-scheme: dark)').matches?'dark ':'')+'keys '+k+location.pathname+' w'+innerWidth+'.'}addEventListener('resize',say);say();" ++
+    "let k='';function say(){document.title=(matchMedia('(prefers-color-scheme: dark)').matches?'dark ':'')+(document.hasFocus()?'':'away ')+'keys '+k+location.pathname+' w'+innerWidth+'.'}for(let t of ['resize','focus','blur','pageshow'])addEventListener(t,say);say();" ++
     "onkeydown=e=>{if(e.key.length==1&&(!e.ctrlKey||e.key=='h'))k=e.key;if(e.ctrlKey&&e.key=='h')e.preventDefault();say()}" ++
     "</script><style>a{position:fixed;bottom:0;width:50%;height:50%;color:#20c020}</style><a href=\"/link\" style=\"left:0\">otter otter otter</a>" ++
     "<a href=\"/blank\" target=_blank style=\"right:0\"></a></body></html>";
@@ -137,6 +137,17 @@ pub const Rig = struct {
             for (self.rows()) |row| if (row.focused and row.width() == want) return true;
         }
         for (self.rows()) |row| std.debug.print("smoke-e2e web keys: want width {d}, have '{s}'\n", .{ want, row.title });
+        rigwin.savePng(self.app, self.win, FAIL_SHOT);
+        return false;
+    }
+
+    /// Whether the page at `path` comes to know that it has the keyboard, or that it has not.
+    fn knows(self: *Rig, path: []const u8, has: bool) bool {
+        const deadline = clock.nowMs() + WAIT_MS;
+        while (clock.nowMs() < deadline) : (self.pump(25)) {
+            for (self.rows()) |row| if (row.focused and row.at(path) and (std.mem.indexOf(u8, row.title, "away ") == null) == has) return true;
+        }
+        for (self.rows()) |row| std.debug.print("smoke-e2e web keys: want {s} with the keyboard {}, have '{s}'\n", .{ path, has, row.title });
         rigwin.savePng(self.app, self.win, FAIL_SHOT);
         return false;
     }
@@ -343,12 +354,15 @@ pub fn ownWindow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, soc
     defer rig.arena.deinit();
     const first = rig.wait(1, "/one", 1) orelse return "the page of the browser window never had the keyboard";
     const bare = rig.painted() orelse return "the browser window never painted its page";
+    if (!rig.knows("/one", true)) return "the first page of a browser window does not know that it has the keyboard";
 
     for ([_][]const u8{ "F5", "ctrl+r", "ctrl+shift+r", "ctrl+F5" }) |key| {
         if (rig.reloads(key, 1, "/one")) continue;
         std.debug.print("smoke-e2e web keys: {s} did not reload\n", .{key});
         return "a reload key did not load the page again";
     }
+
+    if (!rig.knows("/one", true)) return "a page that was loaded again does not know that it has the keyboard";
 
     const plain = first.width() orelse return "the page did not say how wide it is";
     if (!waitWidth(&rig, plain, "ctrl+=", .narrower)) return "Ctrl+= did not zoom the page in";
@@ -394,9 +408,13 @@ pub fn ownWindow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, soc
     // The address bar, and the page's keys from there.
     rig.press("ctrl+l");
     _ = rig.go(1, port, "/two") orelse return "an address typed after Ctrl+L did not load";
+    if (!rig.knows("/two", true)) return "a page gone to by its address does not know that it has the keyboard";
     _ = rig.after("alt+Left", 1, "/one") orelse return "Alt+Left did not go back";
+    if (!rig.knows("/one", true)) return "a page gone back to does not know that it has the keyboard";
     rig.press("F6");
+    if (!rig.knows("/one", false)) return "a page thinks it has the keyboard, which is in the address bar";
     _ = rig.after("alt+Right", 1, "/two") orelse return "Alt+Right in the address bar did not go forward";
+    if (!rig.knows("/two", true)) return "a page gone forward to does not know that it has the keyboard";
 
     const behind = rig.openBehind(2, "/two") orelse return "a middle click on a link did not open it behind the page";
     if (behind.private) return "the link of an ordinary page opened as a private one";

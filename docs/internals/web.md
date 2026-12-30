@@ -2641,6 +2641,9 @@ so again. Read in the sources and measured on CEF 151.3.16 and 158.0.7
   newest counts. A stream that ends, an observer that closes or gives up
   control takes its own word along (`focus.ended`), never a newer one, and
   the owner's is the last again. smoke-web's stage ob4c closes one.
+- The GUI says what it knows when it creates a view (`WebFace.page_focused`):
+  the page area often has the keyboard before the helper has the view, and a
+  restarted helper has forgotten it. smoke-e2e's WEB_KEYS asks its pages.
 
 smoke-mcp's WEBSTREAM walks one stream, focused and then blurred, through a
 link, another site, back, forward, a reload, a 204, a download, a failed load
@@ -2648,7 +2651,8 @@ and two crashes, and waits for the text cursor to blink. On CEF 151 it fails
 without either handler of the page change, on 158 without the refusal. Then an
 assistant clicks, focuses, sets a value, presses and types on a blurred
 stream, with a new page after each, and goes back and forward in a view nobody
-focused.
+focused. smoke-e2e's WEB_LEFT clicks in a page whose user is back in the
+terminal.
 smoke-web's stage 22e does the same for a view that was discarded.
 
 ## Recorded-motion replay (0xE8 block, capability "motion-replay")

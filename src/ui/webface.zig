@@ -1090,6 +1090,8 @@ pub const WebFace = struct {
     route_text: *c.GtkWidget = undefined,
     /// True once `view_create` was sent on the CURRENT connection.
     view_live: bool = false,
+    /// Whether the page area has the keyboard; null until it had it once.
+    page_focused: ?bool = null,
     /// This face PRESENTS a view somebody else created (the inspector
     /// `devtools_show` minted): it never sends `view_create`, and it
     /// cannot be rebuilt on a fresh helper connection, because the id
@@ -3210,6 +3212,10 @@ pub const WebFace = struct {
             // will never come.
             self.armDiscardTimer();
         }
+        // The page area may have the keyboard since before its view was
+        // there, and a restarted helper forgot who had it.
+        if (self.page_focused) |on|
+            cl.post(proto.InputFocus{ .view = self.view, .focused = @intFromBool(on) });
         // The first load has to paint promptly, and nothing paints
         // unless somebody asks.
         // Accessibility rides the view's lifecycle: every path that
@@ -4214,6 +4220,7 @@ pub const WebFace = struct {
         pub fn focus(user: ?*anyopaque, focused: bool) void {
             const self = cast.userData(WebFace, user);
             if (focused) tabsChanged();
+            self.page_focused = focused;
             if (!self.view_live) return;
             self.cl.post(proto.InputFocus{ .view = self.view, .focused = @intFromBool(focused) });
         }

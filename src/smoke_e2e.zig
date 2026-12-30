@@ -787,6 +787,9 @@ const PARTS = [_]Part{
     .{ .name = "WEB_KEYS", .needs_web = true, .stages = &.{
         stage(webKeysStage, .{ .app, .rt, .sock, .wl }, "web keys: reload, zoom, address, back, tabs, pages, windows and close worked from the page and the address bar, in `sketerm web` and in a terminal window"),
     } },
+    .{ .name = "WEB_LEFT", .needs_web = true, .focus = true, .stages = &.{
+        stage(mcpLeftPageStage, .{ .app, .sock }, "web left: a page the keyboard had left heard the focus of an assistant's click, and the page after it had none"),
+    } },
     .{ .name = "THEME", .stages = &.{
         stage(themeSingletonStage, .{ .drive, .rt, .wl }, "secondary window: one Preferences child, sidebar flush on close, alive through theme flips"),
     } },
@@ -4413,7 +4416,7 @@ const web_action_popup =
     \\<!doctype html><style>html,body{margin:0;width:100%;height:100%;background:#004400;color:white}button{margin:80px;width:220px;height:100px}</style>
     \\<button id=b>popup:loading</button><script>
     \\b.textContent="popup:"+browser.runtime.getManifest().name;
-    \\if(b.textContent==="popup:GUI action fixture")document.body.style.background="#00aa00";
+    \\(onfocus=()=>{if(b.textContent==="popup:GUI action fixture"&&document.hasFocus())document.body.style.background="#00aa00"})();
     \\b.onclick=()=>{document.body.style.background="#ff8800";b.textContent="clicked"};
     \\</script>
 ;
@@ -4534,7 +4537,7 @@ fn webActionGuiStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0
     app.clickEx(win_id, action.x, action.y, 1, 100, 1) catch return "the trusted action-button click could not be injected";
     const popup = waitPopup(app, true, 20_000) orelse return "the trusted GTK action click opened no native popup surface";
     if (waitPopupColor(app, popup, .green, 20_000) == null)
-        return "the extension popup never painted the runtime.getManifest success state";
+        return "the extension popup never read its manifest with the keyboard on its page";
     app.clickEx(popup, 190, 130, 1, 100, 1) catch
         return "clicking inside the extension popup failed";
     if (waitPopupColor(app, popup, .orange, 10_000) == null)
@@ -14367,6 +14370,57 @@ fn readerEntityId(text: []const u8, needle: []const u8) ?u32 {
         if (std.mem.lastIndexOf(u8, before, key)) |id_at| return parseNumAfter(text[id_at..], key);
     }
     return null;
+}
+
+/// An assistant works in a page of the GUI while the user is back in the terminal: its click is a focus for the
+/// page's field, as a click into a window is, and the page it opens next does not think it has the keyboard.
+fn mcpLeftPageStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]const u8) ?[]const u8 {
+    const body = "<html><head><title>-</title></head><body><input id=field aria-label=field><script>let heard='';" ++
+        "const say=()=>{document.title=location.pathname+(document.hasFocus()?' has':' lacks')+heard};" ++
+        "field.addEventListener('focus',()=>{heard+=' field'});for(const t of ['focus','blur','focusin','pageshow'])addEventListener(t,say);say()</script></body></html>";
+    var doc = HttpDoc{ .body = body };
+    if (!doc.start()) return "the document server of the left page did not start";
+    defer doc.stop();
+    const before = listedPaneIds(allocator, sock) orelse return "the panes could not be listed before the left page";
+    defer allocator.free(before);
+    if (before.len == 0) return "there is no terminal to go back to";
+    app.focusWindow(mainWin(app).id) catch return "the terminal window could not be activated";
+
+    var buf: [256:0]u8 = undefined;
+    const url = std.fmt.bufPrintSentinel(&buf, "http://127.0.0.1:{d}/one", .{doc.lis.port}, 0) catch return "the left page's address did not fit";
+    const pane = newPane(allocator, sock, .{ .cmd = "web-open", .target = "split", .data = url }) orelse return "web-open of the left page named no pane";
+    if (!told(allocator, sock, .{ .cmd = "focus", .pane = pane })) return "the keyboard could not go to the page";
+    if (!waitWebPaneTitled(allocator, sock, app, pane, "/one has", 40_000)) return leftPage(allocator, sock, "the page in front never had the keyboard");
+    if (!told(allocator, sock, .{ .cmd = "focus", .pane = before[0] })) return "going back to the terminal failed";
+    if (!waitWebPaneTitled(allocator, sock, app, pane, "/one lacks", 20_000)) return leftPage(allocator, sock, "the page never heard that the keyboard had left it");
+
+    var m = McpChild.spawn(allocator, sock) orelse return "could not spawn `sketerm mcp` for the left page";
+    defer m.close();
+    if (!m.initialize()) return "the left page's MCP server did not answer initialize";
+    const click = "{\"name\":\"field\",\"action\":\"click\"}";
+    const act = m.call("web_act", click, 60_000) orelse return "clicking in the left page timed out";
+    if (!mcpHas(act, "\"acted\":true")) return "the assistant's click in the left page did not act";
+    if (!waitWebPaneTitled(allocator, sock, app, pane, "/one has field", 20_000)) return leftPage(allocator, sock, "the field of a page the keyboard had left heard no focus from an assistant's click");
+
+    var next: [256]u8 = undefined;
+    const go = std.fmt.bufPrint(&next, "{{\"url\":\"http://127.0.0.1:{d}/two\"}}", .{doc.lis.port}) catch unreachable;
+    _ = m.call("web_navigate", go, 60_000) orelse return "the assistant's next page timed out";
+    if (!waitWebPaneTitled(allocator, sock, app, pane, "/two", 20_000)) return "the assistant's next page never loaded";
+    pumpFor(app, 500);
+    if (!webPaneTitled(allocator, sock, pane, "/two lacks")) return leftPage(allocator, sock, "the assistant's next page thinks it has the keyboard, which is in the terminal");
+    _ = m.call("web_act", click, 60_000) orelse return "clicking in the next page timed out";
+    if (!waitWebPaneTitled(allocator, sock, app, pane, "/two has field", 20_000)) return leftPage(allocator, sock, "the field of the next page heard no focus from an assistant's click");
+
+    if (!told(allocator, sock, .{ .cmd = "close-pane", .pane = pane })) return "the left page's pane could not be closed";
+    return null;
+}
+
+/// `why`, with what the GUI says of its pages in the log.
+fn leftPage(allocator: std.mem.Allocator, sock: [:0]const u8, why: []const u8) []const u8 {
+    const list = roundtrip(allocator, sock, "{\"cmd\":\"web-list\"}\n") orelse return why;
+    defer allocator.free(list);
+    std.debug.print("smoke-e2e: left page: {s}\n", .{list[0..@min(list.len, 1500)]});
+    return why;
 }
 
 /// Real MCP GUI adapter: control socket -> WebFace token polling -> helper.
