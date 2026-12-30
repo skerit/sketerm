@@ -647,6 +647,8 @@ pub const Contact = struct {
     up: bool,
     /// That connection can be asked about the whole computer.
     asks: bool,
+    /// A session there is on a daemon that does not know that question.
+    old: bool = false,
     /// The last question got no answer: over that connection when it can be
     /// asked, else from whoever dialled.
     failed: bool = false,
@@ -691,7 +693,7 @@ pub fn brief(arena: std.mem.Allocator, of: *const Contact, now_ms: i64) error{Ou
         .ip = if (facts) |f| f.ip else "",
         .meters = if (facts) |*f| try meters(arena, f) else &.{},
         .old = link == .silent,
-        .mute = link == .answers and facts == null,
+        .mute = link == .answers and of.facts == null and (of.old or of.fresh),
     };
 }
 
@@ -1227,10 +1229,18 @@ test "a computer in short: how it is now, how it was, or that it cannot say" {
 
     // An older daemon: nobody can ask it, or its answer says nothing. That
     // it refused a login of ours does not make it unreachable.
-    for ([_]Contact{ .{ .up = true, .asks = false }, .{ .up = true, .asks = false, .failed = true, .facts = facts }, .{ .up = true, .asks = true, .fresh = true } }) |old| {
+    for ([_]Contact{ .{ .up = true, .asks = false, .old = true }, .{ .up = true, .asks = false, .old = true, .failed = true }, .{ .up = true, .asks = true, .fresh = true } }) |old| {
         const b = try brief(arena, &old, NOW);
         try t.expectEqual(Link.answers, b.link);
         try t.expect(b.mute and !b.old and b.line.len == 0 and b.meters.len == 0);
+    }
+    // No values, and no reason to give for it: the session is on the private
+    // daemon of an assistant there, the daemon was too busy to answer for more
+    // than itself, or it has said how it is doing before.
+    for ([_]Contact{ .{ .up = true, .asks = false }, .{ .up = true, .asks = false, .failed = true, .facts = facts }, .{ .up = true, .asks = false, .old = true, .facts = facts } }) |other| {
+        const b = try brief(arena, &other, NOW);
+        try t.expectEqual(Link.answers, b.link);
+        try t.expect(!b.mute and !b.old and b.line.len == 0 and b.ip.len == 0 and b.meters.len == 0);
     }
     // One that has no address yet, or none.
     var plain = facts;

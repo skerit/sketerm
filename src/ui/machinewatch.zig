@@ -210,16 +210,18 @@ pub fn brief(arena: std.mem.Allocator, spec: []const u8) error{OutOfMemory}!view
     const w = watch orelse return .{ .link = .asking };
     const now = clock.nowMs();
     const at = hosts_mod.direct(spec);
-    const up = sessionOn(w, at);
+    const up = sessionOn(w, at, .any);
     // The private daemon of an assistant there, on a computer nobody follows.
     const h = w.hostFor(at) orelse return if (up) .{ .link = .answers } else view.brief(arena, &.{ .up = false, .asks = false }, clock.wallMs());
     const age = now - h.answered_ms;
     const facts = if (h.listing) |*l| l.value.machine else null;
-    // One that answered before is no old one, only busy.
+    // After one answer for that session alone there is nobody to ask, unless
+    // it said more before: then it is only busy.
     const asks = (h.relay.attempts == 0 or facts != null) and liveTerminal(w, at) != null;
     return view.owned(arena, try view.brief(arena, &.{
         .up = up,
         .asks = asks,
+        .old = sessionOn(w, at, .without_host_list),
         // That nobody could dial it says nothing of a connection that is up.
         .failed = if (asks) h.unanswered_ms != 0 else h.failed,
         // Without a session there, only for one who has it dialled.
@@ -547,15 +549,20 @@ fn liveTerminal(w: *Watch, spec: []const u8) ?*Terminal {
     return null;
 }
 
-/// Whether a session of ours on that computer has its connection, with
-/// whichever of the daemons there.
-fn sessionOn(w: *Watch, spec: []const u8) bool {
+/// Whether a session of ours on that computer has its connection: with
+/// whichever of the daemons there, or with the one at `spec` itself, when that
+/// does not know the question for the whole computer.
+fn sessionOn(w: *Watch, spec: []const u8, which: enum { any, without_host_list }) bool {
     var node = c.gtk_application_get_windows(w.app);
     while (node != null) : (node = node.*.next) {
         const win = remotectl.windowFromGtk(@ptrCast(@alignCast(node.*.data))) orelse continue;
         for (win.panes.items) |p| {
             const remote = p.terminal.remote orelse continue;
-            if (remote.canSend() and hosts_mod.sameComputer(remote.host, spec)) return true;
+            if (!remote.canSend()) continue;
+            if (switch (which) {
+                .any => hosts_mod.sameComputer(remote.host, spec),
+                .without_host_list => !remote.conn.caps.host_list and hosts_mod.same(remote.host orelse "", spec),
+            }) return true;
         }
     }
     return false;
