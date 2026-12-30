@@ -69,6 +69,11 @@ const Host = struct {
     asked: ?struct { on: terminal_mod.DrainHandle, seen: u32, since_ms: i64 } = null,
     /// When it last answered or failed to.
     heard_ms: i64 = 0,
+    /// When `listing` came.
+    answered_ms: i64 = 0,
+    /// When the connection of a session last did not answer; 0 = it has
+    /// since, or it is gone.
+    unanswered_ms: i64 = 0,
     next_ms: i64 = 0,
     /// When a worker last asked it.
     dialled_ms: i64 = 0,
@@ -208,13 +213,15 @@ pub fn brief(arena: std.mem.Allocator, spec: []const u8) error{OutOfMemory}!view
     const up = sessionOn(w, at);
     // The private daemon of an assistant there, on a computer nobody follows.
     const h = w.hostFor(at) orelse return if (up) .{ .link = .answers } else view.brief(arena, &.{ .up = false, .asks = false }, clock.wallMs());
-    const age = now - h.heard_ms;
+    const age = now - h.answered_ms;
     const facts = if (h.listing) |*l| l.value.machine else null;
+    // One that answered before is no old one, only busy.
+    const asks = (h.relay.attempts == 0 or facts != null) and liveTerminal(w, at) != null;
     return view.owned(arena, try view.brief(arena, &.{
         .up = up,
-        // One that answered before is no old one, only busy.
-        .asks = (h.relay.attempts == 0 or facts != null) and liveTerminal(w, at) != null,
-        .failed = h.failed,
+        .asks = asks,
+        // That nobody could dial it says nothing of a connection that is up.
+        .failed = if (asks) h.unanswered_ms != 0 else h.failed,
         // Without a session there, only for one who has it dialled.
         .fresh = h.listing != null and (if (up) age <= 2 * RECORD_MS else w.viewer != null and age <= 3 * LOOK_MS),
         .facts = facts,
@@ -569,18 +576,22 @@ fn dialDue(w: *Watch, h: *const Host) i64 {
 }
 
 fn ask(w: *Watch, h: *Host, now: i64) void {
-    if (h.busy or h.asked != null or !h.retry.due(now)) return;
-    // A glance is no reason to dial one a moment earlier.
-    const glanced = if (w.glance) |g| hosts_mod.same(g.spec, h.spec) and now - h.heard_ms >= LOOK_MS else false;
-    if (now < h.next_ms and !glanced) return;
-    if (h.relay.due(now)) if (liveTerminal(w, h.spec)) |term| {
+    const live = liveTerminal(w, h.spec);
+    if (live == null) h.unanswered_ms = 0;
+    if (h.busy or h.asked != null) return;
+    const due = now >= h.next_ms and h.retry.due(now);
+    // A glance is no reason to dial one a moment earlier, and failed dials
+    // are none to leave the connection of a session unasked.
+    const glanced = if (w.glance) |g| hosts_mod.same(g.spec, h.spec) and now - @max(h.answered_ms, h.unanswered_ms) >= LOOK_MS else false;
+    if (!due and !glanced) return;
+    if (h.relay.due(now)) if (live) |term| {
         const seen = term.remote.?.host_list_seq;
         // One that is out already, for whoever asked, answers this too.
         _ = term.requestHostList();
         h.asked = .{ .on = term.drain, .seen = seen, .since_ms = now };
         return;
     };
-    if (now < @max(h.next_ms, dialDue(w, h))) return;
+    if (!due or now < dialDue(w, h)) return;
     const op = Op.create(h.spec, null) orelse return;
     h.busy = true;
     h.dialled_ms = now;
@@ -627,10 +638,17 @@ fn collect(w: *Watch, h: *Host, now: i64) void {
     const reply = term.hostList(asked.seen) orelse {
         if (now - asked.since_ms < REPLY_MS) return;
         h.asked = null;
+        // A question is gone with the connection it went over.
+        if (term.remote) |r| if (r.host_list_sent_ms != 0) {
+            h.unanswered_ms = now;
+        };
         return silent(w, h, now);
     };
     h.asked = null;
-    const listing = parse(w.gpa, reply.payload) orelse return silent(w, h, now);
+    const listing = parse(w.gpa, reply.payload) orelse {
+        h.unanswered_ms = now;
+        return silent(w, h, now);
+    };
     if (std.mem.eql(u8, listing.value.scope, "host")) {
         h.relay.reset();
         answered(w, h, listing, now);
@@ -656,6 +674,8 @@ fn silent(w: *Watch, h: *Host, now: i64) void {
 fn answered(w: *Watch, h: *Host, listing: Listing, now: i64) void {
     h.failed = false;
     h.heard_ms = now;
+    h.answered_ms = now;
+    h.unanswered_ms = 0;
     h.retry.reset();
     h.next_ms = now + if (w.viewer != null) LOOK_MS else RECORD_MS;
     if (h.listing) |*old| old.deinit();

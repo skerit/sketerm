@@ -496,6 +496,7 @@ fn shows(what: []const u8, want: *const fn (*const Popover) bool) !Popover {
 
 const popovers = struct {
     var first: Popover = .{};
+    var gone_since: bool = false;
 
     fn well(p: *const Popover) bool {
         return std.mem.eql(u8, p.name, "lab") and std.mem.eql(u8, p.address, "hosta") and p.line.len > 0 and p.note.len == 0 and p.gauges.len == 3 and !p.old and p.files;
@@ -508,6 +509,11 @@ const popovers = struct {
     fn gone(p: *const Popover) bool {
         return std.mem.startsWith(u8, p.line, "not reachable, last seen ") and p.old and !p.files and p.gauges.len == 3 and std.mem.eql(u8, p.ip, first.ip);
     }
+    /// `well`, and whether it was `gone` before.
+    fn back(p: *const Popover) bool {
+        gone_since = gone_since or p.old;
+        return well(p);
+    }
     fn tooOld(p: *const Popover) bool {
         return std.mem.eql(u8, p.name, "attic") and std.mem.eql(u8, p.note, "Its sketerm-mux is too old to say more.") and p.line.len == 0 and p.ip.len == 0 and p.gauges.len == 0 and p.files;
     }
@@ -515,6 +521,14 @@ const popovers = struct {
 
 fn logins() usize {
     return std.mem.count(u8, rig.read(rig.path("logins", .{})) orelse "", "\n");
+}
+
+fn loginsTo(name: []const u8) usize {
+    const all = rig.read(rig.path("logins", .{})) orelse return 0;
+    var n: usize = 0;
+    var it = std.mem.tokenizeScalar(u8, all, '\n');
+    while (it.next()) |line| n += @intFromBool(std.mem.eql(u8, line, name));
+    return n;
 }
 
 /// End every connection to `m`, as a network that goes away does. Its
@@ -589,6 +603,30 @@ fn labelTells() !void {
     _ = try shows("gone", popovers.gone);
     rig.shotOf(try rig.popup("the popover of the label"), "label-gone", .{});
     try closesUnderIt(pane, 1);
+
+    rig.stage = "the label of a terminal on a computer that is back";
+    const window = try openWindow();
+    // After the second dial in vain the next is 10 seconds away.
+    const dials = loginsTo("hosta") + 2;
+    var wait = rig.within(30_000);
+    while (wait.more()) {
+        const all = computers() orelse continue;
+        const silent = for (all) |*m| {
+            if (std.mem.eql(u8, m.label, "lab")) break std.mem.eql(u8, m.link, "silent");
+        } else false;
+        if (silent and loginsTo("hosta") >= dials) break;
+    } else return rig.fail("the first computer is not seen to be gone: {s}", .{rig.answer});
+    try rig.app.pressKey(window, "Escape");
+    try closes(window, "Escape");
+    _ = c.unlink(rig.path("down-hosta", .{}));
+    try rig.tell(.{ .cmd = "attach-session", .data = "shop", .host = "ssh:hosta" });
+    _ = try selectedOf(2);
+    const attached = loginsTo("hosta");
+    try rig.app.focusWindow(rig.win);
+    try clickLabel();
+    _ = try shows("back", popovers.back);
+    if (popovers.gone_since) return rig.fail("a terminal works and its popover says that its computer is gone", .{});
+    if (loginsTo("hosta") != attached) return rig.fail("the popover made {d} logins", .{loginsTo("hosta") - attached});
     rig.say("PASS: the label of a terminal says how its computer is doing", .{});
 }
 

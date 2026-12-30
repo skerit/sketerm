@@ -647,7 +647,8 @@ pub const Contact = struct {
     up: bool,
     /// That connection can be asked about the whole computer.
     asks: bool,
-    /// The last question got no answer.
+    /// The last question got no answer: over that connection when it can be
+    /// asked, else from whoever dialled.
     failed: bool = false,
     /// Its last answer is recent enough to be how it is now.
     fresh: bool = false,
@@ -679,7 +680,7 @@ pub const Brief = struct {
 pub fn brief(arena: std.mem.Allocator, of: *const Contact, now_ms: i64) error{OutOfMemory}!Brief {
     const link = of.link();
     const facts: ?mux_cli.Machine = switch (link) {
-        .answers => if (of.fresh and !of.failed) of.facts else null,
+        .answers => if (of.fresh) of.facts else null,
         .silent => of.facts,
         .asking => null,
     };
@@ -1212,6 +1213,11 @@ test "a computer in short: how it is now, how it was, or that it cannot say" {
     const never = try brief(arena, &.{ .up = false, .asks = false }, NOW);
     try t.expectEqualStrings("not reachable", never.line);
     try t.expectEqual(@as(usize, 0), never.meters.len + never.ip.len);
+
+    // Somebody could not dial it, and the session there goes on.
+    const others = try brief(arena, &.{ .up = true, .asks = false, .failed = true, .fresh = true, .facts = facts, .seen_ms = NOW }, NOW);
+    try t.expectEqual(Link.answers, others.link);
+    try t.expectEqual(now.meters.len, others.meters.len);
 
     // The first answer is on its way, or the last one is too long ago.
     const soon = try brief(arena, &.{ .up = true, .asks = true, .facts = facts }, NOW);
