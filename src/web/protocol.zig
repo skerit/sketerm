@@ -601,6 +601,15 @@ pub const CAP_LOGIN_WATCH = "login-watch";
 /// engine never loaded, and asks for `ev_nav_history`, the whole list whenever
 /// it changes. A discarded view keeps its list too.
 pub const CAP_NAV_HISTORY = "nav-history";
+/// `motion_click` replays a recorded reach and press onto a box of the
+/// viewport (`MotionClick`), where a `sem_act` needs a node: a frame of
+/// another site has none. An older helper skips the frame unanswered, so a
+/// client refuses instead of sending it.
+pub const CAP_MOTION_CLICK = "motion-click";
+/// `engine_facts_req` asks the ENGINE about a view (`EngineFact`), over the
+/// view's DevTools session: no script runs in the page, so a page that watches
+/// its own functions sees nothing of it, and a closed shadow root hides nothing.
+pub const CAP_ENGINE_FACTS = "engine-facts";
 pub const MAX_VIEW_FPS: u16 = 240;
 pub const DEFAULT_HEADLESS_FPS: u16 = 60;
 
@@ -708,6 +717,8 @@ pub const Cap = enum {
     query_current,
     eval_whole,
     focus_kept,
+    motion_click,
+    engine_facts,
 
     /// The wire name `hello_ack` carries.
     pub fn name(self: Cap) []const u8 {
@@ -1068,6 +1079,10 @@ pub const Tag = enum(u8) {
     frame_encode = 0xD2,
     frame_encoded = 0xD3,
     frame_ack = 0xD4,
+    // Capability "engine-facts" (see CAP_ENGINE_FACTS); 0xD5-0xD7 stay with
+    // the inline frames.
+    engine_facts_req = 0xD8,
+    ev_engine_facts = 0xD9,
     // 0xE0-0xE7: cross-instance cookie synchronisation, capability
     // "cookie-sync". A fresh block rather than a 0xC8 continuation:
     // 0xC6/0xC7 are the only gaps left in the 0xC0 block and the
@@ -1097,14 +1112,16 @@ pub const Tag = enum(u8) {
     ev_stream_open = 0xF9,
     stream_close = 0xFA,
     ev_stream_closed = 0xFB,
-    // 0xE8-0xEC: recorded-motion replay, capabilities "motion-replay"
-    // and "motion-drift" (see CAP_MOTION_REPLAY, CAP_MOTION_DRIFT).
+    // 0xE8-0xEC and 0xEF: recorded-motion replay, capabilities
+    // "motion-replay", "motion-drift" and "motion-click" (see
+    // CAP_MOTION_REPLAY, CAP_MOTION_DRIFT, CAP_MOTION_CLICK).
     // 0xE6-0xE7 stay with cookie sync.
     motion_pack = 0xE8,
     ev_motion_pack = 0xE9,
     motion_scroll = 0xEA,
     ev_motion_done = 0xEB,
     motion_drift = 0xEC,
+    motion_click = 0xEF,
     // 0xFC-0xFF: real presentation geometry, capability "view-screen"
     // (see CAP_VIEW_SCREEN).
     view_screen = 0xFC,
@@ -3387,6 +3404,19 @@ pub const MotionScroll = struct {
     dy: i32,
 };
 
+/// Click inside a box of the viewport (its top left corner, logical px) with a
+/// recorded reach and press; a point is a box of no size. Answered by
+/// `ev_motion_done` with the same `req` (capability `motion-click`).
+pub const MotionClick = struct {
+    pub const tag: Tag = .motion_click;
+    view: u32,
+    req: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+};
+
 pub const EvMotionDone = struct {
     pub const tag: Tag = .ev_motion_done;
     view: u32,
@@ -4896,6 +4926,51 @@ pub const EvPerfResult = struct {
     staged: []const u8,
 };
 
+// -- engine facts (0xD8 block, capability "engine-facts") --------------
+
+/// THE vocabulary of `engine_facts_req`; what a helper does not know is
+/// answered `ok = 0`.
+pub const EngineFact = enum(u8) {
+    /// The frames of the page and where they stand: `enginefacts.FrameBox` rows.
+    frames = 1,
+    /// The cookies the view's profile holds for the address `arg`, values
+    /// included: `enginefacts.Cookie` rows. They go to the asking client only,
+    /// and never into a log.
+    cookies = 2,
+    _,
+};
+
+pub const EngineFactsReq = struct {
+    pub const tag: Tag = .engine_facts_req;
+    view: u32,
+    /// Client correlation id, echoed by the answer.
+    req: u32,
+    what: u8,
+    arg: []const u8 = "",
+};
+
+/// Every `engine_facts_req` is answered exactly once with this.
+pub const EvEngineFacts = struct {
+    pub const tag: Tag = .ev_engine_facts;
+    view: u32,
+    req: u32,
+    what: u8,
+    ok: u8,
+    /// The rows as JSON, or why there are none.
+    text: Text,
+};
+
+test "engine facts and the motion click round-trip on their own tags" {
+    try roundTrip(EngineFactsReq, .{ .view = 3, .req = 9, .what = @intFromEnum(EngineFact.cookies), .arg = "https://a.example/x" });
+    try roundTrip(EvEngineFacts, .{ .view = 3, .req = 9, .what = @intFromEnum(EngineFact.frames), .ok = 1, .text = .{ .s = "[]" } });
+    try roundTrip(MotionClick, .{ .view = 3, .req = 9, .x = 201, .y = 325, .w = 24, .h = 24 });
+    try std.testing.expectEqual(@as(u8, 0xD8), @intFromEnum(Tag.engine_facts_req));
+    try std.testing.expectEqual(@as(u8, 0xEF), @intFromEnum(Tag.motion_click));
+    // A cookie's value is the owner's alone, whatever lease an observer holds.
+    try std.testing.expect(!observerAllows(.engine_facts_req, true));
+    try std.testing.expect(!observerAllows(.motion_click, true));
+}
+
 // -- scroll position (0xC2 block, capability "scroll") ----------------
 
 /// Where the document is scrolled, straight from Chromium's own
@@ -5699,7 +5774,7 @@ test "round-trip: observe frames" {
     });
 }
 
-test "observe tags occupy the 0xF0 block and leave 0xE6-0xEF free" {
+test "observe tags occupy the 0xF0 block and leave 0xE6 free" {
     try std.testing.expectEqual(@as(u8, 0xF0), @intFromEnum(Tag.observe_enable));
     try std.testing.expectEqual(@as(u8, 0xF1), @intFromEnum(Tag.ev_observe_view));
     try std.testing.expectEqual(@as(u8, 0xF2), @intFromEnum(Tag.observe_subscribe));
@@ -5707,7 +5782,6 @@ test "observe tags occupy the 0xF0 block and leave 0xE6-0xEF free" {
     try std.testing.expectEqual(@as(u8, 0xF4), @intFromEnum(Tag.observe_control));
     try std.testing.expectEqual(@as(u8, 0xF5), @intFromEnum(Tag.ev_view_watchers));
     try std.testing.expect(!@as(Tag, @enumFromInt(0xE6)).known());
-    try std.testing.expect(!@as(Tag, @enumFromInt(0xEF)).known());
 }
 
 // -- pushed per-view stream (0xF8 block, capability "web-stream") ------

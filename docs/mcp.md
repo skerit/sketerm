@@ -245,6 +245,8 @@ is kept by a `:ro` policy term. The full descriptions and schemas are in
 - `web_scroll`: Scroll a web view and report the SETTLED position (before/after scrollX/scrollY plus the maximum), so "nothing moved" and "moved to the end" are different answers.
 - `web_key`: Send named key chords to a web view as TRUSTED key events (the same input path a real keystroke rides), so Tab order, Escape-to-dismiss and Enter-to-submit are testable.
 - `web_input`: Drive a web view by hand at VIEWPORT coordinates, for a human watching through web_frame (a remote-control viewer) or a canvas no accessibility tree describes.
+- `web_iframes` (read-only): Where the FRAMES (iframes) of a page stand in the viewport: src, name, title, and x, y, width, height of each frame's own content (null when it is not drawn), those in closed shadow roots and of other sites included, which web_snapshot leaves out.
+- `web_cookies`: The cookies this tab's PROFILE holds for an address, whole: HttpOnly and partitioned (CHIPS) ones included, with domain, path, expiry, SameSite, Secure, priority and the site a partitioned one belongs to.
 - `web_frame` (read-only): The view's newest painted frame as an image, for watching a page live: pass the 'frame' serial of the last answer as 'since' and the call waits (up to timeout_ms, default 1000) for a newer paint, answering unchanged:true when the page stayed still - a long-poll frame stream.
 - `web_stream`: Open a helper-owned local Unix socket for a pushed binary V1 web stream: premultiplied BGRA damage, frame ends, cursor, trusted input and optional Opus audio.
 - `web_resize`: Resize a web view's viewport IN PLACE (width x height, logical px).
@@ -2043,7 +2045,10 @@ headless helper instead replays YOUR recorded motion:
 
 The reply carries `motion` (`replayed` or `direct`) and, for a replay,
 `motion_ms`: a replayed click takes hundreds of milliseconds, not ~0.
-`web_input` stays raw (it is the exact-input escape hatch).
+`web_input` stays raw (it is the exact-input escape hatch), except for its
+`click` events: those take `motion` too and reach a point or a box of the
+viewport that need not be a node, like a frame of another site, whose place
+`web_iframes` tells.
 
 **Idle drift** (opt-in per tab). `web_open idle_drift:true` (or
 `web_motion_idle_drift = true` in `[mcp]` / `[mcp.NAME]` for every tab that

@@ -1090,23 +1090,46 @@ full smoke-mcp runs it last). It serves the page on loopback, opens it with
 `web_open` in the default config and with `web_webgl = hardware`, clicks
 the probe direct and replayed (a generated pack), and prints one table per
 round: check, class, verdict, sketerm value, reference value. Refresh the
-reference with `SKETERM_SMOKE_MCP_HEADFUL_REFERENCE=/abs/out.json zig build
-smoke-mcp` (`SKETERM_SMOKE_MCP_HEADFUL_BROWSER` picks the browser, default
-`chromium`) and review the diff before committing it. To add a check: add it
+reference with `SKETERM_SMOKE_MCP_HEADFUL_REFERENCE=/abs/out.json
+SKETERM_SMOKE_MCP_HEADFUL_ONLY=1` in the environment of `zig-out/dev-bin/smoke-mcp`
+(without the second every part of the rig captures one at the same time;
+`SKETERM_SMOKE_MCP_HEADFUL_BROWSER` picks the browser, default `chromium`) and
+review the diff before committing it. To add a check: add it
 to the page with a NORMALISED value, classify it in `TABLE` (a non-
 `must_match` class needs its `why`), refresh the reference, run the stage.
 Unset `HTTPS_PROXY`/`SSL_CERT_FILE` first (the proxy note above).
+A value must hold for the pinned CEF 151 AND the 158 of distributions: what
+Chromium itself changed in between (`image/jxl` in `Accept`, the ad auction
+functions) is left out in the page, and is no known difference.
 
 Measured 2026-10-12 (CEF 151 helper vs Chromium 152, this GPU-less host),
 identical in both configs, re-measured 2026-10-14 after the headless lane
-got synthesized geometry. Two `must_match` checks differ and stay that way
-without a patched CEF. `TABLE` records the exact value each reports instead
+got synthesized geometry and 2026-12-31 with CEF 158 against Chromium 159.
+Four `must_match` checks differ and stay that way without a patched CEF. `TABLE` records the exact value each reports instead
 (`known`), so that difference passes and any other one still fails:
 
 - `kbd.layout_map`: `navigator.keyboard.getLayoutMap()` is empty (48
   entries in Chromium, from the Wayland keymap). See "Keyboard layout map
   and EyeDropper" below.
 - `win.features`: no `window.EyeDropper` (Chromium has it). Same section.
+- `ctx.hdr_order_cookie`: every request that carries a cookie has its `Cookie`
+  header after `Accept` and before `Sec-Fetch-*`, where Chromium sends it
+  last. CEF's request proxy loads the cookies itself for every client with a
+  resource handler, to show them in the request, and writes the header in
+  before the network stack adds the rest (`ContinueWithLoadedCookies` in
+  `resource_request_handler_wrapper.cc`). For a request the network then
+  serves it takes back the `Accept-Language` it inserted
+  (`ContinueShouldInterceptRequest`), and not this one: removing `kCookie`
+  there too, unless there is a cookie filter, is the whole repair. Proven by a
+  libcef with one byte changed (`AllowCookieAlways` answering no): the order
+  was Chromium's for every kind of request. A client cannot do it: a changed
+  header map comes back sorted, and a filter that refuses to send switches the
+  network stack's own cookies off. The checks of 2026-10 asked only requests
+  without a cookie, which is how this was missed.
+- `media.device_names`: `enumerateDevices()` tells every page the names and ids
+  of the host's audio devices, which Chromium keeps until a permission is
+  given. CEF answers each silent permission check with yes
+  (`CheckMediaAccessPermission`). A host without devices has none to tell.
 
 Fixed 2026-10-14: `geo.screen_is_viewport` / `geo.outer_exceeds_inner`
 (the MCP view WAS the screen and `outer*` equalled `inner*`), and the two
@@ -1145,6 +1168,62 @@ until the first click, audio devices, voices).
 Everything else matched, including every automation marker, the
 `toString` scan in both realms, worker/iframe facts, devtools-detector's
 tricks, permissions, client hints, ClearKey and the storage quota.
+
+### What a robot check goes by (measured 2026-12-31, Cloudflare's, two public pages)
+
+Stock Chromium in a window passes both pages; the helper's tick was accepted
+and the check came back for ever. Eight visits of the helper, with the same
+clicks and one thing or two changed at a time, name TWO things of ours that do
+that, and either is enough:
+
+- **Software WebGL.** SwiftShader (`auto` on a host without a GPU) failed 3 of
+  3, no WebGL at all passed 4 of 4, two of those (one a page) with nothing else
+  changed on the helper as shipped with CEF 158. Chromium on such a host offers no WebGL either, so `web_webgl =
+  hardware` (`sketerm mcp --web-webgl hardware`) is the honest setting for a
+  browser that has to be believed.
+- **Our scripts in its page while it runs.** With WebGL off, a `web_eval` every
+  0.4 s made it fail again (one visit, and one of the day before). Everything that looks at a page (`web_snapshot`,
+  `web_read`, `web_query`, `web_eval`, `web_inspect`, `web_act`) runs in the
+  page's own world and calls functions the page may have replaced.
+
+It passes with the empty keyboard map (which the check does read), with the
+cookie in its wrong place, with a throwaway profile and with a plain, uneven
+path of the pointer, so none of those is a cause. Watch the traps of such a test: `--remote-debugging-port=0` makes
+Chromium say `navigator.webdriver = true`, and `--log-net-log` shows a warning
+bar that moves the page down.
+
+So while a check stands, use what the page cannot see: `web_tabs` for the title
+and address, `web_screenshot`/`web_frame`, `web_iframes` for where the box is,
+`web_input` for the click. smoke-mcp's WEBUNSEEN part holds them to it.
+
+## What the engine says of a view (0xD8 block, capability "engine-facts")
+
+`engine_facts_req` asks the ENGINE over the view's DevTools session
+(`cefhost/enginefacts.zig`; the reading is pure, `enginefacts.zig`), so no
+script runs in the page, nothing is enabled that a page can notice, and a
+closed shadow root hides nothing. One question a view at a time, each answered,
+also when its browser goes away.
+
+- **`frames`** (`web_iframes`): `DOM.getFlattenedDocument` with `pierce`, then
+  `DOM.getBoxModel` per frame element, whose content quad is in the viewport's
+  pixels however deep the frame sits. NOT `DOM.getDocument`: its nested answer
+  fails with "CBOR: stack limit exceeded" on a page some 150 elements deep. The
+  flat one needs `DOM.enable` first; the domain is switched off again, or it
+  reports every change of the page. The root element of a document has a frame
+  id too, so only `iframe`, `frame`, `object`, `embed` and `fencedframe` count.
+  A frame is listed as soon as its element is laid out, which is before it can
+  be clicked: input for a frame of another site is lost until that frame has
+  been drawn (measured: 0 of 5 clicks land right after `load`, 5 of 5 after a
+  `web_screenshot`, whose repaint fence waits for it).
+  What stands inside a frame of another site is another target and not listed.
+- **`cookies`** (`web_cookies`): `Network.getCookies`, HttpOnly and partitioned
+  ones included, matched to the address by the engine. NEVER
+  `Storage.getCookies`: from a view's session it answers for the engine's
+  DEFAULT profile, whatever context the view is in, so it would hand one
+  identity's cookies to another (measured). Of the partitioned ones the engine
+  names those of the site the view shows. Values are secrets: they go to the
+  asking client alone (no observer, no GUI), the DevTools trace logs sizes
+  only, and `mcp.keepReplyOutOfLog` keeps the reply out of `--log`.
 
 ## Chromium's own extensions are off for assistants (found 2026-12-22)
 
@@ -2694,6 +2773,11 @@ only the trainer records; live use never is.
   (`motionWaitMs`). Nothing sleeps, no thread exists, and each recorded
   sample is its own `send_mouse_move_event` (the page's
   `getCoalescedEvents()` sees the device rate).
+- **A click needs no node** (0xEF `motion_click`, capability "motion-click",
+  `web_input` type `click`): a box of the viewport, or a point as a box of one
+  pixel, goes into the same reach. It is what reaches a frame of another site,
+  which the page tree leaves out. Answered by `ev_motion_done`, like a scroll;
+  a box wholly outside the viewport is refused.
 - **The request rides an OPTIONAL TRAILING byte.** `SemAction.motion` /
   `SemActGuarded.motion` (written only for a replay, so a direct action
   is the legacy bytes) and `SemActResult.motion` + `duration_ms`

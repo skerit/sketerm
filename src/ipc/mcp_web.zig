@@ -2323,6 +2323,8 @@ pub fn headlessFail(arena: std.mem.Allocator, e: *webdrive.Engine, err: anyerror
         error.NoTextInput => fail(.unavailable, "the browser helper does not advertise the clipboard capability text insertion rides on"),
         error.MotionUnsupported => fail(.unavailable, "motion replay was asked for, but the browser helper does not advertise motion-replay (it predates recorded-motion replay); nothing was done"),
         error.NoMotionPack => fail(.unavailable, "motion replay was asked for, but no motion pack is loaded; nothing was done"),
+        error.MotionClickUnsupported => fail(.unavailable, "a replayed click on a point or box was asked for, but the browser helper does not advertise motion-click (it predates it); nothing was clicked"),
+        error.FactsUnsupported => fail(.unavailable, "the browser helper does not advertise engine-facts (it predates web_iframes and web_cookies)"),
         error.MotionPackRefused => fail(.unavailable, try std.fmt.allocPrint(arena, "motion replay was asked for, but the browser helper refused the motion pack ({s}); nothing was done", .{e.motion.why()})),
         error.NoStream => fail(.unavailable, "the browser helper does not advertise web-stream; no stream was opened"),
         error.FrameRateUnsupported => fail(.unavailable, "the helper did not advertise view-max-fps; no stream was opened"),
@@ -5915,6 +5917,8 @@ fn webBody(
     if (eql(u8, name, "web_network")) return networkTool(drv, arena, args, view);
     if (eql(u8, name, "web_download")) return downloadTool(drv, arena, args, view);
     if (eql(u8, name, "web_print_pdf")) return printTool(drv, arena, args, view);
+    if (eql(u8, name, "web_iframes") or eql(u8, name, "web_cookies"))
+        return @import("mcp_webfacts.zig").tool(drv, arena, name, args, view);
     if (eql(u8, name, "web_perf") or eql(u8, name, "web_cpu_profile") or eql(u8, name, "web_trace"))
         return @import("mcp_webperf.zig").tool(drv, arena, name, args, view);
 
@@ -8524,6 +8528,8 @@ pub const InputEvent = union(enum) {
     wheel: struct { x: i32, y: i32, dx: i32, dy: i32, mods: u32 },
     key: struct { kind: web_proto.KeyKind, keysym: u32, mods: u32, text: []const u8 },
     text: []const u8,
+    /// A whole click inside a box; a point is a box of one pixel.
+    click: [4]i32,
 };
 
 const InputParse = union(enum) { events: []const InputEvent, err: Fail };
@@ -8559,7 +8565,7 @@ fn inputCoord(item: std.json.Value, key: []const u8) ?i32 {
 pub fn parseInputEvents(arena: std.mem.Allocator, args: std.json.Value) !InputParse {
     const eql = std.mem.eql;
     const list = mcp.argValue(args, "events") orelse
-        return .{ .err = fail(.invalid_args, "web_input needs 'events': a list of pointer, wheel, key or text events") };
+        return .{ .err = fail(.invalid_args, "web_input needs 'events': a list of pointer, click, wheel, key or text events") };
     if (list != .array or list.array.items.len == 0)
         return .{ .err = fail(.invalid_args, "web_input 'events' must be a non-empty list") };
     if (list.array.items.len > MAX_INPUT_EVENTS)
@@ -8567,7 +8573,7 @@ pub fn parseInputEvents(arena: std.mem.Allocator, args: std.json.Value) !InputPa
     var out: std.ArrayList(InputEvent) = .empty;
     for (list.array.items, 0..) |item, i| {
         if (item != .object) return inputRefusal(arena, i, "is not an object", .{});
-        const kind = mcp.argStr(item, "type") orelse return inputRefusal(arena, i, "needs 'type': pointer, wheel, key or text", .{});
+        const kind = mcp.argStr(item, "type") orelse return inputRefusal(arena, i, "needs 'type': pointer, click, wheel, key or text", .{});
         const mods = inputMods(item) orelse return inputRefusal(arena, i, "has an unknown modifier (shift, ctrl, alt, meta)", .{});
         if (eql(u8, kind, "pointer")) {
             const action = mcp.argStr(item, "action") orelse "move";
@@ -8624,7 +8630,15 @@ pub fn parseInputEvents(arena: std.mem.Allocator, args: std.json.Value) !InputPa
             if (text.len > MAX_INPUT_TEXT) return inputRefusal(arena, i, "has a text longer than {d} bytes", .{MAX_INPUT_TEXT});
             if (!std.unicode.utf8ValidateSlice(text)) return inputRefusal(arena, i, "has a text that is not UTF-8", .{});
             try out.append(arena, .{ .text = text });
-        } else return inputRefusal(arena, i, "has an unknown type '{s}' (pointer, wheel, key, text)", .{kind});
+        } else if (eql(u8, kind, "click")) {
+            const x = inputCoord(item, "x") orelse return inputRefusal(arena, i, "needs whole-number 'x' and 'y' in viewport pixels", .{});
+            const y = inputCoord(item, "y") orelse return inputRefusal(arena, i, "needs whole-number 'x' and 'y' in viewport pixels", .{});
+            const w = if (mcp.argValue(item, "width") == null) 1 else inputCoord(item, "width") orelse 0;
+            const h = if (mcp.argValue(item, "height") == null) 1 else inputCoord(item, "height") orelse 0;
+            if (w < 1 or h < 1) return inputRefusal(arena, i, "has a 'width' or 'height' that is not a whole number from 1", .{});
+            if (mods != 0) return inputRefusal(arena, i, "is a click with modifiers; send its pointer edges instead", .{});
+            try out.append(arena, .{ .click = .{ x, y, w, h } });
+        } else return inputRefusal(arena, i, "has an unknown type '{s}' (pointer, click, wheel, key, text)", .{kind});
     }
     return .{ .events = out.items };
 }
@@ -8648,9 +8662,33 @@ fn inputTool(drv: Driver, arena: std.mem.Allocator, args: std.json.Value, view: 
         .err => |f| return failRes(arena, f),
         .events => |ev| ev,
     };
+    const clicks = for (events) |ev| {
+        if (ev == .click) break true;
+    } else false;
+    // Motion is a click's: a pointer edge is already where its caller put it.
+    const replay = if (clicks or mcp.argStr(args, "motion") != null) switch (try motionFor(drv, arena, args)) {
+        .err => |f| return failRes(arena, f),
+        .mode => |m| m == .replay,
+    } else false;
+    if (replay and !clicks) return mcp.errRes(arena, .invalid_args, "web_input motion:\"replay\" replays 'click' events, and there is none; nothing was sent");
+    var motion_ms: ?u32 = null;
     var focused = false;
     for (events, 0..) |ev, i| {
         const sent: anyerror!void = switch (ev) {
+            .click => |box| blk: {
+                if (!focused) {
+                    e.focusView(view.pane) catch |err| break :blk err;
+                    focused = true;
+                }
+                if (replay) {
+                    const out = e.motionClick(arena, view.pane, box, timeoutOf(args, DEFAULT_TIMEOUT_MS)) catch |err| break :blk err;
+                    if (!out.ok) return mcp.errRes(arena, .failed, try std.fmt.allocPrint(arena, "{s} (event {d} of {d}; the {d} before it were sent)", .{ if (out.msg.len > 0) out.msg else "the helper could not replay the click", i + 1, events.len, i }));
+                    motion_ms = (motion_ms orelse 0) + out.duration_ms;
+                    break :blk {};
+                }
+                for ([_]web_proto.PointerKind{ .move, .down, .up }) |k|
+                    e.sendInput(web_proto.InputPointer{ .view = view.pane, .kind = @intFromEnum(k), .x = box[0] + @divTrunc(box[2], 2), .y = box[1] + @divTrunc(box[3], 2), .button = 0, .clicks = 1, .mods = 0 }) catch |err| break :blk err;
+            },
             .pointer => |p| blk: {
                 // A press focuses a real browser window.
                 if (p.kind == .down and !focused) {
@@ -8677,11 +8715,11 @@ fn inputTool(drv: Driver, arena: std.mem.Allocator, args: std.json.Value, view: 
             return failRes(arena, fail(f.code, try std.fmt.allocPrint(arena, "{s} (event {d} of {d}; the {d} before it were sent)", .{ f.text, i + 1, events.len, i })));
         };
     }
-    return inputResult(arena, drv.mode(), view, events);
+    return inputResult(arena, drv.mode(), view, events, motion_ms);
 }
 
-fn inputResult(arena: std.mem.Allocator, mode: Mode, v: View, events: []const InputEvent) ![]const u8 {
-    var counts = [4]usize{ 0, 0, 0, 0 };
+fn inputResult(arena: std.mem.Allocator, mode: Mode, v: View, events: []const InputEvent, motion_ms: ?u32) ![]const u8 {
+    var counts: [reflect.fields(InputEvent).len]usize = @splat(0);
     for (events) |ev| counts[@intFromEnum(std.meta.activeTag(ev))] += 1;
     var res = mcp.Res.init(arena);
     try head(&res, arena, mode, v);
@@ -8690,7 +8728,11 @@ fn inputResult(arena: std.mem.Allocator, mode: Mode, v: View, events: []const In
     try res.fact("wheel", counts[1]);
     try res.fact("key", counts[2]);
     try res.fact("text", counts[3]);
-    try res.textf("sent {d} input event(s) as trusted engine input ({d} pointer, {d} wheel, {d} key, {d} text); nothing waited for the page, web_frame shows what it did", .{ events.len, counts[0], counts[1], counts[2], counts[3] });
+    try res.fact("click", counts[4]);
+    if (counts[4] > 0) try res.fact("motion", @tagName(if (motion_ms != null) motion_replay.Outcome.replayed else motion_replay.Outcome.direct));
+    if (motion_ms) |ms| try res.fact("motion_ms", ms);
+    try res.textf("sent {d} input event(s) as trusted engine input ({d} pointer, {d} wheel, {d} key, {d} text, {d} click); nothing waited for the page, web_frame shows what it did", .{ events.len, counts[0], counts[1], counts[2], counts[3], counts[4] });
+    if (motion_ms) |ms| try res.textf("the click(s) replayed recorded motion in {d} ms", .{ms});
     return res.finish();
 }
 
@@ -9924,7 +9966,7 @@ test "originOf keeps scheme and host only" {
 
 // ── result shapes (the pure halves; no helper, no driver) ─────────
 
-const EXAMPLE = View{
+pub const EXAMPLE = View{
     .pane = 12,
     .view = 12,
     .url = "https://example.com/a?b=1",
@@ -11668,6 +11710,9 @@ test "web_input parses a hand-driven batch whole, and refuses it whole" {
         .{ .json = "{\"events\":[{\"type\":\"pointer\",\"x\":1,\"y\":1,\"modifiers\":[\"hyper\"]}]}", .says = "unknown modifier" },
         .{ .json = "{\"events\":[{\"type\":\"pointer\",\"x\":99999999,\"y\":1}]}", .says = "needs whole-number 'x' and 'y'" },
         .{ .json = "{\"events\":[{\"type\":\"gesture\"}]}", .says = "unknown type 'gesture'" },
+        .{ .json = "{\"events\":[{\"type\":\"click\",\"x\":1}]}", .says = "needs whole-number 'x' and 'y'" },
+        .{ .json = "{\"events\":[{\"type\":\"click\",\"x\":1,\"y\":1,\"width\":0}]}", .says = "'width' or 'height'" },
+        .{ .json = "{\"events\":[{\"type\":\"click\",\"x\":1,\"y\":1,\"modifiers\":[\"ctrl\"]}]}", .says = "click with modifiers" },
     };
     for (cases) |case| {
         const args = try std.json.parseFromSliceLeaky(std.json.Value, arena, case.json, .{});
@@ -11684,8 +11729,14 @@ test "web_input parses a hand-driven batch whole, and refuses it whole" {
     }
 
     // 3. The result counts what went out, per kind, against its declared schema.
-    const out = try inputResult(arena, .headless, EXAMPLE, events);
-    try mcp.expectFacts(try mcp.resultFacts(arena, "web_input", out), .{ .sent = 9, .pointer = 3, .key = 4, .text = 1 });
+    const out = try inputResult(arena, .headless, EXAMPLE, events, null);
+    try mcp.expectFacts(try mcp.resultFacts(arena, "web_input", out), .{ .sent = 9, .pointer = 3, .key = 4, .text = 1, .click = 0 });
+    const click = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"events\":[{\"type\":\"click\",\"x\":201,\"y\":325,\"width\":24,\"height\":20},{\"type\":\"click\",\"x\":5,\"y\":6}]}", .{});
+    const clicks = (try parseInputEvents(arena, click)).events;
+    try t.expectEqual([4]i32{ 201, 325, 24, 20 }, clicks[0].click);
+    try t.expectEqual([4]i32{ 5, 6, 1, 1 }, clicks[1].click);
+    const replayed = try inputResult(arena, .headless, EXAMPLE, clicks, 612);
+    try mcp.expectFacts(try mcp.resultFacts(arena, "web_input", replayed), .{ .sent = 2, .click = 2, .motion = "replayed", .motion_ms = 612 });
 }
 
 test "web_frame: a frame rides as a JPEG block with both coordinate spaces, an unchanged answer carries none" {

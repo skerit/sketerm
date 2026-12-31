@@ -75,8 +75,8 @@ pub const Step = struct {
 pub const Done = union(enum) {
     /// A click or hover: a `sem_act_result` with the echo text.
     act: struct { sid: u32, msg: []u8 },
-    /// A `motion_scroll`: an `ev_motion_done`.
-    scroll: struct { req: u32 },
+    /// A `motion_scroll` or a `motion_click`: an `ev_motion_done`.
+    asked: struct { req: u32 },
     /// `set_value` typing: on completion the commit read follows, which
     /// answers the action itself.
     typed: struct { sid: u32, guarded: bool, want: []u8 },
@@ -88,11 +88,11 @@ pub const Done = union(enum) {
     /// back, which answers the action with both replays' duration.
     pick_option: struct { sid: u32, guarded: bool, picked: []u8 },
 
-    /// The `sem_act` id a failure is answered on, null for a scroll.
+    /// The `sem_act` id a failure is answered on, null for a scroll or a click on no node.
     fn sid(self: Done) ?u32 {
         return switch (self) {
             .act => |a| a.sid,
-            .scroll => null,
+            .asked => null,
             .typed => |t| t.sid,
             .pick_open => |p| p.sid,
             .pick_option => |p| p.sid,
@@ -102,7 +102,7 @@ pub const Done = union(enum) {
     fn free(self: Done, gpa: std.mem.Allocator) void {
         switch (self) {
             .act => |a| gpa.free(a.msg),
-            .scroll => {},
+            .asked => {},
             .typed => |t| gpa.free(t.want),
             .pick_open => |p| gpa.free(p.want),
             .pick_option => |p| gpa.free(p.picked),
@@ -265,13 +265,20 @@ fn begin(self: *Host, v: *View, steps: []Step, done: Done, began_us: ?i64) void 
 pub fn motionStartPointer(self: *Host, v: *View, p: *const Pending, rect: [4]i32, click: bool, msg: []const u8) void {
     const owned = self.gpa.dupe(u8, msg) catch
         return postAct(self, v, p.sid, 0, "out of memory starting the motion replay", 0);
-    motionStartReach(self, v, p.motion_conn, rect, click, .{ .act = .{ .sid = p.sid, .msg = owned } }, null);
+    motionStartReach(self, v, p.motion_conn, centred(rect), click, .{ .act = .{ .sid = p.sid, .msg = owned } }, null);
 }
 
-/// Replay a reach (and for a click, the press) onto `rect` from
+/// The box (left, top, width, height) of an element the page named by its centre and size.
+pub fn centred(rect: [4]i32) [4]f64 {
+    const w: f64 = @floatFromInt(rect[2]);
+    const h: f64 = @floatFromInt(rect[3]);
+    return .{ @as(f64, @floatFromInt(rect[0])) - w / 2, @as(f64, @floatFromInt(rect[1])) - h / 2, w, h };
+}
+
+/// Replay a reach (and for a click, the press) onto `target` (left, top, width, height) from
 /// connection `conn`'s pack, answered through `done`, which this owns
 /// from here on: a replay that cannot start answers it as failed.
-pub fn motionStartReach(self: *Host, v: *View, conn: u32, rect: [4]i32, click: bool, done: Done, began_us: ?i64) void {
+pub fn motionStartReach(self: *Host, v: *View, conn: u32, target: [4]f64, click: bool, done: Done, began_us: ?i64) void {
     const failed = struct {
         fn f(h: *Host, view: *View, d: Done, why: []const u8) void {
             finishFailed(h, view, d, h.active_sem_request, 0, why);
@@ -282,12 +289,7 @@ pub fn motionStartReach(self: *Host, v: *View, conn: u32, rect: [4]i32, click: b
     const pk = slot.pack.?;
     const vw: f64 = @floatFromInt(@max(v.w, 1));
     const vh: f64 = @floatFromInt(@max(v.h, 1));
-    var box = [4]f64{
-        @as(f64, @floatFromInt(rect[0])) - @as(f64, @floatFromInt(rect[2])) / 2,
-        @as(f64, @floatFromInt(rect[1])) - @as(f64, @floatFromInt(rect[3])) / 2,
-        @floatFromInt(rect[2]),
-        @floatFromInt(rect[3]),
-    };
+    var box = target;
     // Only the visible part of the element can be reached.
     const x0 = std.math.clamp(box[0], 0, vw - 1);
     const y0 = std.math.clamp(box[1], 0, vh - 1);
@@ -384,14 +386,29 @@ fn failOomFree(self: *Host, v: *View, sid: u32, want: []u8) bool {
     return failOom(self, v, sid);
 }
 
+/// Answer a request that starts no run.
+fn refuseAsked(self: *Host, view: u32, req: u32, why: []const u8) void {
+    self.post(proto.EvMotionDone{ .view = view, .req = req, .ok = 0, .duration_ms = 0, .msg = why });
+}
+
+/// A `motion_click`: the recorded reach and press onto a box of the viewport. The page is not looked at, so what lies
+/// there (a frame of another site, a canvas) need not be a node anybody can name.
+pub fn motionClick(self: *Host, conn: u32, req: proto.MotionClick) void {
+    const v = self.findWake(req.view) orelse return refuseAsked(self, req.view, req.req, "no view with that id; nothing was clicked");
+    const box: [4]f64 = .{ @floatFromInt(req.x), @floatFromInt(req.y), @floatFromInt(@max(req.w, 1)), @floatFromInt(@max(req.h, 1)) };
+    // A reach is cut to what the view shows; with nothing of the box in it there is nothing to click.
+    if (box[0] >= @as(f64, @floatFromInt(v.w)) or box[1] >= @as(f64, @floatFromInt(v.h)) or box[0] + box[2] <= 0 or box[1] + box[3] <= 0)
+        return refuseAsked(self, v.id, req.req, "that place lies outside the viewport; nothing was clicked");
+    const saved = self.active_sem_request;
+    self.active_sem_request = 0;
+    defer self.active_sem_request = saved;
+    motionStartReach(self, v, conn, box, true, .{ .asked = .{ .req = req.req } }, null);
+}
+
 /// A `motion_scroll`: wheel bursts from the pack, at the replayed
 /// pointer when there is one.
 pub fn motionScroll(self: *Host, conn: u32, req: proto.MotionScroll) void {
-    const fail = struct {
-        fn f(h: *Host, view: u32, r: u32, why: []const u8) void {
-            h.post(proto.EvMotionDone{ .view = view, .req = r, .ok = 0, .duration_ms = 0, .msg = why });
-        }
-    }.f;
+    const fail = refuseAsked;
     // Answered even without a view: the client waits on this `req`.
     const v = self.findWake(req.view) orelse return fail(self, req.view, req.req, "no view with that id; nothing was scrolled");
     const slot = motionPackFor(self, conn) orelse return fail(self, v.id, req.req, "motion replay was asked for but no motion pack is loaded on this connection; nothing was scrolled");
@@ -406,7 +423,7 @@ pub fn motionScroll(self: *Host, conn: u32, req: proto.MotionScroll) void {
     const saved = self.active_sem_request;
     self.active_sem_request = 0;
     defer self.active_sem_request = saved;
-    begin(self, v, steps, .{ .scroll = .{ .req = req.req } }, null);
+    begin(self, v, steps, .{ .asked = .{ .req = req.req } }, null);
 }
 
 fn postAct(self: *Host, v: *View, sid: u32, ok: u8, msg: []const u8, duration: u32) void {
@@ -516,7 +533,7 @@ fn finishOk(self: *Host, v: *View, run: *Run) void {
             defer self.gpa.free(a.msg);
             postAct(self, v, a.sid, 1, a.msg, duration);
         },
-        .scroll => |s| self.post(proto.EvMotionDone{ .view = v.id, .req = s.req, .ok = 1, .duration_ms = duration, .msg = "" }),
+        .asked => |s| self.post(proto.EvMotionDone{ .view = v.id, .req = s.req, .ok = 1, .duration_ms = duration, .msg = "" }),
         .typed => |t| {
             defer self.gpa.free(t.want);
             self.semCommitTyped(v, t.sid, t.guarded, t.want, duration);
@@ -535,7 +552,7 @@ fn finishFailed(self: *Host, v: *View, done: Done, client_request: u32, duration
     if (done.sid()) |sid| {
         postAct(self, v, sid, 0, why, duration);
     } else switch (done) {
-        .scroll => |s| self.post(proto.EvMotionDone{ .view = v.id, .req = s.req, .ok = 0, .duration_ms = duration, .msg = why }),
+        .asked => |s| self.post(proto.EvMotionDone{ .view = v.id, .req = s.req, .ok = 0, .duration_ms = duration, .msg = why }),
         else => unreachable,
     }
 }

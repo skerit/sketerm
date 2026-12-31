@@ -212,6 +212,8 @@ const unconditional_caps = [_]proto.Cap{
     .query_current,
     .eval_whole,
     .focus_kept,
+    .motion_click,
+    .engine_facts,
 };
 
 /// Test-only negotiation seam: an environment switch that withholds one
@@ -247,6 +249,8 @@ fn withheld(cap: proto.Cap) bool {
         .motion_replay => "SKETERM_WEB_DISABLE_MOTION_REPLAY",
         .view_screen => "SKETERM_WEB_DISABLE_VIEW_SCREEN",
         .motion_drift => "SKETERM_WEB_DISABLE_MOTION_DRIFT",
+        .motion_click => if (withheld(.motion_replay)) return true else "SKETERM_WEB_DISABLE_MOTION_CLICK",
+        .engine_facts => "SKETERM_WEB_DISABLE_ENGINE_FACTS",
         // Holding early reports means nothing without the frame itself.
         .view_screen_early => if (withheld(.view_screen)) return true else "SKETERM_WEB_DISABLE_VIEW_SCREEN_EARLY",
         .frame_repaint => "SKETERM_WEB_DISABLE_FRAME_REPAINT",
@@ -1153,6 +1157,7 @@ pub const Server = struct {
             .view_max_fps => self.host.setMaxFps(try self.dec(cn, proto.ViewMaxFps, frame.payload)),
             .view_emulation => try self.host.setEmulation(try self.dec(cn, proto.ViewEmulation, frame.payload)),
             .perf_req => self.host.perfReq(try self.dec(cn, proto.PerfReq, frame.payload)),
+            .engine_facts_req => self.host.engineFacts(try self.dec(cn, proto.EngineFactsReq, frame.payload)),
             .view_screen => try self.host.setScreen(try self.dec(cn, proto.ViewScreen, frame.payload), !withheld(.view_screen_early)),
             .cert_decision => self.host.certDecision(try self.dec(cn, proto.CertDecision, frame.payload)),
             .permission_decision => self.host.permissionDecision(try self.dec(cn, proto.PermissionDecision, frame.payload)),
@@ -1283,6 +1288,7 @@ pub const Server = struct {
             // client's recorded motion is never replayed for another.
             .motion_pack => self.host.motionPackChunk(cn.id, try proto.decode(proto.MotionPack, frame.payload)),
             .motion_scroll => self.host.motionScroll(cn.id, try self.dec(cn, proto.MotionScroll, frame.payload)),
+            .motion_click => self.host.motionClick(cn.id, try self.dec(cn, proto.MotionClick, frame.payload)),
             // Idle drift is the connection's opt-in for one view, from
             // its own pack; withheld, it is skipped as an older helper
             // skips an unknown frame.

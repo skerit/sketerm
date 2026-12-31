@@ -486,7 +486,7 @@ pub const SUITE = rigparts.Suite{
         "WEBPERF",     "APP",           "WEBVIEW",      "WEBFPS",     "HEADFUL",       "WEBCONC",
         "WEBPREFETCH", "WEBCAPTURE",    "WEBTRACE",     "WEBPERSIST", "WEBLOST",       "WEBSHARED",
         "WEBGUI",      "WEBPOLICYREAL", "WEBPRESENTER", "ROUTE",      "WEBSCRIPTLESS", "WEBSESSION",
-        "WEBPROFILE",  "WEBPOLICY",     "WEBSTARTUP",
+        "WEBPROFILE",  "WEBPOLICY",     "WEBSTARTUP",   "WEBUNSEEN",
     }),
 };
 
@@ -573,6 +573,7 @@ const PARTS = [_]Part{
     .{ .name = "HANGUP", .stages = &.{webHangupStage} },
     .{ .name = "WEBPERF", .stages = &.{webPerfStage} },
     .{ .name = "WEBTRACE", .stages = &.{webTraceStage} },
+    .{ .name = "WEBUNSEEN", .stages = &.{webUnseenStage} },
     .{ .name = "WEBNAV", .stages = &.{webNavStage} },
     .{ .name = "WEBREFUSED", .stages = &.{webRefusedStage} },
     .{ .name = "WEBPREFETCH", .stages = &.{webPrefetchStage} },
@@ -5162,6 +5163,125 @@ fn installSyntheticPack(allocator: std.mem.Allocator, arena: std.mem.Allocator, 
     }
     const listed = runCapture(&.{ exe, "motion", "list", null }, &out, &status, 20_000);
     if (status != 0 or std.mem.indexOf(u8, listed, "smoke-pack") == null) fail("sketerm motion list does not show the installed pack");
+}
+
+const unseen = @import("smoke/unseen.zig");
+
+/// A robot check asks whether anybody looks at its page, and stands in a frame no page tree reaches. The engine is
+/// asked instead (web_iframes, web_cookies), the click goes by place with recorded motion, and the page, which wraps
+/// the functions a look would call, hears of none of it; nor of web_eval's own machinery.
+fn webUnseenStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var srv: unseen.Server = .{};
+    if (!srv.start()) fail("unseen: loopback server");
+    defer srv.deinit();
+    const data = std.fmt.allocPrintSentinel(arena, "{s}/unseen-data", .{rt}, 0) catch fail("unseen data dir");
+    const log = std.fmt.allocPrintSentinel(arena, "{s}/unseen-log", .{rt}, 0) catch fail("unseen log dir");
+    for ([_][:0]const u8{ data, log }) |dir| _ = c.mkdir(dir.ptr, 0o700);
+    const old_data = c.getenv("XDG_DATA_HOME");
+    _ = c.setenv("XDG_DATA_HOME", data.ptr, 1);
+    defer {
+        if (old_data) |o| _ = c.setenv("XDG_DATA_HOME", o, 1) else _ = unsetEnv("XDG_DATA_HOME");
+    }
+    installSyntheticPack(allocator, arena, exe, rt);
+    const open_args = std.fmt.allocPrint(arena, "{{\"url\":\"http://127.0.0.1:{d}/\",\"snapshot\":\"none\",\"ephemeral\":true,\"width\":800,\"height\":600}}", .{srv.lis.port}) catch fail("unseen url");
+    {
+        var m = Mcp.spawn(allocator, exe, &.{ "--web-motion-pack", "smoke-pack", "--log", log });
+        m.initialize();
+        const tab = viewHandleOf(m.callTool("web_open", open_args));
+
+        // 1. Where the frame of another site stands, though it is in a closed shadow root.
+        var frame: ?std.json.ObjectMap = null;
+        var tries: usize = 0;
+        while (tries < 60 and frame == null) : (tries += 1) {
+            const got = capSc(arena, m.callTool("web_iframes", "{}"), "web_iframes", false).get("frames").?.array.items;
+            if (got.len == 1 and capInt(got[0].object, "width") == unseen.BOX[2]) frame = got[0].object else _ = c.usleep(50_000);
+        }
+        const box = frame orelse fail("web_iframes never placed the frame in the closed shadow root");
+        for ([_][]const u8{ "x", "y", "width", "height" }, unseen.BOX) |key, want|
+            if (capInt(box, key) != want) fail("web_iframes placed the frame somewhere else");
+        if (std.mem.indexOf(u8, box.get("src").?.string, "http://localhost:") == null or !std.mem.eql(u8, box.get("title").?.string, "Tick box"))
+            fail("web_iframes does not say what the page wrote about the frame");
+
+        // 2. A replayed click on its first 30 pixels.
+        const clicked = capSc(arena, m.callTool("web_input", std.fmt.allocPrint(arena, "{{\"motion\":\"replay\",\"events\":[{{\"type\":\"click\",\"x\":{d},\"y\":{d},\"width\":24,\"height\":24}}]}}", .{ unseen.BOX[0] + 9, unseen.BOX[1] + 20 }) catch fail("click args")), "replayed click on a box", false);
+        if (!std.mem.eql(u8, clicked.get("motion").?.string, "replayed") or capInt(clicked, "motion_ms") < 50) fail("web_input did not replay the click");
+
+        // 3. The cookies, the one no script reads and the partition of the page included.
+        const bare = capSc(arena, m.callTool("web_cookies", "{}"), "web_cookies without values", false).get("cookies").?.array.items;
+        if (bare.len != 2) fail("web_cookies does not list both cookies");
+        for (bare) |ck| if (ck.object.get("value").? != .null) fail("web_cookies handed over a value nobody asked for");
+        const line = m.callTool("web_cookies", "{\"values\":true}");
+        const secret = for (capSc(arena, line, "web_cookies with values", false).get("cookies").?.array.items) |ck| {
+            if (std.mem.eql(u8, ck.object.get("name").?.string, "clearance")) break ck.object;
+        } else fail("web_cookies left out the partitioned cookie");
+        if (!std.mem.eql(u8, secret.get("value").?.string, unseen.SECRET) or !secret.get("http_only").?.bool or !secret.get("secure").?.bool or
+            secret.get("partition_site").? != .string or !std.mem.eql(u8, secret.get("same_site").?.string, "None") or secret.get("expires").? != .integer)
+        {
+            say(line);
+            fail("web_cookies does not tell the whole cookie");
+        }
+
+        // 4. What the page saw of all that and of the ways of watching it. The first web_eval reads what came before
+        //    it, the second what the first one itself did.
+        _ = m.callTool("web_screenshot", "{}");
+        _ = m.callTool("web_frame", "{}");
+        _ = m.callTool("web_tabs", "{}");
+        for (0..2) |_| {
+            const calls = m.callTool("web_eval", "{\"code\":\"calls\"}");
+            if (std.mem.eql(u8, capSc(arena, calls, "reading the watch", false).get("value").?.object.get("value").?.string, "")) continue;
+            say(calls);
+            fail("the page saw a tool that says it is not seen");
+        }
+        if (!waitTitleHas(&m, "box trusted moved held inside")) {
+            say(m.callTool("web_eval", "{\"code\":\"document.title\"}"));
+            fail("the frame did not get a trusted, moved and held click in the place it was meant for");
+        }
+        // The watch works: a snapshot walks the page and is seen.
+        _ = m.callTool("web_snapshot", "{}");
+        if (std.mem.indexOf(u8, m.callTool("web_eval", "{\"code\":\"calls\"}"), "getAttribute") == null) fail("the page's watch saw nothing of a snapshot, so it proves nothing");
+
+        // 5. Another identity has none of them, whatever address it asks for.
+        const other = viewHandleOf(m.callTool("web_open", open_args));
+        const elsewhere = capSc(arena, m.callTool("web_cookies", std.fmt.allocPrint(arena, "{{\"pane\":{d},\"url\":\"http://localhost:{d}/\"}}", .{ other, srv.lis.port }) catch fail("args")), "cookies of another address", false);
+        if (elsewhere.get("cookies").?.array.items.len != 0) fail("web_cookies gave one address the cookies of another");
+        const blank = viewHandleOf(m.callTool("web_open", "{\"url\":\"about:blank\",\"snapshot\":\"none\",\"ephemeral\":true}"));
+        const theirs = capSc(arena, m.callTool("web_cookies", std.fmt.allocPrint(arena, "{{\"pane\":{d},\"url\":\"http://127.0.0.1:{d}/\"}}", .{ blank, srv.lis.port }) catch fail("args")), "cookies of another identity", false);
+        if (theirs.get("cookies").?.array.items.len != 0) fail("web_cookies gave one identity the cookies of another");
+        _ = capSc(arena, m.callTool("web_cookies", std.fmt.allocPrint(arena, "{{\"pane\":{d}}}", .{blank}) catch fail("args")), "cookies of no address", true);
+        _ = capSc(arena, m.callTool("web_input", std.fmt.allocPrint(arena, "{{\"pane\":{d},\"motion\":\"replay\",\"events\":[{{\"type\":\"click\",\"x\":4000,\"y\":5}}]}}", .{tab}) catch fail("args")), "a click outside the viewport", true);
+        m.closeStdinWait();
+    }
+    // 6. The trace this server kept of the session holds the calls and not the secret.
+    var out: [4096]u8 = undefined;
+    var status: c_int = 0;
+    if (std.mem.indexOf(u8, runCapture(&.{ "/usr/bin/env", "grep", "-rhoF", "left out of this log", log.ptr, null }, &out, &status, 10_000), "left out") == null) fail("the --log trace does not say that a reply was left out");
+    if (runCapture(&.{ "/usr/bin/env", "grep", "-rlF", unseen.SECRET, log.ptr, null }, &out, &status, 10_000).len != 0) fail("a cookie's value stands in the --log trace");
+
+    // 7. A helper without either refuses at once and by name; it would answer neither.
+    for ([_][*:0]const u8{ "SKETERM_WEB_DISABLE_ENGINE_FACTS", "SKETERM_WEB_DISABLE_MOTION_CLICK" }) |env| _ = c.setenv(env, "1", 1);
+    defer for ([_][*:0]const u8{ "SKETERM_WEB_DISABLE_ENGINE_FACTS", "SKETERM_WEB_DISABLE_MOTION_CLICK" }) |env| {
+        _ = unsetEnv(env);
+    };
+    var old = Mcp.spawn(allocator, exe, &.{ "--web-motion-pack", "smoke-pack" });
+    old.initialize();
+    _ = capSc(arena, old.callTool("web_open", open_args), "old open", false);
+    for ([_]struct { []const u8, []const u8, []const u8 }{
+        .{ "web_iframes", "{}", "engine-facts" },
+        .{ "web_cookies", "{}", "engine-facts" },
+        .{ "web_input", "{\"motion\":\"replay\",\"events\":[{\"type\":\"click\",\"x\":5,\"y\":5}]}", "motion-click" },
+    }) |case| {
+        const line = old.callTool(case[0], case[1]);
+        _ = capSc(arena, line, "a call an older helper cannot serve", true);
+        if (std.mem.indexOf(u8, line, case[2]) == null) fail("the refusal does not name the missing capability");
+    }
+    const caps = capSc(arena, old.callTool("capabilities", "{}"), "old capabilities", false);
+    for ([_][]const u8{ "web_iframes", "web_cookies", "web_input_click_replay" }) |fact|
+        if (caps.get(fact).?.bool) fail("capabilities offers what the helper cannot do");
+    old.closeStdinWait();
+    say("smoke-mcp: frames, cookies and a replayed click by place, none of them seen by a page that watches");
 }
 
 const headful_audit = @import("smoke/headful_audit.zig");

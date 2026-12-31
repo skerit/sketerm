@@ -67,6 +67,7 @@ const MCP_HELP =
     \\Usage: sketerm mcp [--shared | --durable | --name NAME] [--socket PATH]
     \\                   [--log DIR] [--tools SPEC | --profile NAME] [--web-gui]
     \\                   [--web-motion-default direct|replay] [--web-motion-pack NAME]
+    \\                   [--web-webgl auto|hardware|off]
     \\                   [--channel-name NAME] [--structured]
     \\       sketerm mcp agent-wait --socket PATH [--match TEXT] [--messages]
     \\                   [--follow] [--timeout SECONDS] [--since SEQ] AGENT
@@ -226,6 +227,13 @@ const MCP_HELP =
     \\                 that omits `motion` gets; overrides web_motion_default.
     \\                 A replay that cannot happen fails; it never clicks direct.
     \\
+    \\WebGL of the headless browser:
+    \\  --web-webgl MODE  auto (built-in): the host's GPU, without one a software
+    \\                 renderer; hardware: the host's GPU or no WebGL at all, as
+    \\                 an ordinary browser on that host has it, which is what a
+    \\                 site that tells browsers apart expects; off. Overrides
+    \\                 web_webgl in [mcp] / [mcp.NAME]
+    \\
 ;
 
 /// Both live in `src/version.zig`: our own version so a release bump
@@ -308,6 +316,8 @@ pub const Opts = struct {
     web_motion_default: ?@import("../motion/replay.zig").Mode = null,
     /// `--web-motion-pack`: highest-precedence motion pack name.
     web_motion_pack: ?[]const u8 = null,
+    /// `--web-webgl`: highest-precedence WebGL policy of the headless browser.
+    web_webgl: ?@import("../web/ozone.zig").WebglPolicy = null,
     /// `--structured`: results carry `structuredContent` and tools/list
     /// declares `outputSchema` (`result_mode`). Off: text only.
     structured: bool = false,
@@ -360,6 +370,10 @@ pub const Opts = struct {
                 i += 1;
                 if (!@import("../motion/pack.zig").validName(args[i])) return error.BadName;
                 o.web_motion_pack = args[i];
+            } else if (std.mem.eql(u8, a, "--web-webgl")) {
+                if (i + 1 >= args.len) return error.MissingValue;
+                i += 1;
+                o.web_webgl = @import("../web/ozone.zig").WebglPolicy.parse(args[i]) orelse return error.BadName;
             } else if (std.mem.eql(u8, a, "--no-record")) {
                 o.no_record = true;
             } else if (std.mem.eql(u8, a, mcp_webgui.FLAG)) {
@@ -918,7 +932,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) u8 {
         const msg = switch (err) {
             error.UnknownFlag => "sketerm mcp: unknown flag (see --help)\n",
             error.MissingValue => "sketerm mcp: flag needs a value\n",
-            error.BadName => "sketerm mcp: --name/--profile/--channel-name must be 1-48 chars of [A-Za-z0-9_-]\n",
+            error.BadName => "sketerm mcp: --name/--profile/--channel-name must be 1-48 chars of [A-Za-z0-9_-], --web-motion-default direct or replay, --web-webgl auto, hardware or off\n",
             error.SharedConflict => "sketerm mcp: --shared conflicts with --durable/--name\n",
         };
         _ = c.fputs(msg, platform.stderr());
@@ -995,7 +1009,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) u8 {
     @import("mcp_web.zig").configureMotion(allocator, motion_default, motion_default_source, idle_drift, idle_drift_source, motion_pack, motion_pack_source);
     defer @import("mcp_web.zig").deinitMotion();
     @import("mcp_web.zig").configureIdleClose(web_idle_close_secs);
-    @import("mcp_web.zig").configureWebgl(web_webgl orelse .auto);
+    @import("mcp_web.zig").configureWebgl(opts.web_webgl orelse web_webgl orelse .auto);
     @import("mcp_web.zig").configureScreen(web_screen, web_screen_source);
     mcp_webfetch.configure(web_fetch_max_tabs);
     @import("urlshort.zig").configure(allocator, url_shortener, url_shorten_min) catch {
@@ -1295,9 +1309,21 @@ fn handleLine(allocator: std.mem.Allocator, backend: Backend, raw: []const u8) v
     if (reply) |r| writeOut(r);
 }
 
+/// The reply being made holds secrets.
+var reply_secret = false;
+
+/// Keep the reply of the running call out of the `--log` trace: called by a
+/// tool that hands over secrets, right before it answers.
+pub fn keepReplyOutOfLog() void {
+    reply_secret = true;
+}
+
 /// Write one message line to the client (a reply or a notification).
 fn writeOut(line: []const u8) void {
-    if (mcp_log) |*l| l.logMessage("out", line);
+    if (mcp_log) |*l| {
+        if (reply_secret) l.logNote("a reply holding secrets was left out of this log") else l.logMessage("out", line);
+    }
+    reply_secret = false;
     _ = c.fwrite(line.ptr, 1, line.len, platform.stdout());
     _ = c.fputc('\n', platform.stdout());
     _ = c.fflush(platform.stdout());
@@ -2642,6 +2668,9 @@ test "mcp flag parsing: isolation modes" {
     try t.expectError(error.BadName, Opts.parse(&.{ "--web-motion-default", "sometimes" }));
     try t.expectError(error.BadName, Opts.parse(&.{ "--web-motion-pack", "../x" }));
     try t.expectError(error.MissingValue, Opts.parse(&.{"--web-motion-pack"}));
+    try t.expectEqual(@import("../web/ozone.zig").WebglPolicy.hardware, (try Opts.parse(&.{ "--web-webgl", "hardware" })).web_webgl.?);
+    try t.expectError(error.BadName, Opts.parse(&.{ "--web-webgl", "software" }));
+    try t.expectError(error.MissingValue, Opts.parse(&.{"--web-webgl"}));
     try t.expect((try Opts.parse(&.{ "--web-gui", "--name", "w" })).web_gui);
     try t.expect((try Opts.parse(&.{ "--shared", "--web-gui" })).web_gui);
     // --no-record composes with every mode.

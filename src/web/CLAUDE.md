@@ -37,6 +37,7 @@ semantic bridge and the process bootstrap. Feature code moved out
 | `cefhost/observe.zig` | presenter + observer subscriptions |
 | `cefhost/a11y.zig` | AX tree/location decoding |
 | `cefhost/focus.zig` | a view's keyboard focus, on every page it shows |
+| `cefhost/enginefacts.zig` | frames and cookies of a view, asked of the engine and not of its page |
 
 The moved `Host` methods are free functions taking `*Host`, and `Host`
 re-exports each one under its old name (`pub const x = host_mod.x;`), so

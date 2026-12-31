@@ -128,6 +128,7 @@ comptime {
     _ = @import("web/netlog.zig");
     _ = @import("web/netpolicy.zig");
     _ = @import("web/publicproxy.zig");
+    _ = @import("web/enginefacts.zig");
     _ = @import("web/pagelocale.zig");
     _ = @import("util/publicaddr.zig");
     _ = @import("util/publicdial.zig");
@@ -385,6 +386,7 @@ comptime {
     _ = @import("ipc/mcp_term.zig");
     _ = @import("ipc/mcp_ui.zig");
     _ = @import("ipc/mcp_web.zig");
+    _ = @import("ipc/mcp_webfacts.zig");
     _ = @import("ipc/mcp_webfetch.zig");
     _ = @import("ipc/mcp_webgui.zig");
     _ = @import("ipc/mcp_agent.zig");

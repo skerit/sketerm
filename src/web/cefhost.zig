@@ -70,6 +70,7 @@ const emulation = @import("cefhost/emulation.zig");
 const devtools_session = @import("cefhost/devtools_session.zig");
 const host_perf = @import("cefhost/perf.zig");
 const host_repaint = @import("cefhost/repaint.zig");
+const host_facts = @import("cefhost/enginefacts.zig");
 const host_focus = @import("cefhost/focus.zig");
 const host_find = @import("cefhost/find.zig");
 const host_icon = @import("cefhost/siteicon.zig");
@@ -456,6 +457,8 @@ pub const View = struct {
     perf: host_perf.State = .{},
     /// `frame_repaint` fences awaiting the engine.
     repaint: host_repaint.State = .{},
+    /// The `engine_facts_req` the engine is being asked.
+    engine_facts: host_facts.State = null,
     /// Main-view paints of this view, counted for the perf metrics.
     paints: u32 = 0,
     media_generation: u64 = 0,
@@ -2072,6 +2075,7 @@ pub const Host = struct {
 
     pub const perfReq = host_perf.perfReq;
     pub const frameRepaint = host_repaint.request;
+    pub const engineFacts = host_facts.request;
 
     /// Post while ownership still exists, then retire only this view.
     pub fn failView(self: *Host, id: u32, reason: []const u8) void {
@@ -3171,6 +3175,7 @@ pub const Host = struct {
         v.media_ack = null;
         host_perf.browserGone(self, v);
         host_repaint.browserGone(self, v);
+        host_facts.browserGone(self, v);
         host_upload.browserGone(self, v);
         host_fedcm.browserGone(self, v);
         if (v.devtools) |session| {
@@ -3453,6 +3458,7 @@ pub const Host = struct {
         }
         host_perf.pump(self, now_ms);
         host_repaint.pump(self);
+        host_facts.pump(self);
         host_upload.pump(self);
         host_fedcm.pump(self, now_ms);
         host_hung.pump(self, now_ms);
@@ -4112,6 +4118,7 @@ pub const Host = struct {
     pub const motionStartPointer = host_motion.motionStartPointer;
     pub const motionStartTyping = host_motion.motionStartTyping;
     pub const motionScroll = host_motion.motionScroll;
+    pub const motionClick = host_motion.motionClick;
     pub const motionPump = host_motion.motionPump;
     pub const motionWaitMs = host_motion.motionWaitMs;
     pub const motionCancel = host_motion.motionCancel;

@@ -1387,6 +1387,10 @@ pub const Engine = struct {
     /// Recorded-motion replay: the pack and its state on this helper.
     motion: MotionLink = .{},
     next_motion_req: u32 = 1,
+    /// The question `engineFacts` waits on (0 = none), and its answer once it came.
+    next_facts_req: u32 = 0,
+    facts_awaited: u32 = 0,
+    facts: ?struct { ok: bool, text: []u8 } = null,
 
     /// Durable profile store; null when it could not be taken (see
     /// `store_reason`). Opened lazily, ONCE per engine — a store that
@@ -1645,6 +1649,7 @@ pub const Engine = struct {
         self.clearPrints();
         self.prints.deinit(self.gpa);
         self.clearPerfs();
+        self.dropFacts();
         self.perfs.deinit(self.gpa);
         self.in.deinit(self.gpa);
         self.rx_fds.deinit(self.gpa);
@@ -3869,6 +3874,60 @@ pub const Engine = struct {
         return self.awaitMotionDone(arena, id, req, budget_ms);
     }
 
+    /// Click inside a box of the viewport (left, top, width, height) with a
+    /// recorded reach and press, and wait for it. The page is not asked for
+    /// anything. A helper without the capability is refused HERE, because it
+    /// would skip the frame unanswered.
+    pub fn motionClick(self: *Engine, arena: std.mem.Allocator, id: u32, box: [4]i32, budget_ms: i64) !MotionScrollOut {
+        try self.motionReady(@min(budget_ms, 10_000));
+        if (!self.has(.motion_click)) return error.MotionClickUnsupported;
+        const v = self.findView(id) orelse return error.NoView;
+        self.awaitFirstPaint(id, @min(budget_ms, 5_000));
+        const req = self.nextMotionReq(v);
+        self.send(proto.MotionClick{ .view = id, .req = req, .x = box[0], .y = box[1], .w = box[2], .h = box[3] }) catch return error.Unavailable;
+        return self.awaitMotionDone(arena, id, req, budget_ms);
+    }
+
+    // ---- engine facts (capability "engine-facts") --------------------
+
+    /// Ask the engine about view `id` and wait for its rows, as JSON on
+    /// `arena`; for `cookies` they hold values.
+    pub fn engineFacts(self: *Engine, arena: std.mem.Allocator, id: u32, what: proto.EngineFact, arg: []const u8, budget_ms: i64) !FactsOut {
+        if (!self.ensure()) return error.Unavailable;
+        if (!self.has(.engine_facts)) return error.FactsUnsupported;
+        if (self.findView(id) == null) return error.NoView;
+        self.next_facts_req +%= 1;
+        if (self.next_facts_req == 0) self.next_facts_req = 1;
+        const req = self.next_facts_req;
+        self.facts_awaited = req;
+        defer {
+            self.facts_awaited = 0;
+            self.dropFacts();
+        }
+        self.send(proto.EngineFactsReq{ .view = id, .req = req, .what = @intFromEnum(what), .arg = arg }) catch return error.Unavailable;
+        const deadline = clock.nowMs() + @max(budget_ms, 1_000);
+        while (true) {
+            if (self.facts) |f| return .{ .ok = f.ok, .text = try arena.dupe(u8, f.text) };
+            if (self.state != .ready) return error.Unavailable;
+            if (self.findView(id) == null) return error.NoView;
+            if (clock.nowMs() >= deadline) return error.Timeout;
+            self.pumpOnce(40);
+        }
+    }
+
+    pub const FactsOut = struct { ok: bool, text: []const u8 };
+
+    fn dropFacts(self: *Engine) void {
+        if (self.facts) |f| self.gpa.free(f.text);
+        self.facts = null;
+    }
+
+    fn onEngineFacts(self: *Engine, ev: proto.EvEngineFacts) void {
+        // Only the question being waited for: a late answer would lie here with what it holds.
+        if (ev.req == 0 or ev.req != self.facts_awaited or self.facts != null) return;
+        self.facts = .{ .ok = ev.ok != 0, .text = self.gpa.dupe(u8, ev.text.s) catch return };
+    }
+
     fn nextMotionReq(self: *Engine, v: *View) u32 {
         const req = self.next_motion_req;
         self.next_motion_req +%= 1;
@@ -5335,6 +5394,7 @@ pub const Engine = struct {
                 const ev = proto.decode(proto.EvPrintPdfDone, frame.payload) catch return;
                 self.onPrintDone(ev);
             },
+            .ev_engine_facts => self.onEngineFacts(proto.decode(proto.EvEngineFacts, frame.payload) catch return),
             .ev_perf_result => {
                 const ev = proto.decode(proto.EvPerfResult, frame.payload) catch return;
                 self.onPerfResult(ev);

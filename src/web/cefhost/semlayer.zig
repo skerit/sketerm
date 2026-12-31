@@ -18,6 +18,7 @@ const host_mod = @import("../cefhost.zig");
 const focus = @import("focus.zig");
 const Host = host_mod.Host;
 const Pending = host_mod.Pending;
+const host_motion = @import("motion.zig");
 const View = host_mod.View;
 const discarded_msg = host_mod.discarded_msg;
 const scripts_blocked_msg = host_mod.scripts_blocked_msg;
@@ -1363,7 +1364,7 @@ pub fn onOptionRect(self: *Host, v: *View, p: *Pending, json: []const u8) void {
     const picked = self.gpa.dupe(u8, r.value.text) catch return;
     if (p.motion_conn != 0) {
         // The option's own reach; its completion reads the control back.
-        self.motionStartReach(v, p.motion_conn, .{ r.value.x, r.value.y, @max(r.value.w, 1), @max(r.value.h, 1) }, true, .{ .pick_option = .{ .sid = p.sid, .guarded = p.guarded, .picked = picked } }, p.motion_t0_us);
+        self.motionStartReach(v, p.motion_conn, host_motion.centred(.{ r.value.x, r.value.y, @max(r.value.w, 1), @max(r.value.h, 1) }), true, .{ .pick_option = .{ .sid = p.sid, .guarded = p.guarded, .picked = picked } }, p.motion_t0_us);
         return;
     }
     const pt = viewPoint(v, r.value.x, r.value.y);
@@ -1450,7 +1451,7 @@ pub fn onSetValue(self: *Host, v: *View, p: *Pending, json: []const u8) void {
         // when the action asked for recorded motion.
         const want = self.gpa.dupe(u8, p.arg) catch return;
         if (p.motion_conn != 0) {
-            self.motionStartReach(v, p.motion_conn, .{ s.value.x, s.value.y, @max(s.value.w, 1), @max(s.value.h, 1) }, true, .{ .pick_open = .{ .sid = p.sid, .guarded = p.guarded, .want = want, .conn = p.motion_conn } }, null);
+            self.motionStartReach(v, p.motion_conn, host_motion.centred(.{ s.value.x, s.value.y, @max(s.value.w, 1), @max(s.value.h, 1) }), true, .{ .pick_open = .{ .sid = p.sid, .guarded = p.guarded, .want = want, .conn = p.motion_conn } }, null);
             return;
         }
         const pt = viewPoint(v, s.value.x, s.value.y);

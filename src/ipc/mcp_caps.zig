@@ -466,6 +466,13 @@ pub fn capabilitiesTool(arena: std.mem.Allocator, backend: Backend) ![]const u8 
         // pixels. A remote-control viewer preflights both here.
         try res.fact("web_input", web_ok and !gui_web);
         try res.fact("web_frames", web_ok and !gui_web);
+        // Asked of the engine, with no script in the page: a page that
+        // watches its own functions sees nothing of either.
+        const facts_ok = @import("mcp_web.zig").adapterCapability(.engine_facts);
+        try res.fact("web_iframes", facts_ok);
+        try res.fact("web_cookies", facts_ok);
+        try verdicts.add(arena, if (gui_web) "iframes/cookies (headless only)" else "iframes/cookies", facts_ok);
+        try res.fact("web_input_click_replay", @import("mcp_web.zig").adapterCapability(.motion_click));
         // Putting local files into a page's upload field: the helper
         // answers the page's own file chooser, headless only.
         try res.fact("web_upload", @import("mcp_web.zig").uploadCapability());
