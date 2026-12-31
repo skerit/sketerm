@@ -25176,3 +25176,21 @@ is `zig fmt`-clean under 0.16.
   The first version refused them, and only a review saw it; `WEB_LEFT` and `WEBSTREAM` check it now.
 - Open: a blur sent to a view that was discarded to save memory is not remembered.
 - `HEADFUL` fails with CEF 158, on the version before this too.
+
+## 2026-12-31: a robot check believes the headless browser, and is not looked at
+
+- Cloudflare's check accepted the tick and came back for ever, where Chromium passes. Visits with one
+  thing or two changed at a time name two causes, each enough: software WebGL (SwiftShader), and our own
+  scripts in the page while the check runs. The empty keyboard map, the first suspect, is not one.
+  docs/internals/web.md, "What a robot check goes by".
+- `sketerm mcp --web-webgl auto|hardware|off` sets for one server what `web_webgl` sets in the config.
+  The default stays `auto` (Jelle, 2026-10-12); a browser that has to be believed wants `hardware`.
+- New tools that ask the engine and not the page: `web_iframes` (where every frame stands, closed shadow
+  roots and other sites included) and `web_cookies` (HttpOnly and partitioned ones too; values only with
+  `values:true`, and never in the `--log` trace). `web_input` takes a whole `click` on a point or box,
+  with `motion:"replay"` along recorded motion. Capabilities `engine-facts` and `motion-click`.
+- `web_eval` calls nothing the page could have replaced to run code and to write down its value, unless
+  that value is an element, whose role and name it reads. What the code itself calls is the caller's.
+- `HEADFUL` passes with CEF 158 again: it compared against Chromium 152. It asks more now: a frame of
+  another site in a closed shadow root, the place of a cookie among the headers, the names of devices.
+  The last two differ in CEF itself and are on record as known.
