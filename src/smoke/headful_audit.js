@@ -248,6 +248,38 @@ async function runAudit() {
     const f = await got;
     add('ctx.iframe', 'context', diffFacts(main, f), { frame: f });
   });
+  // As a robot check's tick box stands: a frame of ANOTHER site, sandboxed,
+  // in a closed shadow root, so in a process and a realm of its own.
+  await safe('ctx.box_frame', 'context', async () => {
+    const host = document.createElement('div');
+    host.style.cssText = 'position:absolute;left:40px;top:300px';
+    const ifr = document.createElement('iframe');
+    ifr.src = location.origin.replace('127.0.0.1', 'localhost') + '/frame';
+    ifr.setAttribute('sandbox', 'allow-same-origin allow-scripts allow-popups');
+    ifr.allow = 'cross-origin-isolated; fullscreen; autoplay';
+    ifr.style.cssText = 'width:300px;height:65px;border:0';
+    const got = new Promise((res, rej) => { addEventListener('message', function on(e) { if (e.origin !== location.origin && e.data && e.data.auditFrame) { removeEventListener('message', on); res(e.data.auditFrame); } }); setTimeout(() => rej(new Error('box timeout')), 10000); });
+    document.body.appendChild(host);
+    host.attachShadow({ mode: 'closed' }).appendChild(ifr);
+    const f = await got;
+    add('ctx.box_frame', 'context', diffFacts(main, f), { frame: f });
+  });
+  // The requests above carry no cookie; a site knows its visitor by one, and
+  // a proxied request may put it where Chromium never does.
+  await safe('ctx.hdr_order_cookie', 'context', async () => {
+    await fetch('/cookie/set', { cache: 'no-store' });
+    const ifr = document.createElement('iframe');
+    ifr.src = '/cookie/frame';
+    ifr.style.cssText = 'width:10px;height:10px;border:0';
+    const loaded = new Promise((res, rej) => { ifr.onload = res; setTimeout(() => rej(new Error('cookie frame timeout')), 10000); });
+    document.body.appendChild(ifr);
+    await loaded;
+    const h = await (await fetch('/cookie/headers', { cache: 'no-store' })).json();
+    const order = (k) => (h[k] || []).map(([n]) => n.toLowerCase());
+    const place = (l) => { const i = l.indexOf('cookie'); return i < 0 ? 'no cookie' : l[i - 1] + ' > cookie > ' + (l[i + 1] || 'end'); };
+    add('ctx.hdr_order_cookie', 'context', ['cookie_frame', 'cookie_fetch'].map(k => k.slice(7) + ': ' + place(order(k))).join(', '),
+      { frame: order('cookie_frame'), fetch: order('cookie_fetch') });
+  });
   let hdrs = null;
   await safe('ctx.headers', 'context', async () => {
     hdrs = await (await fetch('/headers', { cache: 'no-store' })).json();
@@ -275,12 +307,14 @@ async function runAudit() {
   const names = (k) => (hdrs[k] || []).map(([n]) => n.toLowerCase()).join(',');
   await safe('ctx.hdr_order_doc', 'context', () => add('ctx.hdr_order_doc', 'context', names('doc')));
   await safe('ctx.hdr_order_frame', 'context', () => add('ctx.hdr_order_frame', 'context', names('frame')));
+  await safe('ctx.hdr_order_box', 'context', () => add('ctx.hdr_order_box', 'context', names('box')));
   await safe('ctx.hdr_order_worker', 'context', () => add('ctx.hdr_order_worker', 'context', names('worker')));
   await safe('ctx.hdr_order_script', 'context', () => add('ctx.hdr_order_script', 'context', names('script')));
   await safe('ctx.hdr_order_fetch', 'context', () => add('ctx.hdr_order_fetch', 'context', names('fetch')));
   await safe('ctx.hdr_fetch_meta_doc', 'context', () => {
     const v = ['sec-fetch-site', 'sec-fetch-mode', 'sec-fetch-user', 'sec-fetch-dest', 'upgrade-insecure-requests', 'accept', 'accept-encoding']
-      .map(k => k + '=' + hget(hdrs.doc, k)).join(' ');
+      // Newer engines offer JPEG XL too: a version, not a difference.
+      .map(k => k + '=' + String(hget(hdrs.doc, k)).replace('image/jxl,', '')).join(' ');
     add('ctx.hdr_fetch_meta_doc', 'context', v);
   });
 
@@ -457,6 +491,8 @@ async function runAudit() {
     const kinds = {}; for (const d of ds) kinds[d.kind] = (kinds[d.kind] || 0) + 1;
     add('media.devices', 'media', ['audioinput', 'audiooutput', 'videoinput'].map(k => k + ':' + (kinds[k] || 0)).join(' '),
       ds.map(d => d.kind + ':' + (d.label ? 'labelled' : 'unlabelled') + ':' + (d.deviceId ? 'id' : 'noid')));
+    // A page without a permission learns neither a device's name nor its id.
+    add('media.device_names', 'media', ds.some(d => d.label || d.deviceId) ? 'told' : 'withheld');
   });
   const codecs = (list) => {
     const v = document.createElement('video');
@@ -498,11 +534,11 @@ async function runAudit() {
   add('nav.platform', 'navigator', navigator.platform);
   await safe('nav.connection', 'navigator', () => add('nav.connection', 'navigator',
     navigator.connection ? `${navigator.connection.effectiveType} rtt:${navigator.connection.rtt} saveData:${navigator.connection.saveData}` : 'absent'));
+  // Without the ad auction names: Chromium dropped them between 152 and 158.
   add('nav.features', 'navigator', ['bluetooth', 'usb', 'hid', 'serial', 'xr', 'gpu', 'keyboard', 'clipboard', 'credentials', 'mediaSession',
     'wakeLock', 'locks', 'storage', 'presentation', 'scheduling', 'ink', 'virtualKeyboard', 'windowControlsOverlay', 'login',
     'userActivation', 'getBattery', 'getGamepads', 'requestMIDIAccess', 'share', 'canShare', 'contacts', 'managed', 'serviceWorker',
-    'geolocation', 'mediaCapabilities', 'permissions', 'webkitTemporaryStorage', 'deprecatedRunAdAuctionEnforcesKAnonymity',
-    'protectedAudience', 'joinAdInterestGroup', 'setAppBadge', 'getInstalledRelatedApps', 'registerProtocolHandler', 'vibrate']
+    'geolocation', 'mediaCapabilities', 'permissions', 'webkitTemporaryStorage', 'setAppBadge', 'getInstalledRelatedApps', 'registerProtocolHandler', 'vibrate']
     .filter(k => !(k in navigator)).map(k => 'missing:' + k));
   add('win.features', 'navigator', ['speechSynthesis', 'webkitSpeechRecognition', 'SpeechRecognition', 'PaymentRequest', 'Notification',
     'IdleDetector', 'EyeDropper', 'showOpenFilePicker', 'showSaveFilePicker', 'showDirectoryPicker', 'documentPictureInPicture',

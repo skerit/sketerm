@@ -51,6 +51,11 @@ const WITHOUT_EYEDROPPER =
     \\["EyeDropper:false","BarcodeDetector:false","FaceDetector:false","TextDetector:false","ContactsManager:false","ai:false","SharedArrayBuffer:false"]
 ;
 
+/// `ctx.hdr_order_cookie` as CEF sends it: the cookie before what the network stack adds, not after.
+const COOKIE_IN_THE_MIDDLE =
+    \\"frame: accept > cookie > sec-fetch-site, fetch: accept > cookie > sec-fetch-site"
+;
+
 /// Every check the page reports, classified. A page check absent here
 /// fails the stage (fail closed); an entry the page stopped reporting fails
 /// it too, so the table and the page cannot drift apart.
@@ -78,15 +83,18 @@ pub const TABLE = [_]Entry{
     // context consistency
     .{ .id = "ctx.worker", .class = M },
     .{ .id = "ctx.iframe", .class = M },
+    .{ .id = "ctx.box_frame", .class = M },
     .{ .id = "ctx.headers", .class = M },
     .{ .id = "ctx.hdr_ua", .class = M },
     .{ .id = "ctx.hdr_lang", .class = M },
     .{ .id = "ctx.hdr_client_hints", .class = M },
     .{ .id = "ctx.hdr_order_doc", .class = M },
     .{ .id = "ctx.hdr_order_frame", .class = M },
+    .{ .id = "ctx.hdr_order_box", .class = M },
     .{ .id = "ctx.hdr_order_worker", .class = M },
     .{ .id = "ctx.hdr_order_script", .class = M },
     .{ .id = "ctx.hdr_order_fetch", .class = M },
+    .{ .id = "ctx.hdr_order_cookie", .class = M, .known = COOKIE_IN_THE_MIDDLE, .why = "CEF's request proxy loads the cookies itself and leaves its Cookie header in the middle, where it takes back the Accept-Language it inserts the same way; needs a patched CEF" },
     .{ .id = "ctx.hdr_fetch_meta_doc", .class = M },
     // window / screen geometry
     .{ .id = "geo.screen_is_viewport", .class = M },
@@ -133,7 +141,7 @@ pub const TABLE = [_]Entry{
     .{ .id = "perm.notifications", .class = M },
     .{ .id = "perm.states", .class = M },
     // graphics and media
-    .{ .id = "gfx.webgl", .class = A, .why = "GPU-less host: `auto` offers SwiftShader where Chrome blocklists WebGL (Jelle, 2026-10-12: WebGL pages must keep working); `hardware` matches" },
+    .{ .id = "gfx.webgl", .class = A, .why = "GPU-less host: `auto` offers SwiftShader where Chrome blocklists WebGL (Jelle, 2026-10-12: WebGL pages must keep working); `hardware` matches, and a site that tells browsers apart believes only that (Cloudflare's check, measured 2026-12-31)" },
     .{ .id = "gfx.webgl2", .class = A, .why = "follows gfx.webgl" },
     .{ .id = "gfx.webgl_params", .class = H, .why = "the GPU (or SwiftShader) limits" },
     .{ .id = "gfx.webgpu", .class = H, .why = "whether the host has a WebGPU adapter" },
@@ -148,6 +156,7 @@ pub const TABLE = [_]Entry{
     .{ .id = "audio.offline_sum", .class = H, .why = "CPU float path of the host" },
     .{ .id = "media.voices", .class = H, .why = "installed speech-dispatcher voices (none on the reference host)" },
     .{ .id = "media.devices", .class = H, .why = "the host's audio/video devices" },
+    .{ .id = "media.device_names", .class = M, .known = "\"told\"", .why = "CEF answers every silent media permission check with yes; a host without devices has none to tell; needs a patched CEF" },
     .{ .id = "media.codecs_open", .class = M },
     .{ .id = "media.codecs_proprietary", .class = A, .why = "CEF's binary distribution is built without H.264/AAC (licensing); distro Chromium carries them, so this needs a custom CEF build" },
     .{ .id = "media.clearkey", .class = M },
@@ -331,12 +340,13 @@ pub fn buildReference(arena: std.mem.Allocator, notes_json: []const u8, passive_
 
 /// The requests whose headers the page compares, keyed by how they reach
 /// the server; `/headers` reports each by its tag name.
-const Slot = enum { doc, frame, worker, script, fetch };
+const Slot = enum { doc, frame, box, worker, script, fetch, cookie_frame, cookie_fetch };
 
 /// The loopback server the page talks to: `/` and `/frame` (the page),
 /// `/audit.js` (page, frame and Worker script), `/headers` (the request
-/// headers it saw per `Slot`, its own request included) and `POST
-/// /result`. Results are kept until `reset`.
+/// headers it saw per `Slot`, its own request included), the same under
+/// `/cookie/` for requests that carry the cookie `/cookie/set` sets, and
+/// `POST /result`. Results are kept until `reset`.
 pub const Server = struct {
     lis: tcpserver.Listener = .{ .backlog = 32, .poll_ms = 100 },
     allocator: std.mem.Allocator,
@@ -403,18 +413,25 @@ pub const Server = struct {
         const path = target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
         const head = req[line_end + 2 .. head_end];
         const body = req[head_end + 4 ..];
+        // The page is on 127.0.0.1; its frame of another site comes for the same files.
+        const other_site = std.mem.startsWith(u8, headerValue(head, "host") orelse "", "localhost");
         if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/result")) {
             self.storeResult(body);
             tcpserver.respondOk(afd, "text/plain", "ok", "");
         } else if (std.mem.eql(u8, path, "/") or std.mem.eql(u8, path, "/frame")) {
-            self.storeHeaders(if (path.len == 1) .doc else .frame, head);
+            self.storeHeaders(if (path.len == 1) .doc else if (other_site) .box else .frame, head);
             tcpserver.respondOk(afd, "text/html; charset=utf-8", HTML, "");
         } else if (std.mem.eql(u8, path, "/audit.js")) {
             const worker = if (headerValue(head, "sec-fetch-dest")) |d| std.mem.eql(u8, d, "worker") else false;
-            self.storeHeaders(if (worker) .worker else .script, head);
+            if (!other_site) self.storeHeaders(if (worker) .worker else .script, head);
             tcpserver.respondOk(afd, "text/javascript; charset=utf-8", JS, "");
-        } else if (std.mem.eql(u8, path, "/headers")) {
-            self.storeHeaders(.fetch, head);
+        } else if (std.mem.eql(u8, path, "/cookie/set")) {
+            tcpserver.respondOk(afd, "text/plain", "ok", "Set-Cookie: audit=1; Path=/cookie\r\n");
+        } else if (std.mem.eql(u8, path, "/cookie/frame")) {
+            self.storeHeaders(.cookie_frame, head);
+            tcpserver.respondOk(afd, "text/html; charset=utf-8", "<!doctype html><title>cookie</title>", "");
+        } else if (std.mem.eql(u8, path, "/headers") or std.mem.eql(u8, path, "/cookie/headers")) {
+            self.storeHeaders(if (path.len == "/headers".len) .fetch else .cookie_fetch, head);
             const json = self.headersJson() orelse return false;
             defer self.allocator.free(json);
             tcpserver.respondOk(afd, "application/json", json, "");
