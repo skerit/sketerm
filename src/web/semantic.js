@@ -39,6 +39,16 @@
   // A page may call something of its own `performance`, or stop its clock.
   var perf = window.performance, entriesByName = perf && perf.getEntriesByName;
   var clockNow = Date.now, later = setTimeout;
+  // What evaluate() itself needs. A page that wraps one of these to see who
+  // calls it must see the assistant's code alone, never the way it got in.
+  // The same holds for how a value is written down, except for an element:
+  // its role and name are read from the page like everything of its tree.
+  var evalGlobal = eval, stopTimer = clearTimeout, promiseThen = Promise.prototype.then;
+  var uncurry = Function.prototype.bind.bind(Function.prototype.call);
+  var unitOf = uncurry(String.prototype.charCodeAt), tagOf = uncurry(Object.prototype.toString);
+  var pushTo = uncurry(Array.prototype.push), popFrom = uncurry(Array.prototype.pop);
+  var isoOf = uncurry(Date.prototype.toISOString);
+  var keysOf = Object.keys, bareObject = Object.create, least = Math.min;
   // The event accessors the error hooks read. Read through a patched
   // prototype getter, every page error would call page code from here.
   function getterOf(C, key) {
@@ -2347,9 +2357,9 @@
   // UTF-8, which it then has. A lone half costs more than counted here; the
   // helper refuses a text that comes out too large.
   function fitting(s, max, lim) {
-    var n = Math.min(s.length, max), left = lim.left - 3, i = 0;
+    var n = least(s.length, max), left = lim.left - 3, i = 0;
     for (; i < n; i++) {
-      var c = s.charCodeAt(i);
+      var c = unitOf(s, i);
       left -= c < 0x20 ? (c > 7 && c < 14 && c !== 11 ? 2 : 6)
         : c === 0x22 || c === 0x5c ? 2
         : c < 0x80 ? 1
@@ -2367,7 +2377,7 @@
     // Only an id the CURRENT walk emitted can be fed back to web_act;
     // eid 0 tells the helper to answer semantic_id null.
     if (!known || !byId.has(known)) known = 0;
-    return { __kind: "node", eid: known, role: role, name: clip(String(nameOf(el, role) || ""), 200) };
+    return { __kind: "node", eid: known, role: role, name: clip(toStr(nameOf(el, role) || ""), 200) };
   }
 
   // A value that is no container, or undefined for one that is.
@@ -2375,21 +2385,21 @@
     var t = typeof v;
     if (v === undefined) return { __kind: "undefined" };
     if (v === null || t === "boolean") return v;
-    if (t === "number") return isFinite(v) ? v : { __kind: "number", text: String(v) };
-    if (t === "bigint") return { __kind: "bigint", text: String(v) };
-    if (t === "symbol") return { __kind: "symbol", text: String(v) };
-    if (t === "function") return { __kind: "function", name: String(v.name || "(anonymous)") };
-    if (t !== "object") return { __kind: "unknown", text: String(t) };
+    if (t === "number") return isFinite(v) ? v : { __kind: "number", text: toStr(v) };
+    if (t === "bigint") return { __kind: "bigint", text: toStr(v) };
+    if (t === "symbol") return { __kind: "symbol", text: toStr(v) };
+    if (t === "function") return { __kind: "function", name: toStr(v.name || "(anonymous)") };
+    if (t !== "object") return { __kind: "unknown", text: toStr(t) };
     for (var s = 0; s < seen.length; s++) if (seen[s] === v) return { __kind: "cyclic" };
     if (depth >= lim.depth) return { __kind: "truncated", note: "max depth " + lim.depth };
     try {
       if (v.nodeType === 1) return nodeRef(v);
-      if (v.nodeType) return { __kind: "node", node_type: v.nodeType, text: clip(String(v.nodeValue || ""), 200) };
+      if (v.nodeType) return { __kind: "node", node_type: v.nodeType, text: clip(toStr(v.nodeValue || ""), 200) };
       if (v instanceof Error) {
-        return { __kind: "error", message: String(v.message || v), stack: String(v.stack || "") };
+        return { __kind: "error", message: toStr(v.message || v), stack: toStr(v.stack || "") };
       }
-      if (v instanceof Date) return { __kind: "date", text: v.toISOString() };
-      if (v instanceof RegExp) return { __kind: "regexp", text: String(v) };
+      if (v instanceof Date) return { __kind: "date", text: isoOf(v) };
+      if (v instanceof RegExp) return { __kind: "regexp", text: toStr(v) };
     } catch (e) {}
     return undefined;
   }
@@ -2403,53 +2413,53 @@
     }
     var leaf = encodeLeaf(v, depth, seen, lim);
     if (leaf !== undefined) {
-      lim.left -= typeof leaf === "object" ? stringify(leaf).length + 1 : String(leaf).length + 1;
+      lim.left -= typeof leaf === "object" ? stringify(leaf).length + 1 : toStr(leaf).length + 1;
       return leaf;
     }
     lim.left -= 3;
-    seen.push(v);
+    pushTo(seen, v);
     try {
       var arrayish =
-        Object.prototype.toString.call(v) === "[object Array]" ||
+        tagOf(v) === "[object Array]" ||
         (typeof v.length === "number" && typeof v.item === "function");
       if (arrayish) {
         var arr = [];
-        var n = Math.min(v.length, lim.items);
+        var n = least(v.length, lim.items);
         for (var i = 0; i < n && lim.left > 0; i++) {
           try {
-            arr.push(encodeVal(v[i], depth + 1, seen, lim));
+            pushTo(arr, encodeVal(v[i], depth + 1, seen, lim));
           } catch (e2) {
-            arr.push({ __kind: "throwing", text: String(e2) });
+            pushTo(arr, { __kind: "throwing", text: toStr(e2) });
           }
         }
-        if (v.length > i) arr.push({ __kind: "truncated", note: v.length - i + " more items" });
+        if (v.length > i) pushTo(arr, { __kind: "truncated", note: v.length - i + " more items" });
         return arr;
       }
       // No prototype: a key named __proto__ is a key like any other.
-      var obj = Object.create(null);
+      var obj = bareObject(null);
       var keys;
       try {
-        keys = Object.keys(v);
+        keys = keysOf(v);
       } catch (e3) {
         keys = [];
       }
-      var kn = Math.min(keys.length, lim.items);
+      var kn = least(keys.length, lim.items);
       for (var k = 0; k < kn && lim.left > 0; k++) {
         if (fitting(keys[k], Infinity, lim) < keys[k].length) break;
         try {
           obj[keys[k]] = encodeVal(v[keys[k]], depth + 1, seen, lim);
         } catch (e4) {
-          obj[keys[k]] = { __kind: "throwing", text: String(e4) };
+          obj[keys[k]] = { __kind: "throwing", text: toStr(e4) };
         }
       }
       if (keys.length > k) obj.__truncated = keys.length - k + " more keys";
       if (keys.length === 0) {
-        var tag = Object.prototype.toString.call(v);
+        var tag = tagOf(v);
         if (tag !== "[object Object]") return { __kind: "opaque", text: tag };
       }
       return obj;
     } finally {
-      seen.pop();
+      popFrom(seen);
     }
   }
 
@@ -2517,7 +2527,7 @@
       try {
         // Indirect eval: global scope, so `var` declarations and function
         // hoisting behave the way a console user expects.
-        v = (0, eval)(code);
+        v = evalGlobal(code);
       } catch (e) {
         // A CSP that lacks 'unsafe-eval' rejects the STRING, not the
         // code: flag it so the browser process can re-send the code
@@ -2543,31 +2553,37 @@
     }
     if (!wantAwait || !v || typeof v.then !== "function") return sendEvalOk(req, v, lim);
     var done = false;
-    var timer = setTimeout(function () {
+    var timer = later(function () {
       if (done) return;
       done = true;
       sendEvalErr(req, new Error("await timed out after " + timeout + "ms"), "the promise never settled");
     }, timeout);
+    var settled = [
+      function (r) {
+        if (done) return;
+        done = true;
+        stopTimer(timer);
+        sendEvalOk(req, r, lim);
+      },
+      function (e) {
+        if (done) return;
+        done = true;
+        stopTimer(timer);
+        sendEvalErr(req, e, "the promise rejected");
+      }
+    ];
     try {
-      v.then(
-        function (r) {
-          if (done) return;
-          done = true;
-          clearTimeout(timer);
-          sendEvalOk(req, r, lim);
-        },
-        function (e) {
-          if (done) return;
-          done = true;
-          clearTimeout(timer);
-          sendEvalErr(req, e, "the promise rejected");
-        }
-      );
+      applyFn(promiseThen, v, settled);
     } catch (e3) {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      sendEvalErr(req, e3, "thenable refused a callback");
+      // Not a promise of the engine's: a thenable is asked by its own `then`.
+      try {
+        v.then(settled[0], settled[1]);
+      } catch (e4) {
+        if (done) return;
+        done = true;
+        stopTimer(timer);
+        sendEvalErr(req, e4, "thenable refused a callback");
+      }
     }
   }
 
